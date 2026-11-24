@@ -13,7 +13,7 @@ ColumnLayout {
   property bool isAdding: false
   property color fg
   property color dim
-  property color accent
+  property color readableAccent
   property color urgent
   property string fontFamily
 
@@ -95,8 +95,8 @@ ColumnLayout {
           width: secretsCol.width
           implicitHeight: Style.space(42)
           radius: Style.cornerRadius
-          color: index === view.store.selectedIndex ? Style.selectedFillFor(view.fg, view.accent) : Style.controlFill(false, rowMouse.containsMouse, view.fg, view.accent)
-          borderSpec: Border.controlSpec(index === view.store.selectedIndex ? "selected" : (rowMouse.containsMouse ? "hover-cursor" : "normal"), view.fg, view.accent)
+          color: index === view.store.selectedIndex ? Style.selectedFillFor(view.fg, view.readableAccent) : Style.controlFill(false, rowMouse.containsMouse, view.fg, view.readableAccent)
+          borderSpec: Border.controlSpec(index === view.store.selectedIndex ? "selected" : (rowMouse.containsMouse ? "hover-cursor" : "normal"), view.fg, view.readableAccent)
 
           MouseArea {
             id: rowMouse
@@ -117,7 +117,7 @@ ColumnLayout {
 
             Text {
               text: "󰌋"
-              color: index === view.store.selectedIndex ? view.accent : view.dim
+              color: index === view.store.selectedIndex ? view.readableAccent : view.dim
               font.pixelSize: Style.font.bodySmall
             }
 
@@ -159,7 +159,7 @@ ColumnLayout {
               textFormat: Text.PlainText
               visible: hits > 0
               text: "×" + hits
-              color: view.accent
+              color: view.readableAccent
               font.family: view.fontFamily
               font.pixelSize: Style.font.caption
               font.bold: true
@@ -193,8 +193,8 @@ ColumnLayout {
         width: secretsCol.width
         implicitHeight: Style.space(30)
         radius: Style.cornerRadius
-        color: Style.controlFill(false, moreMouse.containsMouse, view.fg, view.accent)
-        borderSpec: Border.controlSpec(moreMouse.containsMouse ? "hover-cursor" : "normal", view.fg, view.accent)
+        color: Style.controlFill(false, moreMouse.containsMouse, view.fg, view.readableAccent)
+        borderSpec: Border.controlSpec(moreMouse.containsMouse ? "hover-cursor" : "normal", view.fg, view.readableAccent)
 
         MouseArea {
           id: moreMouse
