@@ -39,6 +39,8 @@ Today a locked store makes every agent call fail at once with `agent_unauthorize
 - **Defaults: 120 s wait, 5-minute decline cooldown, prompt names agent and secret.** (session-settled: user-approved — chosen over no wait, no cooldown and a generic prompt: limits prompt fatigue while keeping agents unblocked.) Governs R3, R5, R9.
 - **DENY and mode lock never prompt; the passphrase never travels over MCP; one prompt at a time.** (session-settled: user-approved — chosen over prompting for DENY secrets or accepting a passphrase via MCP: stops a rogue agent from pushing the owner into typing the password or reading denied secrets.) Governs R6, R7, R8.
 - **Engine first; plugin UI and macOS follow as separate PRs.** (session-settled: user-approved — chosen over one large PR: reviewable changes.)
+- **Agents use secrets by injection, not by reading them.** (session-settled: user-directed — chosen over agents reading values through `omaseal_get`: the owner asked for an inject mode where "the agent never sees the values" and for `omaseal get` to be blocked in agent permissions.) Governs R16, R17, R18, R14.
+- **Every dialog says what it is asking for.** (session-settled: user-directed — chosen over the current fixed "OmaSeal / Secret:" header with details only in the description: the owner asked to fix the ask-save dialog so it shows what it is asking for.) Governs R19.
 
 ### Requirements
 
@@ -66,11 +68,21 @@ Today a locked store makes every agent call fail at once with `agent_unauthorize
 
 - R12. Every MCP tool call writes one hash-chained log line with client, tool, target, result and seconds waited.
 - R13. `omaseal_status` reports whether the store is locked, whether an unlock request is pending, and any cooldown remaining.
-- R14. The MCP server instructions tell agents to call `omaseal_get` and wait; they never tell the agent to ask the user to run commands.
+- R14. The MCP server instructions tell agents to use secrets through `omaseal_run` and wait if the store is locked; they never tell the agent to ask the user to run commands.
 
 **Locking and login**
 
 - R15. The repository ships the screen-lock watcher and a login unlock unit, and `install.sh` installs them.
+
+**Inject mode and agent reads**
+
+- R16. An MCP tool `omaseal_run` runs a command with named secrets set as environment variables and returns the exit code and output; the secret values never appear in the tool's result.
+- R17. Every secret `omaseal_run` injects passes the same checks as a read (name, existence, DENY, mode, unlock on demand), and each run is logged with client, command name, the secret names and the result.
+- R18. With the agent reads policy set to `inject`, `omaseal_get` and `omaseal_resolve` refuse agents with the named code `use_inject`; turning reads back to `direct` needs the strict presence confirmation. The owner's agent clients (Claude Code, Codex) also deny `omaseal get`, `reveal`, `getver` and `resolve` and the MCP read tools.
+
+**Dialogs**
+
+- R19. Every OmaSeal passphrase or secret dialog names, in its title or field label, what it is asking for: saving which secret, or unlocking for which agent and secret.
 
 ### Acceptance Examples
 
@@ -90,7 +102,8 @@ Today a locked store makes every agent call fail at once with `agent_unauthorize
 
 **Considered and not built**
 
-- A separate `omaseal_request_unlock` tool: waiting inside `omaseal_get` already covers it and a second path doubles what agents must learn; revisit if a client cannot hold a call open at all.
+- A separate `omaseal_request_unlock` tool: waiting inside the read and run tools already covers it and a second path doubles what agents must learn; revisit if a client cannot hold a call open at all.
+- Detecting encoded secrets (base64, hex) in `omaseal_run` output: scrubbing exact values stops accidental exposure; a command built to leak a value can always encode it differently, so the docs state the limit instead.
 - Prompting for `omaseal_set`, `omaseal_delete` and other write tools: reads are the reported pain; writes keep returning a named locked outcome. Revisit if agents report blocked writes.
 - MCP elicitation for the passphrase: the spec forbids collecting passwords through form elicitation.
 - MCP progress notifications during the wait: clients may ignore them, and KTD4's `unlock_pending` return already covers short-timeout clients; revisit if a long-timeout client starts cutting calls at 120 s.
@@ -110,6 +123,9 @@ Today a locked store makes every agent call fail at once with `agent_unauthorize
 - KTD6. **Desktop notification over D-Bus, non-fatal.** Send `org.freedesktop.Notifications.Notify` with godbus (already a dependency) when a prompt opens: title "OmaSeal unlock requested", body built per KTD5, urgency critical. Any notify error is logged and ignored; the prompt is the approval, the notification only draws attention. Governs R1, R9.
 - KTD7. **Prompt availability check before prompting.** `unlock_unavailable` when `graphicalSession()` is false, when `SSH_CONNECTION` or `SSH_TTY` is set, or when the screen is locked. SSH wins over a stray `DISPLAY`. The screen-locked marker counts only while fresh: the lock watcher rewrites it every poll, a marker older than 10 s triggers a direct lock-state probe (the same `omarchy-hyprland-session-locked` / `loginctl` check the watcher uses), and an absent marker means unlocked. A dead watcher therefore cannot block prompting. Governs R10.
 - KTD8. **Structured log fields on one line.** MCP calls log `mcp <tool> <svc/acct> client=<name> result=<code> waited=<s>` through `WriteLog`; extend the anchored regexes in `engine/analytics.go` so stats keep counting reads. Client names are sanitized to `[A-Za-z0-9._-]`, max 48 chars. Governs R12.
+- KTD10. **`omaseal_run` reuses `omaseal run`'s injection, with argv only and scrubbed output.** The tool takes `command` as an argument array (no shell string), an `env` map of `NAME -> service/account or omaseal:// reference`, optional `cwd`, and `timeout_s` (default 120, max 600). It resolves each secret through the U1 gate chain and U4's unlock-on-demand wait, then executes through the existing `engine/run.go` injection path. stdout and stderr are each capped at 64 KiB, and every exact injected value (and its whitespace-trimmed form, when at least 4 characters) is replaced with `***` before the result is returned. Scrubbing stops accidental exposure, not a command that deliberately encodes a secret; the docs say so. Governs R16, R17.
+- KTD11. **Inject-only is an engine policy, client rules are a second layer.** `agent.json` gains `agent_reads` (`direct` default, or `inject`), set with `omaseal agent reads inject|direct`; switching to `direct` uses `requirePresenceStrict` because it loosens. Under `inject`, MCP `omaseal_get` and `omaseal_resolve` return `use_inject` pointing at `omaseal_run`, and `omaseal_status` reports the policy. The CLI `get` is not changed by this policy (the owner's terminal keeps working); agents' shell access to it is denied by client permission rules, which the owner applies on their machines. Governs R18.
+- KTD12. **Dialog title and label carry the purpose.** `guiPromptDesc` takes a title and field label alongside the description; pinentry gets them via `SETTITLE` / `SETPROMPT` and zenity via `--title` / `--text`, escaped like the description. ask-save uses title "OmaSeal: save secret" and label `<service>/<account>:`; unlock on demand uses "OmaSeal: unlock for <agent>" and label "Passphrase:", with the secret named in the description; `agent unlock` uses "OmaSeal: unlock" and "Passphrase:". Governs R19.
 - KTD9. **Additive status fields.** `omaseal_status` and `agent status --json` gain `locked`, `unlock_pending`, `cooldown_remaining_s`; existing keys are unchanged and the key-set stability tests are updated on purpose. Governs R13.
 
 ### High-Level Technical Design
@@ -161,7 +177,7 @@ stateDiagram-v2
 
 ### Sequencing
 
-U1 is the prerequisite for everything that waits. U2 and U3 can land in parallel after U1. U4 joins them. U5 follows U4. U6 follows U3 and can land in parallel with U4.
+U1 is the prerequisite for everything that waits. U2 and U3 can land in parallel after U1. U4 joins them. U5 follows U4. U6 follows U3 and can land in parallel with U4. U7 can land with U2 and U3 (it owns `guiprompt.go` and `asksave.go`). U8 follows U4. U9 follows U8; U5's wording lands after U9 so it can point agents at `omaseal_run`.
 
 ### System-Wide Impact
 
@@ -286,10 +302,10 @@ U1 is the prerequisite for everything that waits. U2 and U3 can land in parallel
 
 - **Goal:** agents are told to call `omaseal_get` and wait, and can read lock and request state from `omaseal_status`.
 - **Requirements:** R13, R14, R5; KTD9.
-- **Dependencies:** U4.
+- **Dependencies:** U4, U9.
 - **Files:** `engine/mcp.go`, `engine/agent.go`, `engine/cli_stable_test.go`, `engine/mcp_wording_test.go` (new).
 - **Approach:**
-  1. Rewrite the server instructions and the `omaseal_get` description: call it; if the store is locked the owner is asked and the call waits; on `unlock_pending` retry once; on `unlock_declined` or `unlock_timeout` tell the user briefly and continue without the secret.
+  1. Rewrite the server instructions and tool descriptions: use secrets through `omaseal_run` (U8); if the store is locked the owner is asked and the call waits; on `unlock_pending` retry once; on `unlock_declined` or `unlock_timeout` tell the user briefly and continue without the secret; under the inject policy `omaseal_get` answers `use_inject`.
   2. Add the KTD9 fields to the status JSON shared by `omaseal_status` and `agent status --json`.
   3. Update the two key-set stability tests to the new key set.
 - **Test scenarios:**
@@ -317,6 +333,67 @@ U1 is the prerequisite for everything that waits. U2 and U3 can land in parallel
   - The drift test confirms each shipped unit's `ExecStart` points at the installed binary path.
   - The watcher script passes `shellcheck` and exits cleanly when no lock-state command exists.
 - **Verification:** a fresh `install.sh` run on a test user lists both units as enabled.
+
+### U7. Dialogs that say what they ask for
+
+- **Goal:** every OmaSeal dialog names what it is asking for in its title or field label.
+- **Requirements:** R19, R9; KTD12.
+- **Dependencies:** none (owns `guiprompt.go` and `asksave.go`).
+- **Files:** `engine/guiprompt.go`, `engine/asksave.go`, `engine/agent.go` (unlock prompt call only), `engine/guiprompt_test.go`, `engine/asksave_test.go`.
+- **Approach:**
+  1. Extend the prompt request with title and field label; keep the existing description; escape all three the same way.
+  2. Pass KTD12's texts from ask-save and `agent unlock`; U3 passes the unlock-on-demand text through the same request.
+- **Patterns to follow:** the scripted pinentry fakes in `guiprompt_test.go`.
+- **Test scenarios:**
+  - ask-save for `openrouter/default` sends `SETTITLE OmaSeal: save secret` and `SETPROMPT openrouter/default:` to pinentry.
+  - zenity receives the same title and a text that starts with the secret name.
+  - A title or label containing `%`, newline or control characters is escaped, and the Assuan exchange still succeeds.
+  - `agent unlock` sends `SETTITLE OmaSeal: unlock`.
+- **Verification:** an ask-save dialog shows the secret's name in its title area on pinentry and zenity.
+
+### U8. Inject secrets into a command with omaseal_run
+
+- **Goal:** agents run a command with named secrets in its environment and get back only the exit code and scrubbed output.
+- **Requirements:** R16, R17, R12; KTD10.
+- **Dependencies:** U4.
+- **Files:** `engine/mcp.go`, `engine/mcprun.go` (new), `engine/run.go` (extract the shared injection helper if needed), `engine/mcprun_test.go` (new).
+- **Approach:**
+  1. Register `omaseal_run` with a JSON schema: `command` (array of strings, required, non-empty), `env` (object, required), `cwd` (string), `timeout_s` (integer).
+  2. For each env entry, validate the variable name with `validEnvName` and resolve the secret through the U1 chain and U4 wait; any failure aborts before the command starts, naming the first failing secret and its code.
+  3. Run the command without a shell, with the parent environment plus the injected variables, under the timeout; kill the process group on timeout.
+  4. Scrub and cap output per KTD10; return exit code, `timed_out`, stdout, stderr.
+  5. Log per KTD8 with `tool=omaseal_run`, the command's base name, the secret names and the exit code.
+- **Execution note:** Start with failing tests for "value never appears in result"; that is the property this unit exists for.
+- **Patterns to follow:** `engine/run.go` (`envBindings`, `runRef`, process handling); `callMCPTool` gate chain from U1.
+- **Test scenarios:**
+  - `command ["sh","-c","printf %s \"$TOKEN\""]` with `TOKEN` bound to a stored secret returns exit 0 and stdout `***`; the raw value appears nowhere in the response JSON.
+  - The same command echoing the value with surrounding spaces is still scrubbed.
+  - A DENY secret in `env` returns `manifest_denied` and the command never runs (a marker file it would create does not exist).
+  - An invalid variable name returns `invalid_input` before any secret is resolved.
+  - A command that sleeps past `timeout_s` is killed and returns `timed_out: true`.
+  - Output over 64 KiB is truncated with a marker and stays scrubbed across the cut.
+  - On a locked store the call waits on the coordinator like a read and runs after unlock (fake prompt).
+  - The log line names the secret names and the command base name, never the values or full argv.
+- **Verification:** no test can find an injected value anywhere in a tool result.
+
+### U9. Inject-only agent reads
+
+- **Goal:** the owner can switch agents to inject-only, so MCP reads refuse and point at `omaseal_run`.
+- **Requirements:** R18; KTD11.
+- **Dependencies:** U8.
+- **Files:** `engine/agent.go`, `engine/mcp.go`, `engine/cli.go`, `engine/agent_test.go`, `engine/mcp_policy_test.go`, `docs/harness-fit.md`.
+- **Approach:**
+  1. Add `agent_reads` to the policy with `direct` as default; `omaseal agent reads inject|direct` sets it, gating `direct` with `requirePresenceStrict`.
+  2. In `callMCPTool`, under `inject`, `omaseal_get` and `omaseal_resolve` return `use_inject` before any store access.
+  3. Report the policy in status output (alongside KTD9's fields).
+  4. Document the client deny rules for Claude Code (`Bash(omaseal get:*)`, `Bash(omaseal reveal:*)`, `Bash(omaseal getver:*)`, `Bash(omaseal resolve:*)`, and the MCP get/resolve tools) and Codex (`enabled = false` for those tools) in `docs/harness-fit.md`.
+- **Test scenarios:**
+  - With `agent_reads: inject`, MCP `omaseal_get` returns `use_inject` and the store seam is never called.
+  - `omaseal_run` still works under `inject`.
+  - `omaseal agent reads direct` without presence is refused; with the presence seam confirming, it sets `direct`.
+  - `omaseal agent reads inject` needs no presence (it tightens).
+  - The CLI `omaseal get` in a terminal is unaffected by the policy.
+- **Verification:** `omaseal agent status --json` shows `agent_reads`, and an agent read under `inject` is refused with `use_inject`.
 
 ---
 
