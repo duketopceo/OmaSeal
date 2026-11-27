@@ -32,6 +32,14 @@ func (s *memStore) get(svc, acct string) (string, error) {
 	return v, nil
 }
 
+func (s *memStore) exists(svc, acct string) (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
+	_, ok := s.m[memKey(svc, acct)]
+	return ok, nil
+}
+
 func (s *memStore) set(svc, acct, v string) error {
 	if s.err != nil {
 		return s.err
@@ -53,9 +61,9 @@ func (s *memStore) del(svc, acct string) error {
 func mockKeyring(t *testing.T) *memStore {
 	t.Helper()
 	ms := &memStore{m: map[string]string{}}
-	oldG, oldS, oldD := storeGet, storeSet, storeDelete
-	storeGet, storeSet, storeDelete = ms.get, ms.set, ms.del
-	t.Cleanup(func() { storeGet, storeSet, storeDelete = oldG, oldS, oldD })
+	oldG, oldS, oldD, oldE := storeGet, storeSet, storeDelete, storeExists
+	storeGet, storeSet, storeDelete, storeExists = ms.get, ms.set, ms.del, ms.exists
+	t.Cleanup(func() { storeGet, storeSet, storeDelete, storeExists = oldG, oldS, oldD, oldE })
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	return ms
 }

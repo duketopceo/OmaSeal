@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -16,28 +18,107 @@ import (
 // safe operations of the keyring as tools that agents can call. Secrets are
 // never logged to stdout; stdout is reserved for JSON-RPC traffic.
 func runMCP() {
-	// stdout is reserved for JSON-RPC; logging already goes to stderr + file.
-	scanner := bufio.NewScanner(os.Stdin)
+	serveMCP(os.Stdin, os.Stdout)
+}
+
+// serveMCP is the testable stdio loop. tools/call runs on its own goroutine
+// so a long wait (an unlock prompt) cannot stall ping, tools/list or
+// cancellation; every other method is answered inline. Stdout writes are
+// serialized by one mutex so concurrent responses stay whole lines.
+func serveMCP(in io.Reader, out io.Writer) {
+	scanner := bufio.NewScanner(in)
 	// Secrets (PEM bundles, service-account JSON) can exceed the 64KB default.
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	enc := json.NewEncoder(os.Stdout)
+	enc := json.NewEncoder(out)
+
+	var (
+		writeMu  sync.Mutex
+		flightMu sync.Mutex
+		inflight = map[string]context.CancelFunc{}
+		wg       sync.WaitGroup
+	)
+	write := func(resp *mcpResponse) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if err := enc.Encode(resp); err != nil {
+			log.Printf("omaseal mcp: encode error: %v", err)
+		}
+	}
+
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
-		resp := handleMCPMessage([]byte(line))
-		if resp != nil {
-			if err := enc.Encode(resp); err != nil {
-				log.Printf("omaseal mcp: encode error: %v", err)
-				return
+		var msg mcpMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil || msg.JSONRPC != "2.0" {
+			if resp := handleMCPMessage([]byte(line)); resp != nil {
+				write(resp)
+			}
+			continue
+		}
+		switch {
+		case msg.Method == "notifications/cancelled" && len(msg.ID) == 0:
+			var p struct {
+				RequestID json.RawMessage `json:"requestId"`
+			}
+			if json.Unmarshal(msg.Params, &p) == nil {
+				flightMu.Lock()
+				cancel := inflight[mcpIDKey(p.RequestID)]
+				flightMu.Unlock()
+				if cancel != nil {
+					cancel()
+				}
+			}
+		case msg.Method == "tools/call" && len(msg.ID) != 0:
+			key := mcpIDKey(msg.ID)
+			ctx, cancel := context.WithCancel(context.Background())
+			flightMu.Lock()
+			inflight[key] = cancel
+			flightMu.Unlock()
+			wg.Add(1)
+			go func(msg mcpMessage) {
+				defer wg.Done()
+				resp := handleToolsCall(ctx, msg)
+				cancelled := ctx.Err() != nil
+				flightMu.Lock()
+				delete(inflight, key)
+				flightMu.Unlock()
+				cancel()
+				// A cancelled request gets no response (MCP cancellation).
+				if !cancelled {
+					write(resp)
+				}
+			}(msg)
+		default:
+			if resp := handleMCPMessage([]byte(line)); resp != nil {
+				write(resp)
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil && err != io.EOF {
 		log.Printf("omaseal mcp: scanner error: %v", err)
 	}
+	// The client is gone: end waiting calls and let them unwind.
+	flightMu.Lock()
+	for _, cancel := range inflight {
+		cancel()
+	}
+	flightMu.Unlock()
+	wg.Wait()
 }
+
+// mcpIDKey normalizes a JSON-RPC id for the in-flight map.
+func mcpIDKey(raw json.RawMessage) string {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return string(raw)
+	}
+	return buf.String()
+}
+
+// mcpCallTool is the tools/call handler seam; tests substitute a slow one.
+var mcpCallTool = callMCPTool
 
 type mcpMessage struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -85,23 +166,29 @@ func handleMCPMessage(raw []byte) *mcpResponse {
 	case "tools/list":
 		return &mcpResponse{JSONRPC: "2.0", ID: msg.ID, Result: mcpToolsResult}
 	case "tools/call":
-		var req mcpToolCall
-		if err := json.Unmarshal(msg.Params, &req); err != nil {
-			return &mcpResponse{JSONRPC: "2.0", ID: msg.ID, Error: newMCPError(-32602, "invalid params: "+err.Error())}
-		}
-		var p struct {
-			Service string `json:"service"`
-			Account string `json:"account"`
-		}
-		_ = json.Unmarshal(req.Arguments, &p)
-		WriteLog("mcp tool: %s %s/%s", req.Name, p.Service, p.Account)
-		req.startedAt = time.Now()
-		resp := callMCPTool(req)
-		resp.ID = msg.ID
-		return resp
+		return handleToolsCall(context.Background(), msg)
 	default:
 		return &mcpResponse{JSONRPC: "2.0", ID: msg.ID, Error: newMCPError(-32601, "method not found")}
 	}
+}
+
+// handleToolsCall runs one tools/call request under ctx.
+func handleToolsCall(ctx context.Context, msg mcpMessage) *mcpResponse {
+	var req mcpToolCall
+	if err := json.Unmarshal(msg.Params, &req); err != nil {
+		return &mcpResponse{JSONRPC: "2.0", ID: msg.ID, Error: newMCPError(-32602, "invalid params: "+err.Error())}
+	}
+	var p struct {
+		Service string `json:"service"`
+		Account string `json:"account"`
+	}
+	_ = json.Unmarshal(req.Arguments, &p)
+	WriteLog("mcp tool: %s %s/%s", req.Name, p.Service, p.Account)
+	req.startedAt = time.Now()
+	req.ctx = ctx
+	resp := mcpCallTool(req)
+	resp.ID = msg.ID
+	return resp
 }
 
 // mcpInstructions tells every connecting agent how OmaSeal should be used.
@@ -253,6 +340,17 @@ type mcpToolCall struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
 	startedAt time.Time
+	// ctx is cancelled when the client sends notifications/cancelled for
+	// this request; nil means context.Background().
+	ctx context.Context
+}
+
+// context returns the call's cancellation context.
+func (r mcpToolCall) context() context.Context {
+	if r.ctx == nil {
+		return context.Background()
+	}
+	return r.ctx
 }
 
 type mcpToolCallResponse struct {
@@ -306,6 +404,83 @@ func checkManifestPolicy(service, account string) error {
 	return nil
 }
 
+// validAgentReadName rejects names an agent could use to smuggle control
+// characters or markup into prompts, logs and notifications. Reads stay
+// otherwise permissive so entries written before charset validation (for
+// example 1Password titles with spaces) remain reachable.
+func validAgentReadName(kind, v string) error {
+	if len(v) > maxComponentLen {
+		return fmt.Errorf("%s exceeds %d bytes", kind, maxComponentLen)
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == '<' || r == '>' {
+			return fmt.Errorf("%s contains a control or markup character", kind)
+		}
+	}
+	return nil
+}
+
+// gateSecretRead is the one gate chain for omaseal_get and omaseal_resolve.
+// Order matters: nothing that can lead to an unlock wait runs before the
+// name is valid, the secret exists, and the manifest has not denied it, so a
+// made-up or denied name can never spend the owner's attention.
+//
+//	validate name -> exists (index; needs requireIndex) -> manifest DENY ->
+//	mode lock -> session / manifest ASK (unlock wait seam)
+//
+// requireIndex is false for resolve, which can also be served by 1Password or
+// Bitwarden and so may name a secret the local index does not hold.
+func gateSecretRead(ctx context.Context, tool, service, account string, requireIndex bool) error {
+	for _, c := range []struct{ kind, v string }{{"service", service}, {"account", account}} {
+		if err := validAgentReadName(c.kind, c.v); err != nil {
+			return newError("invalid_name", "omaseal set <service> <account>", err)
+		}
+	}
+	if requireIndex {
+		// An index error is not proof of absence; the real read reports it.
+		if ok, err := storeExists(service, account); err == nil && !ok {
+			return newError("not_found", "omaseal set", fmt.Errorf("no secret found for %s/%s", service, account))
+		}
+	}
+	if err := checkManifestDeny(service, account); err != nil {
+		return err
+	}
+	err := CheckAgentOperation(toolOperation(tool))
+	if err == nil {
+		err = checkManifestPolicy(service, account)
+	}
+	if codeFromError(err) == "agent_unauthorized" {
+		return awaitUnlock(ctx, service, account, err)
+	}
+	return err
+}
+
+// awaitUnlock is the seam where on-demand unlock plugs in: it is called only
+// for a locked ask-mode session on a secret that exists, is not denied and
+// is not mode-locked, and returns nil once the caller may proceed. Until the
+// coordinator lands it returns the locked error unchanged.
+func awaitUnlock(ctx context.Context, service, account string, locked error) error {
+	return locked
+}
+
+// checkManifestDeny applies only the DENY side of the manifest (and its
+// fail-closed load error); ASK is evaluated later with the session check.
+func checkManifestDeny(service, account string) error {
+	m, err := LoadManifest()
+	if err != nil {
+		return newError("manifest_error", "omaseal manifest",
+			fmt.Errorf("AI manifest unreadable; refusing agent access: %w", err))
+	}
+	if m == nil || len(m.Rules) == 0 {
+		return nil
+	}
+	if policy, desc := m.CheckPolicy(service, account); policy == PolicyDeny {
+		return newError("manifest_denied", "omaseal manifest check "+service+" "+account,
+			fmt.Errorf("AI manifest denies agent access to %s/%s (%s)", service, account, desc))
+	}
+	return nil
+}
+
 // loadManifestClosed loads the AI manifest for enumeration filtering. A
 // missing or empty manifest denies nothing; an unreadable manifest fails
 // closed — callers surface the error rather than enumerate secrets they
@@ -349,7 +524,9 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 	r := mcpToolCallResponse{Content: []map[string]any{}}
 
 	op := toolOperation(req.Name)
-	if op != "" {
+	// get/resolve run their whole gate chain (name, existence, DENY, lock)
+	// in gateSecretRead; every other gated tool keeps the mode check first.
+	if op != "" && req.Name != "omaseal_get" && req.Name != "omaseal_resolve" {
 		if err := CheckAgentOperation(op); err != nil {
 			return toolErrorResp(req, err)
 		}
@@ -368,7 +545,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		if err := checkManifestPolicy(service, account); err != nil {
+		if err := gateSecretRead(req.context(), req.Name, service, account, true); err != nil {
 			return toolErrorResp(req, err)
 		}
 		v, err := storeGet(service, account)
@@ -393,10 +570,10 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		if err := checkManifestPolicy(service, account); err != nil {
+		if err := gateSecretRead(req.context(), req.Name, service, account, false); err != nil {
 			return toolErrorResp(req, err)
 		}
-		v, err := Resolve(context.Background(), service, account, true, false)
+		v, err := Resolve(req.context(), service, account, true, false)
 		if err != nil {
 			return toolErrorResp(req, err)
 		}

@@ -343,3 +343,45 @@ func TestMCPSetPayloadCannotWriteDeniedName(t *testing.T) {
 		t.Fatal("denied set must not write")
 	}
 }
+
+func TestMCPGateDenyBeatsLockedSession(t *testing.T) {
+	cfg, ms := mcpFixture(t)
+	writeAgentPolicy(t, cfg, "ask", false) // no session written
+	writeManifest(t, cfg, "DENY bank/*\n")
+	_ = ms.set("bank", "root", "sekrit")
+	for _, tool := range []string{"omaseal_get", "omaseal_resolve"} {
+		isErr, txt := mcpIsError(t, mcpCall(tool, map[string]any{"service": "bank", "account": "root"}))
+		if !isErr || !strings.Contains(txt, "manifest_denied") || strings.Contains(txt, "agent_unauthorized") {
+			t.Fatalf("%s: DENY in a locked store must report manifest_denied: %q", tool, txt)
+		}
+	}
+}
+
+func TestMCPGateModeLockBeatsExistingAllowSecret(t *testing.T) {
+	cfg, ms := mcpFixture(t)
+	writeAgentPolicy(t, cfg, "lock", false)
+	writeManifest(t, cfg, "ALLOW svc/*\n")
+	_ = ms.set("svc", "acct", "sekrit")
+	for _, tool := range []string{"omaseal_get", "omaseal_resolve"} {
+		isErr, txt := mcpIsError(t, mcpCall(tool, map[string]any{"service": "svc", "account": "acct"}))
+		if !isErr || !strings.Contains(txt, "agent_locked") {
+			t.Fatalf("%s: mode lock with an ALLOW secret must report agent_locked: %q", tool, txt)
+		}
+	}
+}
+
+func TestMCPGateInvalidNameAndUnknownName(t *testing.T) {
+	cfg, ms := mcpFixture(t)
+	writeAgentPolicy(t, cfg, "ask", false) // locked: no session
+	_ = ms.set("svc", "acct", "sekrit")
+	for _, bad := range []string{"svc\x1b[31m", "svc<script>", "svc\nx"} {
+		isErr, txt := mcpIsError(t, mcpCall("omaseal_get", map[string]any{"service": bad, "account": "acct"}))
+		if !isErr || !strings.Contains(txt, "invalid_name") {
+			t.Fatalf("name %q should be invalid_name: %q", bad, txt)
+		}
+	}
+	isErr, txt := mcpIsError(t, mcpCall("omaseal_get", map[string]any{"service": "svc", "account": "nope"}))
+	if !isErr || !strings.Contains(txt, "not_found") {
+		t.Fatalf("unknown well-formed name on a locked store should be not_found: %q", txt)
+	}
+}

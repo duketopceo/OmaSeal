@@ -42,4 +42,21 @@ var (
 	storeGet    = Get
 	storeSet    = Set
 	storeDelete = Delete
+	storeExists = secretIndexed
 )
+
+// secretIndexed reports whether service/account is in the store index. The
+// index lists names and metadata only, so it is readable while the store is
+// locked.
+func secretIndexed(service, account string) (bool, error) {
+	items, err := List(service)
+	if err != nil {
+		return false, err
+	}
+	for _, it := range items {
+		if it.Service == service && it.Account == account {
+			return true, nil
+		}
+	}
+	return false, nil
+}
