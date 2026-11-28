@@ -83,6 +83,38 @@ keyring store, those credentials already live in the shared store.
 Either way, `omaseal run` covers the *other* keys Codex MCP servers and
 shell tools need.
 
+## Unlock on demand and client timeouts
+
+When an agent asks for a secret while OmaSeal is locked, the MCP server shows
+one passphrase prompt on the owner's screen and the waiting call resumes after
+unlock. The prompt runs for up to 120 s. No prompt is shown without a
+graphical session, over SSH, or while the screen is locked (the call returns
+`unlock_unavailable` at once). The lock watcher (`contrib/omaseal-lock-watch`)
+supplies the screen-locked signal.
+
+How long a call waits depends on the client, identified from the MCP
+`initialize` `clientInfo.name`:
+
+| Client | Tool timeout | Behaviour |
+| --- | --- | --- |
+| Claude Code, OpenCode | hours | waits the full 120 s |
+| Codex, Cursor | about 60 s | gets `unlock_pending` at 50 s; the prompt stays open, retry the call to rejoin it |
+| unknown | assumed short | same as Codex and Cursor |
+
+`unlock_pending` is not a final answer. Retry and the call joins the open
+prompt.
+
+Codex users who want the full wait set both of these together, in the Codex
+config and the `omaseal` MCP server environment:
+
+```toml
+tool_timeout_sec = 150
+# env for the omaseal MCP server
+OMASEAL_MCP_WAIT_SECONDS = 120
+```
+
+`OMASEAL_MCP_WAIT_SECONDS` overrides the wait for every client.
+
 ## What `omaseal run` is not
 
 - It does not weaken the manifest/presence boundary — those govern the

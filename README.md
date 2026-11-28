@@ -471,6 +471,24 @@ To feed secrets to *other* MCP servers without putting values in config
 files, wrap them in `omaseal run` — it works in every harness that takes a
 `command`. Per-harness details: [docs/harness-fit.md](docs/harness-fit.md).
 
+### Unlock on demand, screen-lock watcher, login unlock
+
+When an agent needs a secret while OmaSeal is locked, the MCP server asks you
+once, on your own screen. No prompt appears over SSH, without a graphical
+session, or while the screen is locked. Two user units support this; running
+`install.sh` from a repo checkout installs and enables both (it does not start
+them):
+
+- `omaseal-lock-watch.service` runs `omaseal-lock-watch`, which locks OmaSeal
+  when the screen locks and keeps a screen-locked marker fresh while it stays
+  locked.
+- `omaseal-login-unlock.service` offers one unlock prompt after login;
+  dismissing it is fine.
+
+If you already run a hand-installed lock watcher, remove it so two are not
+running. Client timeouts and the Codex pairing are in
+[docs/harness-fit.md](docs/harness-fit.md#unlock-on-demand-and-client-timeouts).
+
 ## Manifest audit + Jev (optional)
 
 `omaseal manifest audit` lints `ai-manifest.txt` against the live keyring —

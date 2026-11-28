@@ -1,0 +1,15 @@
+# One unlock prompt at login. Dismissing or failing it is fine: the "-" prefix
+# keeps the unit from being marked failed, and Type=oneshot never retries.
+# install.sh rewrites ExecStart to the installed binary path.
+[Unit]
+Description=OmaSeal unlock at login
+Documentation=https://github.com/duketopceo/OmaSeal
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/bin/omaseal agent unlock
+
+[Install]
+WantedBy=graphical-session.target

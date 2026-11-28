@@ -212,3 +212,52 @@ func TestContribUnitMatchesTemplate(t *testing.T) {
 		t.Fatalf("contrib unit drifted from svcUnitContents:\n--- contrib ---\n%s\n--- embedded ---\n%s", got, svcUnitContents)
 	}
 }
+
+// TestContribWatcherUnits pins the lock-watch and login-unlock units: each has
+// exactly one ExecStart (install.sh rewrites that line to the installed
+// binary), it points at the binary the unit is meant to run, the login unit
+// cannot be marked failed or retried, and the watcher script ships executable
+// and writes the marker the coordinator reads.
+func TestContribWatcherUnits(t *testing.T) {
+	cases := []struct {
+		file, execStart string
+		mustHave        []string
+	}{
+		{"omaseal-lock-watch.service", "ExecStart=/usr/bin/omaseal-lock-watch",
+			[]string{"Restart=on-failure", "PartOf=graphical-session.target", "After=graphical-session.target", "WantedBy=graphical-session.target"}},
+		{"omaseal-login-unlock.service", "ExecStart=-/usr/bin/omaseal agent unlock",
+			[]string{"Type=oneshot", "After=graphical-session.target", "WantedBy=graphical-session.target"}},
+	}
+	for _, c := range cases {
+		raw, err := os.ReadFile("../contrib/" + c.file)
+		if err != nil {
+			t.Fatalf("%s: %v", c.file, err)
+		}
+		text := string(raw)
+		if n := strings.Count(text, "\nExecStart="); n != 1 {
+			t.Errorf("%s: want exactly one ExecStart, got %d", c.file, n)
+		}
+		for _, want := range append([]string{c.execStart}, c.mustHave...) {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s missing %q", c.file, want)
+			}
+		}
+		if c.file == "omaseal-login-unlock.service" && strings.Contains(text, "\nRestart=") {
+			t.Errorf("%s must not retry", c.file)
+		}
+	}
+	info, err := os.Stat("../contrib/omaseal-lock-watch")
+	if err != nil {
+		t.Fatalf("watcher script: %v", err)
+	}
+	if info.Mode()&0o111 == 0 {
+		t.Error("contrib/omaseal-lock-watch is not executable")
+	}
+	script, err := os.ReadFile("../contrib/omaseal-lock-watch")
+	if err != nil {
+		t.Fatalf("watcher script: %v", err)
+	}
+	if !strings.Contains(string(script), unlockScreenLockedMarker) {
+		t.Errorf("watcher script does not use marker name %q", unlockScreenLockedMarker)
+	}
+}

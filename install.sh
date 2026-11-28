@@ -4,6 +4,8 @@ set -euo pipefail
 DRY_RUN=false
 PREFIX="${HOME}/.local"
 BIN_DIR="${PREFIX}/bin"
+UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
   echo "Usage: $0 [--dry-run] [--prefix <dir>]"
@@ -75,6 +77,8 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "[dry-run] Would run ${BIN_DIR}/omaseal.new --version"
   echo "[dry-run] Would rename ${BIN_DIR}/omaseal -> ${BIN_DIR}/omaseal.previous"
   echo "[dry-run] Would move ${BIN_DIR}/omaseal.new -> ${BIN_DIR}/omaseal"
+  echo "[dry-run] If run from a repo checkout: would install contrib/omaseal-lock-watch to ${BIN_DIR}"
+  echo "[dry-run] and the lock-watch and login-unlock user units to ${UNIT_DIR}, then enable them (not start)"
   exit 0
 fi
 
@@ -149,6 +153,28 @@ fi
 mv -f "$NEW_BIN" "$OLD_BIN"
 echo "OmaSeal installed to ${OLD_BIN}"
 echo "Previous binary kept at ${PREV_BIN} for rollback."
+
+# Screen-lock watcher and login unlock unit. They ship in the repo, not in the
+# release tarball, so they are installed only when this script runs from a
+# checkout. Units are enabled, never started: starting the login unit would
+# prompt for the passphrase during install. Re-running is idempotent.
+if [[ -f "${SCRIPT_DIR}/contrib/omaseal-lock-watch" ]]; then
+  install -Dm755 "${SCRIPT_DIR}/contrib/omaseal-lock-watch" "${BIN_DIR}/omaseal-lock-watch"
+  mkdir -p "$UNIT_DIR"
+  sed "s|^ExecStart=.*|ExecStart=${BIN_DIR}/omaseal-lock-watch|" \
+    "${SCRIPT_DIR}/contrib/omaseal-lock-watch.service" >"${UNIT_DIR}/omaseal-lock-watch.service"
+  sed "s|^ExecStart=.*|ExecStart=-${BIN_DIR}/omaseal agent unlock|" \
+    "${SCRIPT_DIR}/contrib/omaseal-login-unlock.service" >"${UNIT_DIR}/omaseal-login-unlock.service"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload || true
+    systemctl --user enable omaseal-lock-watch.service omaseal-login-unlock.service ||
+      echo "NOTE: could not enable the user units; run: systemctl --user enable omaseal-lock-watch.service omaseal-login-unlock.service"
+    echo "Enabled omaseal-lock-watch.service and omaseal-login-unlock.service (they start at your next login)."
+    echo "If you run a hand-installed lock watcher, remove it so two are not running."
+  fi
+else
+  echo "Skipping lock watcher and login unlock units (run install.sh from a repo checkout to install them)."
+fi
 
 if ! echo "$PATH" | tr ':' '\n' | grep -qx "$BIN_DIR"; then
   echo ""

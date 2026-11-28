@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Lock OmaSeal whenever the desktop session locks, and keep the screen-locked
+# marker fresh while it stays locked.
+#
+# The MCP unlock coordinator (unlock-on-demand) treats the marker
+# $XDG_RUNTIME_DIR/omaseal/screen-locked as "screen locked" only while its
+# mtime is under 10 s old, so this watcher rewrites it on every poll while
+# locked and removes it on unlock. A dead watcher therefore cannot block
+# prompting.
+#
+# Lock-state source: omarchy-hyprland-session-locked when present
+# (0 = locked, 2 = unknown, anything else = unlocked), else
+# `loginctl show-session -p LockedHint` (yes/no).
+
+set -u
+
+OMASEAL_BIN="${OMASEAL_BIN:-}"
+if [ -z "$OMASEAL_BIN" ]; then
+  here="$(dirname "$(readlink -f "$0")")"
+  if [ -x "$here/omaseal" ]; then OMASEAL_BIN="$here/omaseal"; else OMASEAL_BIN=omaseal; fi
+fi
+
+if [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+  marker_dir="$XDG_RUNTIME_DIR/omaseal"
+else
+  marker_dir="/tmp/omaseal-$(id -u)"
+fi
+marker="$marker_dir/screen-locked"
+
+# Prints 0 locked, 1 unlocked, 2 unknown.
+lock_state() {
+  local s hint
+  if command -v omarchy-hyprland-session-locked >/dev/null 2>&1; then
+    omarchy-hyprland-session-locked >/dev/null 2>&1
+    s=$?
+    case "$s" in 0) echo 0 ;; 2) echo 2 ;; *) echo 1 ;; esac
+    return
+  fi
+  if hint=$(loginctl show-session "${XDG_SESSION_ID:-}" -p LockedHint --value 2>/dev/null); then
+    case "$hint" in yes) echo 0 ;; no) echo 1 ;; *) echo 2 ;; esac
+    return
+  fi
+  echo 2
+}
+
+if ! command -v omarchy-hyprland-session-locked >/dev/null 2>&1 &&
+  { ! command -v loginctl >/dev/null 2>&1 || [ -z "${XDG_SESSION_ID:-}" ]; }; then
+  echo "omaseal-lock-watch: no lock-state source (need omarchy-hyprland-session-locked or loginctl with XDG_SESSION_ID); exiting" >&2
+  exit 0
+fi
+
+prev=1
+while sleep 2; do
+  s=$(lock_state)
+  if [ "$s" = 0 ]; then
+    mkdir -p "$marker_dir" && chmod 700 "$marker_dir"
+    : >"$marker"
+    if [ "$prev" != 0 ]; then
+      "$OMASEAL_BIN" agent lock >/dev/null 2>&1 && logger -t omaseal-lock-watch "screen locked: agent session revoked"
+    fi
+  elif [ "$s" = 1 ]; then
+    rm -f "$marker"
+  fi
+  [ "$s" != 2 ] && prev=$s
+done

@@ -1,0 +1,15 @@
+# Locks OmaSeal on screen lock and keeps the screen-locked marker fresh.
+# install.sh rewrites ExecStart to the installed binary directory.
+[Unit]
+Description=OmaSeal screen-lock watcher
+Documentation=https://github.com/duketopceo/OmaSeal
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/omaseal-lock-watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
