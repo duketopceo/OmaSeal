@@ -660,11 +660,25 @@ func PrintAgentStatus() {
 		}
 	}
 	expiry, ok := readSessionExpiry()
-	if ok && time.Now().UTC().Before(expiry) {
+	active := ok && time.Now().UTC().Before(expiry)
+	if active {
 		fmt.Fprintf(os.Stderr, "session:          active until %s\n", expiry.Format(time.RFC3339))
 	} else {
 		fmt.Fprintln(os.Stderr, "session:          none")
 	}
+	_, native := currentStore.(*nativeStore)
+	pending, cooldown, _ := unlockDemandStatus()
+	line := "locked"
+	if !agentLocked(p, active, native) {
+		line = "unlocked"
+	}
+	if pending {
+		line += ", unlock request open"
+	}
+	if cooldown > 0 {
+		line += fmt.Sprintf(", cooldown %ds", int((cooldown+time.Second-1)/time.Second))
+	}
+	fmt.Fprintf(os.Stderr, "access:           %s\n", line)
 }
 
 // agentStatusJSON returns the policy and session state as a JSON object for
@@ -708,11 +722,30 @@ func agentStatusJSON() (string, error) {
 		out["session_active"] = true
 		out["session_expires"] = expiry.Format(time.RFC3339)
 	}
+	pending, cooldown, _ := unlockDemandStatus()
+	out["locked"] = agentLocked(p, out["session_active"] == true, backend == "native")
+	out["unlock_pending"] = pending
+	out["cooldown_remaining_s"] = int((cooldown + time.Second - 1) / time.Second)
 	b, err := json.Marshal(out)
 	if err != nil {
 		return "", err
 	}
 	return string(b), nil
+}
+
+// agentLocked reports whether an agent call would need an unlock first (KTD9):
+// mode lock, ask mode without a live agent session, or a native store whose
+// session is not live. It never renews or creates a session.
+func agentLocked(p AgentPolicy, sessionActive, native bool) bool {
+	switch p.Mode {
+	case "lock":
+		return true
+	case "ask":
+		if !sessionActive {
+			return true
+		}
+	}
+	return native && !nativeSessionLive()
 }
 
 func unknownAgentError(name string) error {

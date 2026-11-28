@@ -301,25 +301,29 @@ func handleToolsCall(ctx context.Context, msg mcpMessage) *mcpResponse {
 // It is returned in the initialize result so agents pick up the convention
 // automatically, without the user having to write rules files.
 const mcpInstructions = `OmaSeal is the system keyring on this Omarchy machine — think macOS Keychain for agents. ` +
-	`When you need an API key, token, password, or other credential, call omaseal_resolve or omaseal_get with a ` +
-	`service and account name (for example service="openrouter", account="default") instead of asking the user to ` +
-	`paste secrets, reading .env files, or grepping dotfiles. When the user gives you a new credential to keep, ` +
-	`store it with omaseal_set — never write secrets to files, dotfiles, shell arguments, or logs. ` +
-	`When the USER needs to type or paste the credential, call omaseal_ask_save instead: it opens a masked ` +
-	`system dialog, stores the answer, and the value never passes through your context. ` +
-	`To use a secret without seeing it, call omaseal_run with a command argv and an env map of NAME to service/account: ` +
-	`the command runs with the secrets set and only its exit code and output come back, with the values replaced by ***. ` +
+	`When you need an API key, token, password, or other credential, ask OmaSeal for it by service and account name ` +
+	`(for example service="openrouter", account="default") instead of asking the user to paste secrets, reading .env files, ` +
+	`or grepping dotfiles. Use a secret through omaseal_run: pass a command argv and an env map of NAME to service/account, ` +
+	`and the command runs with the secrets set while only its exit code and output come back, with the values replaced by ***. ` +
 	`That scrubbing prevents accidental exposure, not a command that deliberately encodes a secret. ` +
+	`When the owner's policy allows direct reads, omaseal_get and omaseal_resolve return the value; if they answer use_inject, ` +
+	`switch to omaseal_run. ` +
+	`If the store is locked, the owner is asked on their own screen and your call waits for the answer; you never need to ask ` +
+	`the user to unlock anything. If a call answers unlock_pending, the request is still open: call again once to keep waiting. ` +
+	`If it answers unlock_declined, unlock_timeout or unlock_unavailable, tell the user briefly that the secret was not available ` +
+	`and continue without it; do not retry until the cooldown it names has passed. ` +
+	`omaseal_status reports whether the store is locked, whether an unlock request is pending, and any cooldown remaining. ` +
+	`When the user gives you a new credential to keep, store it with omaseal_set — never write secrets to files, dotfiles, ` +
+	`shell arguments, or logs. When the USER needs to type or paste the credential, call omaseal_ask_save instead: it opens ` +
+	`a masked system dialog, stores the answer, and the value never passes through your context. ` +
 	`omaseal_list returns service/account metadata only (no values) and is safe for discovering what is stored. ` +
 	`A stored omaseal://<service>/<account> reference may be passed verbatim in the service field of any tool. ` +
 	`omaseal_stats reports per-secret access counts so you can find the credential the user means by its usage. ` +
 	`When you discover a stored credential has leaked (printed to a log, committed to a file, left in a transcript), ` +
 	`call omaseal_flag to mark it for rotation — every later read then carries a warning until it is replaced with omaseal_set. ` +
-	`Per-secret access is governed by ~/.config/omaseal/ai-manifest.txt: ALLOW secrets read freely, ` +
-	`ASK secrets need an unlocked session, DENY secrets are refused with code manifest_denied. ` +
-	`If a call fails with code agent_unauthorized, tell the user to run "omaseal agent unlock"; ` +
-	`for manifest_denied, do not retry — suggest the user review the rule with "omaseal manifest check <service> <account>"; ` +
-	`for not_found, suggest "omaseal set <service> <account>" or omaseal_set.`
+	`The owner's per-secret policy decides what agents may use: a secret the policy denies answers manifest_denied, ` +
+	`and agent access the owner has locked answers agent_locked; do not retry either, tell the user briefly and continue without the secret. ` +
+	`For not_found, the secret is not stored; offer to store it with omaseal_set or omaseal_ask_save.`
 
 func initMCPResult() map[string]any {
 	return map[string]any{
@@ -339,7 +343,7 @@ var mcpToolsResult = map[string]any{
 	"tools": []map[string]any{
 		{
 			"name":        "omaseal_get",
-			"description": "Retrieve a stored secret from the local OmaSeal keyring. Use this when the user or a provider needs the value at runtime. Does not fall back to 1Password/Bitwarden and does not trigger a fingerprint gate. A stored omaseal://<service>/<account> reference may be passed verbatim in the service field.",
+			"description": "Retrieve a stored secret from the local OmaSeal keyring. Prefer omaseal_run, which uses a secret without showing it to you. Does not fall back to 1Password/Bitwarden. If the store is locked the owner is asked and the call waits; on unlock_pending call again once, on unlock_declined or unlock_timeout continue without the secret. When the owner set inject-only it answers use_inject: use omaseal_run instead. A stored omaseal://<service>/<account> reference may be passed verbatim in the service field.",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{"service": map[string]string{"type": "string"}, "account": map[string]string{"type": "string"}},
@@ -366,7 +370,7 @@ var mcpToolsResult = map[string]any{
 		},
 		{
 			"name":        "omaseal_resolve",
-			"description": "Resolve a secret from local keyring, 1Password, or Bitwarden. Caches the result locally. Safe for noninteractive calls. A stored omaseal://<service>/<account> reference may be passed verbatim in the service field.",
+			"description": "Resolve a secret from local keyring, 1Password, or Bitwarden. Caches the result locally. If the store is locked the owner is asked and the call waits; on unlock_pending call again once, on unlock_declined or unlock_timeout continue without the secret. When the owner set inject-only it answers use_inject: use omaseal_run instead. A stored omaseal://<service>/<account> reference may be passed verbatim in the service field.",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{"service": map[string]string{"type": "string"}, "account": map[string]string{"type": "string"}},
@@ -388,7 +392,7 @@ var mcpToolsResult = map[string]any{
 		},
 		{
 			"name":        "omaseal_ask_save",
-			"description": "Ask the USER to enter a secret via a masked system dialog, then store it under service/account. Use this whenever the human must supply the credential — the value is collected by the OS dialog and never passes through your context or this tool call. Returns ok on save; cancelled/locked errors tell you what the user should do next.",
+			"description": "Ask the USER to enter a secret via a masked system dialog, then store it under service/account. Use this whenever the human must supply the credential — the value is collected by the OS dialog and never passes through your context or this tool call. Returns ok on save; if the dialog is cancelled or unavailable, tell the user briefly and continue.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -453,7 +457,7 @@ var mcpToolsResult = map[string]any{
 		},
 		{
 			"name":        "omaseal_status",
-			"description": "Report the agent trust policy and session state (mode, unlock status, expiry, keep-alive). Read-only and non-secret; unlocking stays a human-only action.",
+			"description": "Report the agent trust policy and session state (mode, session and expiry, keep-alive, agent_reads) plus locked, unlock_pending and cooldown_remaining_s. Read-only and non-secret; unlocking is only ever done by the owner on their own screen.",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -962,7 +966,7 @@ func errResp(req mcpToolCall, err error) *mcpResponse {
 func toolErrorResp(req mcpToolCall, err error) *mcpResponse {
 	text := err.Error()
 	if code := codeFromError(err); code != "" {
-		text = text + " (code: " + code + ", help: " + helpFromError(err) + ")"
+		text = text + " (code: " + code + ", help: " + mcpAgentHelp(code, helpFromError(err)) + ")"
 	}
 	return &mcpResponse{JSONRPC: "2.0", Result: map[string]any{
 		"content": []map[string]any{{"type": "text", "text": text}},
@@ -983,4 +987,40 @@ func mcpUnlockWait(client string) time.Duration {
 		return unlockPromptWindow
 	}
 	return mcpShortWait
+}
+
+// mcpAgentHelp is the help string for the MCP surface (R5, R14). The CLI
+// keeps its own help strings, which are commands for a person; an agent must
+// never be pointed at a command, so known codes get an agent-written line and
+// any other help that reads like a command becomes a generic continue line.
+func mcpAgentHelp(code, help string) string {
+	switch code {
+	case "agent_unauthorized":
+		return "the store is locked; writes do not prompt — tell the user the store is locked and continue"
+	case "locked":
+		return "the store is locked; this call does not prompt — tell the user briefly and continue without the secret"
+	case "agent_locked":
+		return "agent access is locked by the owner; continue without secrets"
+	case "manifest_denied":
+		return "the owner's policy denies agent access to this secret; do not retry, continue without it"
+	case "manifest_error":
+		return "the owner's access policy cannot be read; tell the user briefly and continue without the secret"
+	case "not_found":
+		return "no such secret is stored; offer to store it with omaseal_set or omaseal_ask_save"
+	case "invalid_name":
+		return "use a plain service and account name without control characters or angle brackets"
+	case "invalid_sort":
+		return "sort must be used, recent or name"
+	}
+	if help != "" && !helpLooksLikeCommand(help) {
+		return help
+	}
+	return "this failed on the owner's side; tell the user briefly and continue without it"
+}
+
+func helpLooksLikeCommand(h string) bool {
+	l := strings.ToLower(h)
+	return strings.Contains(l, "omaseal ") || strings.Contains(h, "`") ||
+		strings.Contains(l, "run ") || strings.Contains(l, "install ") || strings.Contains(l, "restart ") ||
+		strings.Contains(l, "--") || strings.Contains(l, "set {")
 }

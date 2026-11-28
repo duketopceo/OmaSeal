@@ -132,8 +132,9 @@ func TestAgentStatusJSONKeySetIsStable(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.stdout), &m); err != nil {
 		t.Fatalf("agent status --json is not JSON: %v\n%q", err, r.stdout)
 	}
-	want := []string{"agent_reads", "agents", "allow_ungated", "backend", "fprintd_available", "keep_alive",
-		"mode", "presence_gate", "primary_agent", "session_active", "session_minutes"}
+	// locked, unlock_pending and cooldown_remaining_s are the deliberate KTD9 additions.
+	want := []string{"agent_reads", "agents", "allow_ungated", "backend", "cooldown_remaining_s", "fprintd_available", "keep_alive",
+		"locked", "mode", "presence_gate", "primary_agent", "session_active", "session_minutes", "unlock_pending"}
 	if got := keysOf(m); !reflect.DeepEqual(got, want) {
 		t.Fatalf("agent status --json keys changed:\n got %v\nwant %v", got, want)
 	}
