@@ -152,7 +152,7 @@ func newUnlockCoordinator() *unlockCoordinator {
 		prompt:    unlockPromptSeam,
 		notify:    unlockNotifySeam,
 		unlock:    realUnlockWithPassphrase,
-		live:      nativeSessionLive,
+		live:      unlockSessionsLive,
 		supported: nativeStoreSupportsUnlock,
 		pidAlive:  pidIsAlive,
 		observed:  requesterName,
@@ -467,6 +467,18 @@ func newUnlockReqID() string {
 func nativeSessionLive() bool {
 	ns, ok := currentStore.(*nativeStore)
 	return ok && ns.sessionLive()
+}
+
+// unlockSessionsLive is the coordinator's success test: an unlock counts only
+// once both the native session and the agent session are live, so a caller
+// never sees ok in the gap between the two writes, and a native session left
+// without an agent session still prompts.
+func unlockSessionsLive() bool {
+	if !nativeSessionLive() {
+		return false
+	}
+	exp, ok := readSessionExpiry()
+	return ok && agentNow().Before(exp)
 }
 
 func nativeStoreSupportsUnlock() bool {
