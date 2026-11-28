@@ -189,6 +189,9 @@ func logMCPCall(req mcpToolCall, resp *mcpResponse, waited time.Duration) {
 			target += "/" + a.Account
 		}
 	}
+	if resp.logTarget != "" {
+		target = resp.logTarget
+	}
 	target = strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\t' {
 			return '_'
@@ -228,6 +231,9 @@ type mcpResponse struct {
 	Error   *mcpError       `json:"error,omitempty"`
 	// logCode is the result code for the access log line; empty means ok.
 	logCode string
+	// logTarget replaces the service/account target in the access line;
+	// omaseal_run uses it for secret names and the command base name.
+	logTarget string
 }
 
 type mcpError struct {
@@ -300,6 +306,9 @@ const mcpInstructions = `OmaSeal is the system keyring on this Omarchy machine â
 	`store it with omaseal_set â€” never write secrets to files, dotfiles, shell arguments, or logs. ` +
 	`When the USER needs to type or paste the credential, call omaseal_ask_save instead: it opens a masked ` +
 	`system dialog, stores the answer, and the value never passes through your context. ` +
+	`To use a secret without seeing it, call omaseal_run with a command argv and an env map of NAME to service/account: ` +
+	`the command runs with the secrets set and only its exit code and output come back, with the values replaced by ***. ` +
+	`That scrubbing prevents accidental exposure, not a command that deliberately encodes a secret. ` +
 	`omaseal_list returns service/account metadata only (no values) and is safe for discovering what is stored. ` +
 	`A stored omaseal://<service>/<account> reference may be passed verbatim in the service field of any tool. ` +
 	`omaseal_stats reports per-secret access counts so you can find the credential the user means by its usage. ` +
@@ -334,6 +343,24 @@ var mcpToolsResult = map[string]any{
 				"type":       "object",
 				"properties": map[string]any{"service": map[string]string{"type": "string"}, "account": map[string]string{"type": "string"}},
 				"required":   []string{"service"},
+			},
+		},
+		{
+			"name": "omaseal_run",
+			"description": "Run a command with stored secrets set as environment variables and get back only its exit code and output; you never see the secret values. " +
+				"env maps a variable name to a service/account pair or omaseal:// reference. command is an argv array (no shell; use [\"sh\",\"-c\",...] if you need one). " +
+				"Every injected value is replaced with *** in stdout and stderr (each capped at 64 KiB). " +
+				"Scrubbing prevents accidental exposure only; it cannot stop a command that deliberately encodes a secret (base64, hex, split output), so do not run untrusted commands.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command": map[string]any{"type": "array", "items": map[string]string{"type": "string"}, "minItems": 1, "description": "argv; the first element is the program"},
+					"env": map[string]any{"type": "object", "minProperties": 1, "additionalProperties": map[string]string{"type": "string"},
+						"description": "NAME -> service/account or omaseal://service/account"},
+					"cwd":       map[string]string{"type": "string", "description": "working directory"},
+					"timeout_s": map[string]any{"type": "integer", "minimum": 1, "maximum": mcpRunMaxTimeout, "default": mcpRunDefaultTimeout},
+				},
+				"required": []string{"command", "env"},
 			},
 		},
 		{
@@ -459,7 +486,7 @@ type mcpToolCallResponse struct {
 
 func toolOperation(name string) string {
 	switch name {
-	case "omaseal_get":
+	case "omaseal_get", "omaseal_run":
 		return "get"
 	case "omaseal_resolve":
 		return "resolve"
@@ -678,13 +705,16 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 	op := toolOperation(req.Name)
 	// get/resolve run their whole gate chain (name, existence, DENY, lock)
 	// in gateSecretRead; every other gated tool keeps the mode check first.
-	if op != "" && req.Name != "omaseal_get" && req.Name != "omaseal_resolve" {
+	if op != "" && req.Name != "omaseal_get" && req.Name != "omaseal_resolve" && req.Name != "omaseal_run" {
 		if err := CheckAgentOperation(op); err != nil {
 			return toolErrorResp(req, err)
 		}
 	}
 
 	switch req.Name {
+	case "omaseal_run":
+		return callMCPRun(req)
+
 	case "omaseal_get":
 		var a struct {
 			Service string `json:"service"`
