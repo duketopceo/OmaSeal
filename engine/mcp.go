@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +27,8 @@ func runMCP() {
 // cancellation; every other method is answered inline. Stdout writes are
 // serialized by one mutex so concurrent responses stay whole lines.
 func serveMCP(in io.Reader, out io.Writer) {
+	// A new stream starts with no client identity until it sends initialize.
+	setMCPClientName("")
 	scanner := bufio.NewScanner(in)
 	// Secrets (PEM bundles, service-account JSON) can exceed the 64KB default.
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -108,6 +111,96 @@ func serveMCP(in io.Reader, out io.Writer) {
 	wg.Wait()
 }
 
+// maxClientNameLen caps a sanitized client name (KTD8).
+const maxClientNameLen = 48
+
+// sanitizeClientName reduces a client-reported name to [A-Za-z0-9._-], at
+// most 48 characters; an empty result becomes "unknown". The name is
+// self-reported, so everything built from it (log lines, prompts) must use
+// this form.
+func sanitizeClientName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= maxClientNameLen {
+			break
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
+
+// mcpClient holds the client name captured from initialize. Tool calls run
+// on their own goroutines, so reads and writes go through the mutex.
+var mcpClient struct {
+	mu   sync.RWMutex
+	name string
+}
+
+// setMCPClientName stores the sanitized client name.
+func setMCPClientName(raw string) {
+	mcpClient.mu.Lock()
+	mcpClient.name = sanitizeClientName(raw)
+	mcpClient.mu.Unlock()
+}
+
+// mcpClientName returns the sanitized client name from initialize, or
+// "unknown" when none was reported.
+func mcpClientName() string {
+	mcpClient.mu.RLock()
+	defer mcpClient.mu.RUnlock()
+	if mcpClient.name == "" {
+		return "unknown"
+	}
+	return mcpClient.name
+}
+
+// mcpWaitKey carries a per-call wait recorder in the call context.
+type mcpWaitKey struct{}
+
+// recordMCPWait notes time a call spent waiting on the owner (an unlock
+// prompt); the access log line reports it as waited=<whole seconds>. It is
+// a no-op for a context that did not come from handleToolsCall.
+func recordMCPWait(ctx context.Context, d time.Duration) {
+	if p, ok := ctx.Value(mcpWaitKey{}).(*atomic.Int64); ok {
+		p.Add(int64(d))
+	}
+}
+
+// logMCPCall writes the one access line for a tools/call: tool, target,
+// client, result and seconds waited. Target spaces become "_" so the line
+// stays splittable by the stats parser.
+func logMCPCall(req mcpToolCall, resp *mcpResponse, waited time.Duration) {
+	var a struct {
+		Service string `json:"service"`
+		Account string `json:"account"`
+	}
+	_ = json.Unmarshal(req.Arguments, &a)
+	target := "-"
+	if a.Service != "" {
+		target = a.Service
+		if a.Account != "" {
+			target += "/" + a.Account
+		}
+	}
+	target = strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' {
+			return '_'
+		}
+		return r
+	}, target)
+	result := resp.logCode
+	if result == "" {
+		result = "ok"
+	}
+	WriteLog("mcp %s %s client=%s result=%s waited=%d", req.Name, target, mcpClientName(), result, int64(waited/time.Second))
+}
+
 // mcpIDKey normalizes a JSON-RPC id for the in-flight map.
 func mcpIDKey(raw json.RawMessage) string {
 	var buf bytes.Buffer
@@ -132,6 +225,8 @@ type mcpResponse struct {
 	ID      json.RawMessage `json:"id,omitempty"`
 	Result  any             `json:"result,omitempty"`
 	Error   *mcpError       `json:"error,omitempty"`
+	// logCode is the result code for the access log line; empty means ok.
+	logCode string
 }
 
 type mcpError struct {
@@ -158,6 +253,13 @@ func handleMCPMessage(raw []byte) *mcpResponse {
 	}
 	switch msg.Method {
 	case "initialize":
+		var ip struct {
+			ClientInfo struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
+		}
+		_ = json.Unmarshal(msg.Params, &ip)
+		setMCPClientName(ip.ClientInfo.Name)
 		return &mcpResponse{JSONRPC: "2.0", ID: msg.ID, Result: initMCPResult()}
 	case "notifications/initialized":
 		return nil
@@ -178,16 +280,12 @@ func handleToolsCall(ctx context.Context, msg mcpMessage) *mcpResponse {
 	if err := json.Unmarshal(msg.Params, &req); err != nil {
 		return &mcpResponse{JSONRPC: "2.0", ID: msg.ID, Error: newMCPError(-32602, "invalid params: "+err.Error())}
 	}
-	var p struct {
-		Service string `json:"service"`
-		Account string `json:"account"`
-	}
-	_ = json.Unmarshal(req.Arguments, &p)
-	WriteLog("mcp tool: %s %s/%s", req.Name, p.Service, p.Account)
+	var waited atomic.Int64
 	req.startedAt = time.Now()
-	req.ctx = ctx
+	req.ctx = context.WithValue(ctx, mcpWaitKey{}, &waited)
 	resp := mcpCallTool(req)
 	resp.ID = msg.ID
+	logMCPCall(req, resp, time.Duration(waited.Load()))
 	return resp
 }
 
@@ -552,7 +650,6 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		WriteLog("access %s/%s caller=mcp", service, account)
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": v})
 		if w := rotationWarning(service, account); w != "" {
 			r.Content = append(r.Content, map[string]any{"type": "text", "text": w})
@@ -577,7 +674,6 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		WriteLog("access %s/%s caller=mcp", service, account)
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": v})
 		if w := rotationWarning(service, account); w != "" {
 			r.Content = append(r.Content, map[string]any{"type": "text", "text": w})
@@ -764,38 +860,16 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": status})
 
 	default:
-		return &mcpResponse{JSONRPC: "2.0", Error: newMCPError(-32602, "unknown tool: "+req.Name)}
+		return &mcpResponse{JSONRPC: "2.0", Error: newMCPError(-32602, "unknown tool: "+req.Name), logCode: "unknown_tool"}
 	}
 	return &mcpResponse{JSONRPC: "2.0", Result: r}
 }
 
-// logMCPFailure records a telemetry line for a failed tool call — the surface
-// where agents experience errors and hangs. Successes already emit access
-// lines; failures returned isError responses that left no trace.
-func logMCPFailure(req mcpToolCall, err error) {
-	var a struct {
-		Service string `json:"service"`
-		Account string `json:"account"`
-	}
-	_ = json.Unmarshal(req.Arguments, &a)
-	target := a.Service
-	if a.Account != "" {
-		target += "/" + a.Account
-	}
-	start := req.startedAt
-	if start.IsZero() {
-		start = time.Now()
-	}
-	logOpResult("mcp-"+req.Name, target, start, err)
-}
-
 func errResp(req mcpToolCall, err error) *mcpResponse {
-	logMCPFailure(req, err)
-	return &mcpResponse{JSONRPC: "2.0", Error: newMCPError(-32602, "invalid arguments for "+req.Name+": "+err.Error())}
+	return &mcpResponse{JSONRPC: "2.0", Error: newMCPError(-32602, "invalid arguments for "+req.Name+": "+err.Error()), logCode: "invalid_arguments"}
 }
 
 func toolErrorResp(req mcpToolCall, err error) *mcpResponse {
-	logMCPFailure(req, err)
 	text := err.Error()
 	if code := codeFromError(err); code != "" {
 		text = text + " (code: " + code + ", help: " + helpFromError(err) + ")"
@@ -803,5 +877,5 @@ func toolErrorResp(req mcpToolCall, err error) *mcpResponse {
 	return &mcpResponse{JSONRPC: "2.0", Result: map[string]any{
 		"content": []map[string]any{{"type": "text", "text": text}},
 		"isError": true,
-	}}
+	}, logCode: codeFromError(err)}
 }

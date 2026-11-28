@@ -20,6 +20,15 @@ import (
 // explicit `access` line so agent traffic is tallied too.
 var accessLogRe = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+(?:get|reveal|resolve|access)\s+(.+?)(?:\s+caller=[a-z]+)?(?:\s+chain=[0-9a-f]{64})?\s*$`)
 
+// mcpAccessLogRe matches the one-line MCP call record
+// (`mcp <tool> <svc/acct> client=<name> result=<code> waited=<s>`) when it is
+// a successful secret read, so agent reads are tallied like `access` lines.
+var mcpAccessLogRe = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+mcp\s+omaseal_(?:get|resolve)\s+(\S+?/\S+?)\s+client=[A-Za-z0-9._-]+\s+result=ok\s+waited=\d+(?:\s+chain=[0-9a-f]{64})?\s*$`)
+
+// mcpResultRe matches any MCP call record and captures its result code;
+// every non-ok result is a failure for telemetry.
+var mcpResultRe = regexp.MustCompile(`^\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s+mcp\s+\S+\s+\S+\s+client=[A-Za-z0-9._-]+\s+result=(\w+)\s+waited=(\d+)(?:\s+chain=[0-9a-f]{64})?\s*$`)
+
 // opTelemetryRe matches the structured failure lines emitted by logOpResult.
 // Only failures are logged — successes already have stats lines — so every
 // match is an error or timeout worth counting.
@@ -128,6 +137,9 @@ func ParseAccessLogsFromFile(path string) (map[string]AccessStat, error) {
 		line := scanner.Text()
 		m := accessLogRe.FindStringSubmatch(line)
 		if m == nil {
+			m = mcpAccessLogRe.FindStringSubmatch(line)
+		}
+		if m == nil {
 			continue
 		}
 
@@ -187,7 +199,19 @@ func ParseOpTelemetry(path string) (*OpTelemetry, error) {
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
-		m := opTelemetryRe.FindStringSubmatch(scanner.Text())
+		line := scanner.Text()
+		if mm := mcpResultRe.FindStringSubmatch(line); mm != nil {
+			if mm[1] == "ok" {
+				continue
+			}
+			t.Failures++
+			if mm[1] == "keyring_timeout" {
+				t.Timeouts++
+			}
+			t.ByCode[mm[1]]++
+			continue
+		}
+		m := opTelemetryRe.FindStringSubmatch(line)
 		if m == nil {
 			continue
 		}

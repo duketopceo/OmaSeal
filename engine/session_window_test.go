@@ -451,8 +451,13 @@ func TestReadLogsCarryCaller(t *testing.T) {
 	SetLogOutput() // route log.Printf into the chained log file, as main does
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	// mcp
-	mcpCall("omaseal_get", map[string]any{"service": "svc", "account": "acct"})
+	// mcp: through the real tools/call dispatcher, which owns the one log line
+	// per MCP call (client, tool, target, result, waited).
+	var msg mcpMessage
+	if err := json.Unmarshal([]byte(mcpCallLine(1, "omaseal_get", `{"service":"svc","account":"acct"}`)), &msg); err != nil {
+		t.Fatal(err)
+	}
+	handleToolsCall(context.Background(), msg)
 	// ipc
 	resp, code := ipcDispatch("get", `{"service":"svc","account":"acct"}`, strings.NewReader(""))
 	if code != 0 {
@@ -467,13 +472,23 @@ func TestReadLogsCarryCaller(t *testing.T) {
 
 	log := readLogText(t)
 	for _, want := range []string{
-		"access svc/acct caller=mcp",
 		"access svc/acct caller=ipc",
 		"get svc/acct caller=cli",
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("log missing %q\n%s", want, log)
 		}
+	}
+	// The MCP line names the client too; which client depends on earlier tests
+	// in the run, so only the tool, target and result are pinned here.
+	mcpOK := false
+	for _, line := range strings.Split(log, "\n") {
+		if strings.Contains(line, "mcp omaseal_get svc/acct client=") && strings.Contains(line, " result=ok") {
+			mcpOK = true
+		}
+	}
+	if !mcpOK {
+		t.Errorf("log missing the MCP line for omaseal_get svc/acct with result=ok\n%s", log)
 	}
 	// Stats must still group by service/account, not by the caller suffix.
 	m := accessLogRe.FindStringSubmatch("2026/11/25 10:00:00 access svc/acct caller=mcp chain=" + strings.Repeat("a", 64))

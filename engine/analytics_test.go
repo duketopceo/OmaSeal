@@ -153,6 +153,38 @@ func TestAccessLogExactKeys(t *testing.T) {
 	}
 }
 
+// MCP calls log one structured line (client, result, waited). Successful
+// reads must still count in stats, and failures must still reach telemetry.
+func TestAccessStatsCountMCPStructuredLines(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "mcp.log")
+	data := `2026/11/27 10:00:00 mcp omaseal_get svc/acct client=claude-code result=ok waited=0
+2026/11/27 10:00:05 mcp omaseal_resolve svc/acct client=cursor result=ok waited=12 chain=` + strings.Repeat("b", 64) + `
+2026/11/27 10:00:09 mcp omaseal_get svc/acct client=cursor result=manifest_denied waited=0
+2026/11/27 10:00:10 mcp omaseal_list - client=cursor result=ok waited=0
+2026/11/27 10:00:11 access svc/acct caller=mcp
+`
+	if err := os.WriteFile(logPath, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := ParseAccessLogsFromFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stats[statKey("svc", "acct")].Count; got != 3 {
+		t.Fatalf("want 2 structured ok reads + 1 legacy line = 3, got %d (%+v)", got, stats)
+	}
+	if len(stats) != 1 {
+		t.Fatalf("denied/list lines must not create stats rows: %+v", stats)
+	}
+	telem, err := ParseOpTelemetry(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if telem.Failures != 1 || telem.ByCode["manifest_denied"] != 1 {
+		t.Fatalf("telemetry should count only the denied call: %+v", telem)
+	}
+}
+
 // TestAccessLogProducerParser bridges the WriteLog producers and the parser:
 // the emitted line shape must stay regex-compatible or this test fails.
 func TestAccessLogProducerParser(t *testing.T) {
