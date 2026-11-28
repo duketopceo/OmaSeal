@@ -111,6 +111,9 @@ func serveMCP(in io.Reader, out io.Writer) {
 	}
 	flightMu.Unlock()
 	wg.Wait()
+	// Prompts outlive their calls; end them and wait briefly so the GUI
+	// child and the flock do not outlive this process.
+	unlockLifecycleShutdown(3 * time.Second)
 }
 
 // maxClientNameLen caps a sanitized client name (KTD8).
@@ -289,7 +292,6 @@ func handleToolsCall(ctx context.Context, msg mcpMessage) *mcpResponse {
 		return &mcpResponse{JSONRPC: "2.0", ID: msg.ID, Error: newMCPError(-32602, "invalid params: "+err.Error())}
 	}
 	var waited atomic.Int64
-	req.startedAt = time.Now()
 	req.ctx = context.WithValue(ctx, mcpWaitKey{}, &waited)
 	resp := mcpCallTool(req)
 	resp.ID = msg.ID
@@ -426,7 +428,7 @@ var mcpToolsResult = map[string]any{
 		},
 		{
 			"name":        "omaseal_flag",
-			"description": "Mark a stored secret for rotation and attach a note. Use when you discover a credential has leaked — printed to a log, committed to a repo or file, left in a transcript, or exposed another way. The secret still reads normally, but every later get/resolve/list surface carries a warning until the value is replaced with omaseal_set (which clears the flag) or the flag is removed with omaseal_unflag.",
+			"description": "Mark a stored secret for rotation and attach a note. Use when you discover a credential has leaked — printed to a log, committed to a repo or file, left in a transcript, or exposed another way. The secret still reads normally, but every later get/resolve/run/list surface carries a warning until the value is replaced with omaseal_set (which clears the flag) or the flag is removed with omaseal_unflag.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -470,7 +472,6 @@ var mcpToolsResult = map[string]any{
 type mcpToolCall struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
-	startedAt time.Time
 	// ctx is cancelled when the client sends notifications/cancelled for
 	// this request; nil means context.Background().
 	ctx context.Context
@@ -563,10 +564,10 @@ func validAgentReadName(kind, v string) error {
 // Bitwarden and so may name a secret the local index does not hold.
 func gateSecretRead(ctx context.Context, tool, service, account string, requireIndex bool) error {
 	err := gateChain(tool, service, account, requireIndex)
-	if codeFromError(err) != "agent_unauthorized" {
+	if codeFromError(err) != "agent_unauthorized" || !mcpUnlockSupported() {
 		return err
 	}
-	if aerr := awaitUnlock(ctx, tool, service, account, err); aerr != nil {
+	if aerr := awaitUnlock(ctx, tool, service, account); aerr != nil {
 		return aerr
 	}
 	// The unlock may have changed anything: rerun the whole chain once.
@@ -604,10 +605,10 @@ func readSecretOnDemand(ctx context.Context, tool, service, account string, requ
 		return "", err
 	}
 	v, err := read()
-	if err == nil || codeFromError(err) != "locked" {
+	if err == nil || codeFromError(err) != "locked" || !mcpUnlockSupported() {
 		return v, err
 	}
-	if aerr := awaitUnlock(ctx, tool, service, account, err); aerr != nil {
+	if aerr := awaitUnlock(ctx, tool, service, account); aerr != nil {
 		return "", aerr
 	}
 	if gerr := gateChain(tool, service, account, requireIndex); gerr != nil {
@@ -620,7 +621,10 @@ func readSecretOnDemand(ctx context.Context, tool, service, account string, requ
 // real time or draws a prompt.
 var (
 	mcpRequestUnlock = requestUnlock
-	mcpNow           = time.Now
+	// mcpUnlockSupported gates the wait: a store with no passphrase unlock
+	// (secretservice, keychain) keeps its original error.
+	mcpUnlockSupported = nativeStoreSupportsUnlock
+	mcpNow             = time.Now
 	// mcpShortWait is the KTD4 wait for clients that cut calls near 60 s.
 	mcpShortWait = 50 * time.Second
 )
@@ -628,7 +632,7 @@ var (
 // awaitUnlock is the seam where on-demand unlock plugs in: it is called only
 // for a locked ask-mode session on a secret that exists, is not denied and
 // is not mode-locked, and returns nil once the caller may proceed.
-func awaitUnlock(ctx context.Context, tool, service, account string, locked error) error {
+func awaitUnlock(ctx context.Context, tool, service, account string) error {
 	client := mcpClientName()
 	start := mcpNow()
 	code, rem, err := mcpRequestUnlock(ctx, unlockRequest{Agent: client, Tool: tool, Service: service, Account: account}, mcpUnlockWait(client))
@@ -1011,6 +1015,10 @@ func mcpAgentHelp(code, help string) string {
 		return "use a plain service and account name without control characters or angle brackets"
 	case "invalid_sort":
 		return "sort must be used, recent or name"
+	case "use_inject":
+		return "call omaseal_run with a command argv and an env map instead"
+	case "invalid_input":
+		return "fix the arguments to match the omaseal_run input schema and call again"
 	}
 	if help != "" && !helpLooksLikeCommand(help) {
 		return help
@@ -1021,6 +1029,6 @@ func mcpAgentHelp(code, help string) string {
 func helpLooksLikeCommand(h string) bool {
 	l := strings.ToLower(h)
 	return strings.Contains(l, "omaseal ") || strings.Contains(h, "`") ||
-		strings.Contains(l, "run ") || strings.Contains(l, "install ") || strings.Contains(l, "restart ") ||
+		strings.Contains(strings.ReplaceAll(l, "omaseal_run", ""), "run ") || strings.Contains(l, "install ") || strings.Contains(l, "restart ") ||
 		strings.Contains(l, "--") || strings.Contains(l, "set {")
 }

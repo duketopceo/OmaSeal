@@ -47,13 +47,14 @@ func newUnlockFixture(t *testing.T, mode string) *unlockFixture {
 		}
 		return c
 	}
-	oldReq, oldNow, oldShort := mcpRequestUnlock, mcpNow, mcpShortWait
+	oldReq, oldNow, oldShort, oldSup := mcpRequestUnlock, mcpNow, mcpShortWait, mcpUnlockSupported
+	mcpUnlockSupported = func() bool { return true } // the test store is a memStore
 	mcpRequestUnlock = func(ctx context.Context, req unlockRequest, wait time.Duration) (string, time.Duration, error) {
 		f.calls.Add(1)
 		return mk().request(ctx, req, wait)
 	}
 	mcpNow = func() time.Time { return time.Now().Add(time.Duration(f.off.Load())) }
-	t.Cleanup(func() { mcpRequestUnlock, mcpNow, mcpShortWait = oldReq, oldNow, oldShort })
+	t.Cleanup(func() { mcpRequestUnlock, mcpNow, mcpShortWait, mcpUnlockSupported = oldReq, oldNow, oldShort, oldSup })
 	return f
 }
 
@@ -278,7 +279,7 @@ func TestMCPUnlockOutcomesCarryNamedCodesWithoutCommands(t *testing.T) {
 		code  string
 	}{
 		{"declined", func(t *testing.T, f *unlockFixture) {
-			f.w.promptFn = func(ctx context.Context, a, b, c string) (string, error) { return "", errors.New("cancelled") }
+			f.w.promptFn = func(ctx context.Context, a, b, c string) (string, error) { return "", errPromptCancelled }
 		}, "unlock_declined"},
 		{"unavailable", func(t *testing.T, f *unlockFixture) {
 			t.Setenv("WAYLAND_DISPLAY", "")

@@ -96,10 +96,13 @@ const (
 	defaultPromptLabel = "Secret:"
 )
 
+// passphrasePromptLabel is the field label for every native passphrase prompt.
+const passphrasePromptLabel = "Passphrase:"
+
 // guiPromptPassphrase asks for the native store passphrase; the title and
 // label say it is an unlock.
 func guiPromptPassphrase(ctx context.Context, desc string) (string, error) {
-	return guiPromptDialog(ctx, "OmaSeal: unlock", "Passphrase:", desc)
+	return guiPromptDialog(ctx, "OmaSeal: unlock", passphrasePromptLabel, desc)
 }
 
 // guiPromptDialog is guiPromptDesc with an explicit window title and field
@@ -300,6 +303,7 @@ type assuanConn struct {
 
 func dialAssuan(ctx context.Context, path string) (*assuanConn, error) {
 	cmd := exec.CommandContext(ctx, path)
+	detachPromptChild(cmd)
 	cmd.WaitDelay = 3 * time.Second // bound Wait when a child holds pipes open
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -630,6 +634,7 @@ func confirmZenity(ctx context.Context, path, title, desc string) error {
 		"--cancel-label=Deny",
 		fmt.Sprintf("--timeout=%d", int(guiPromptTimeout.Seconds())),
 	)
+	detachPromptChild(cmd)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {
@@ -665,6 +670,7 @@ func promptZenity(ctx context.Context, path, title, label, desc string) (string,
 		fmt.Sprintf("--timeout=%d", int(guiPromptTimeout.Seconds())),
 	)
 	var out bytes.Buffer
+	detachPromptChild(cmd)
 	cmd.Stdout = &out
 	cmd.Stderr = io.Discard
 	if err := cmd.Run(); err != nil {

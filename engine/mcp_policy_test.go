@@ -114,11 +114,12 @@ func TestMCPGetLockedModeRefuses(t *testing.T) {
 // agent_unauthorized into a prompt-or-unlock_unavailable outcome).
 func noUnlockPrompt(t *testing.T) {
 	t.Helper()
-	old := mcpRequestUnlock
+	old, oldSup := mcpRequestUnlock, mcpUnlockSupported
+	mcpUnlockSupported = func() bool { return true }
 	mcpRequestUnlock = func(context.Context, unlockRequest, time.Duration) (string, time.Duration, error) {
 		return unlockUnavailable, 0, nil
 	}
-	t.Cleanup(func() { mcpRequestUnlock = old })
+	t.Cleanup(func() { mcpRequestUnlock, mcpUnlockSupported = old, oldSup })
 }
 
 func TestMCPGetAskModeNoSessionRefuses(t *testing.T) {

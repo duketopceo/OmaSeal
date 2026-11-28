@@ -47,7 +47,6 @@ const (
 	unlockProbeCacheFor  = 5 * time.Second
 	unlockMaxTries       = 3
 	unlockNotifyTitle    = "OmaSeal unlock requested"
-	unlockLabel          = "Passphrase:"
 
 	// unlockScreenLockedMarker is the file, in the agent runtime dir, that the
 	// lock watcher rewrites on every poll while the screen is locked.
@@ -83,6 +82,43 @@ type unlockState struct {
 	DeadlineMS      int64  `json:"deadline_ms,omitempty"`
 	CooldownUntilMS int64  `json:"cooldown_until_ms,omitempty"`
 	CooldownCode    string `json:"cooldown_code,omitempty"`
+}
+
+// Lifecycle of detached prompts: serveMCP cancels the context on stdin EOF
+// and waits (bounded) for in-flight prompts, so a prompt and its GUI child
+// never outlive the process that holds the flock.
+var (
+	unlockLifeMu     sync.Mutex
+	unlockLifeCtx    context.Context
+	unlockLifeCancel context.CancelFunc
+	unlockPrompts    sync.WaitGroup
+)
+
+func unlockLifecycle() context.Context {
+	unlockLifeMu.Lock()
+	defer unlockLifeMu.Unlock()
+	if unlockLifeCtx == nil || unlockLifeCtx.Err() != nil {
+		unlockLifeCtx, unlockLifeCancel = context.WithCancel(context.Background())
+	}
+	return unlockLifeCtx
+}
+
+// unlockLifecycleShutdown cancels the lifecycle context and waits up to
+// bound for running prompts to record their outcome and release the flock.
+func unlockLifecycleShutdown(bound time.Duration) {
+	unlockLifeMu.Lock()
+	cancel := unlockLifeCancel
+	unlockLifeMu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	done := make(chan struct{})
+	go func() { unlockPrompts.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(bound):
+	}
 }
 
 type unlockCoordinator struct {
@@ -133,10 +169,16 @@ func requestUnlock(ctx context.Context, req unlockRequest, wait time.Duration) (
 	return newUnlockCoordinator().request(ctx, req, wait)
 }
 
-// unlockDemandStatus reports a pending prompt and any cooldown for status
-// output: pending, cooldown remaining and the code that started it.
-func unlockDemandStatus() (pending bool, cooldownRemaining time.Duration, cooldownCode string) {
-	return newUnlockCoordinator().status()
+// unlockDemandStatus reports a pending prompt and any cooldown remaining for
+// status output.
+func unlockDemandStatus() (pending bool, cooldownRemaining time.Duration) {
+	pending, cooldownRemaining, _ = newUnlockCoordinator().status()
+	return pending, cooldownRemaining
+}
+
+// ceilSeconds rounds a duration up to whole seconds for agent-facing counts.
+func ceilSeconds(d time.Duration) int {
+	return int((d + time.Second - 1) / time.Second)
 }
 
 func (c *unlockCoordinator) lockPath() string  { return filepath.Join(c.dir, unlockLockFile) }
@@ -256,7 +298,11 @@ func (c *unlockCoordinator) request(ctx context.Context, req unlockRequest, wait
 				unlockFile(f)
 				return unlockUnavailable, 0, err
 			}
-			go c.runPrompt(f, req, deadline) // owns f until the prompt ends
+			unlockPrompts.Add(1)
+			go func() {
+				defer unlockPrompts.Done()
+				c.runPrompt(f, req, deadline) // owns f until the prompt ends
+			}()
 		}
 		if !c.now().Before(limit) {
 			var rem time.Duration
@@ -307,7 +353,7 @@ func (c *unlockCoordinator) promptLoop(req unlockRequest, deadlineMS int64) stri
 	if remaining <= 0 {
 		return unlockTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), remaining)
+	ctx, cancel := context.WithTimeout(unlockLifecycle(), remaining)
 	defer cancel()
 
 	title, body := c.unlockText(req)
@@ -323,7 +369,7 @@ func (c *unlockCoordinator) promptLoop(req unlockRequest, deadlineMS int64) stri
 		}
 		ch := make(chan unlockAnswer, 1)
 		go func() {
-			pass, err := c.prompt(ctx, title, unlockLabel, d)
+			pass, err := c.prompt(ctx, title, passphrasePromptLabel, d)
 			ch <- unlockAnswer{pass, err}
 		}()
 		var ans unlockAnswer
@@ -339,8 +385,11 @@ func (c *unlockCoordinator) promptLoop(req unlockRequest, deadlineMS int64) stri
 			case ctx.Err() != nil || !c.now().Before(time.UnixMilli(deadlineMS)):
 				// guiPromptDesc returns one error for cancel and timeout.
 				return unlockTimeout
-			default:
+			case errors.Is(ans.err, errPromptCancelled):
 				return unlockDeclined
+			default:
+				// A prompter that failed is not a decision by the owner.
+				return unlockUnavailable
 			}
 		}
 		if ans.pass == "" {

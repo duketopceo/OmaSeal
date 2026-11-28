@@ -666,8 +666,8 @@ func PrintAgentStatus() {
 	} else {
 		fmt.Fprintln(os.Stderr, "session:          none")
 	}
-	_, native := currentStore.(*nativeStore)
-	pending, cooldown, _ := unlockDemandStatus()
+	native := nativeStoreSupportsUnlock()
+	pending, cooldown := unlockDemandStatus()
 	line := "locked"
 	if !agentLocked(p, active, native) {
 		line = "unlocked"
@@ -676,7 +676,7 @@ func PrintAgentStatus() {
 		line += ", unlock request open"
 	}
 	if cooldown > 0 {
-		line += fmt.Sprintf(", cooldown %ds", int((cooldown+time.Second-1)/time.Second))
+		line += fmt.Sprintf(", cooldown %ds", ceilSeconds(cooldown))
 	}
 	fmt.Fprintf(os.Stderr, "access:           %s\n", line)
 }
@@ -718,14 +718,16 @@ func agentStatusJSON() (string, error) {
 		out["presence_gate"] = presenceMechanism(ctx, p, usable)
 		cancel()
 	}
+	active := false
 	if expiry, ok := readSessionExpiry(); ok && time.Now().UTC().Before(expiry) {
+		active = true
 		out["session_active"] = true
 		out["session_expires"] = expiry.Format(time.RFC3339)
 	}
-	pending, cooldown, _ := unlockDemandStatus()
-	out["locked"] = agentLocked(p, out["session_active"] == true, backend == "native")
+	pending, cooldown := unlockDemandStatus()
+	out["locked"] = agentLocked(p, active, backend == "native")
 	out["unlock_pending"] = pending
-	out["cooldown_remaining_s"] = int((cooldown + time.Second - 1) / time.Second)
+	out["cooldown_remaining_s"] = ceilSeconds(cooldown)
 	b, err := json.Marshal(out)
 	if err != nil {
 		return "", err

@@ -188,6 +188,7 @@ func callMCPRun(req mcpToolCall) *mcpResponse {
 	}
 	env := os.Environ()
 	values := make([]string, 0, len(binds))
+	var warnings []string
 	for _, b := range binds {
 		v, err := readSecretOnDemand(ctx, req.Name, b.service, b.account, true, func() (string, error) {
 			return storeGet(b.service, b.account)
@@ -198,6 +199,9 @@ func callMCPRun(req mcpToolCall) *mcpResponse {
 		}
 		env = append(env, b.name+"="+v)
 		values = append(values, v)
+		if w := rotationWarning(b.service, b.account); w != "" {
+			warnings = append(warnings, w)
+		}
 	}
 	sc := newScrubber(values)
 
@@ -233,6 +237,9 @@ func callMCPRun(req mcpToolCall) *mcpResponse {
 		"timed_out": timedOut,
 		"stdout":    sc.finish(stdout),
 		"stderr":    sc.finish(stderr),
+	}
+	if len(warnings) > 0 {
+		res["warnings"] = warnings
 	}
 	body, _ := json.Marshal(res)
 	return fin(&mcpResponse{JSONRPC: "2.0", Result: mcpToolCallResponse{

@@ -66,7 +66,7 @@ func printError(prefix string, err error) {
 // contain a shell command (R5, R14); remaining is the cooldown left for
 // declined/timeout and the prompt time left for pending.
 func unlockOutcomeError(code string, remaining time.Duration) error {
-	secs := int((remaining + time.Second - 1) / time.Second)
+	secs := ceilSeconds(remaining)
 	var msg, help string
 	switch code {
 	case unlockDeclined:
