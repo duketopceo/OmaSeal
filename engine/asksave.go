@@ -70,7 +70,7 @@ func askSave(ctx context.Context, service, account, desc string) error {
 	if desc != "" {
 		text += "\n\nAgent note (untrusted): " + sanitizeAskDesc(desc)
 	}
-	secret, err := guiPromptDesc(ctx, text)
+	secret, err := guiPromptDialog(ctx, "OmaSeal: save secret", service+"/"+account+":", text)
 	switch {
 	case err == nil:
 		// fall through to the store write

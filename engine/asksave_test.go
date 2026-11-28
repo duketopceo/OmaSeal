@@ -130,6 +130,57 @@ func TestAskSaveDescSanitized(t *testing.T) {
 	}
 }
 
+func TestAskSaveDialogNamesTheSecretZenity(t *testing.T) {
+	mockKeyring(t)
+	graphical(t)
+	marker := t.TempDir() + "/argv"
+	forceZenity(t, `printf '%s\n' "$@" > "`+marker+`"; printf 'v\n'`)
+
+	if err := askSave(context.Background(), "openrouter", "default", ""); err != nil {
+		t.Fatalf("askSave: %v", err)
+	}
+	raw, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("stub did not record argv: %v", err)
+	}
+	hasTitle, text := false, ""
+	for _, l := range strings.Split(string(raw), "\n") {
+		if l == "--title=OmaSeal: save secret" {
+			hasTitle = true
+		}
+		if strings.HasPrefix(l, "--text=") {
+			text = l
+		}
+	}
+	if !hasTitle {
+		t.Errorf("zenity title missing purpose:\n%s", raw)
+	}
+	if !strings.HasPrefix(text, "--text=openrouter/default:") {
+		t.Errorf("zenity text should start with the secret name, got %q", text)
+	}
+}
+
+func TestAskSaveDialogNamesTheSecretPinentry(t *testing.T) {
+	mockKeyring(t)
+	graphical(t)
+	stub, logPath := pinentryStub(t, "gnome3", `printf 'D v\nOK\n'`)
+	oldP, oldZ := pinentryCandidatePaths, zenityCandidatePaths
+	pinentryCandidatePaths = func() []string { return []string{stub} }
+	zenityCandidatePaths = func() []string { return nil }
+	t.Cleanup(func() { pinentryCandidatePaths, zenityCandidatePaths = oldP, oldZ })
+	t.Setenv("OMASEAL_GUI_PROMPT", "pinentry")
+
+	if err := askSave(context.Background(), "openrouter", "default", ""); err != nil {
+		t.Fatalf("askSave: %v", err)
+	}
+	log, _ := os.ReadFile(logPath)
+	for _, want := range []string{"SETTITLE OmaSeal: save secret", "SETPROMPT openrouter/default:"} {
+		if !strings.Contains(string(log), want+"\n") {
+			t.Errorf("pinentry never received %q:\n%s", want, log)
+		}
+	}
+}
+
 func TestAskSaveRateLimited(t *testing.T) {
 	mockKeyring(t)
 	graphical(t)

@@ -86,6 +86,27 @@ func withPromptDeadline(ctx context.Context) (context.Context, context.CancelFun
 // native store passphrase. Same prompter order and cancel semantics as
 // guiPromptSecret.
 func guiPromptDesc(ctx context.Context, desc string) (string, error) {
+	return guiPromptDialog(ctx, defaultPromptTitle, defaultPromptLabel, desc)
+}
+
+// Default dialog title and field label for callers that only supply a
+// description.
+const (
+	defaultPromptTitle = "OmaSeal"
+	defaultPromptLabel = "Secret:"
+)
+
+// guiPromptPassphrase asks for the native store passphrase; the title and
+// label say it is an unlock.
+func guiPromptPassphrase(ctx context.Context, desc string) (string, error) {
+	return guiPromptDialog(ctx, "OmaSeal: unlock", "Passphrase:", desc)
+}
+
+// guiPromptDialog is guiPromptDesc with an explicit window title and field
+// label, so the dialog itself says what it asks for. Pinentry gets them as
+// SETTITLE/SETPROMPT (assuan-escaped like the description); zenity as
+// --title and the first line of --text (pango-escaped like the description).
+func guiPromptDialog(ctx context.Context, title, label, desc string) (string, error) {
 	order, err := guiPrompterOrder()
 	if err != nil {
 		return "", err
@@ -95,7 +116,7 @@ func guiPromptDesc(ctx context.Context, desc string) (string, error) {
 	}
 	var lastErr error
 	for _, kind := range order {
-		secret, err := prompterFor(kind).promptDesc(ctx, desc)
+		secret, err := prompterFor(kind).promptDialog(ctx, title, label, desc)
 		switch {
 		case err == nil:
 			return secret, nil
@@ -113,10 +134,11 @@ func guiPromptDesc(ctx context.Context, desc string) (string, error) {
 
 type guiPrompter interface {
 	name() string
-	// available probes real capability and caches what promptDesc() needs.
+	// available probes real capability and caches what promptDialog() needs.
 	available(ctx context.Context) bool
-	// promptDesc prompts with a caller-provided description line.
-	promptDesc(ctx context.Context, desc string) (string, error)
+	// promptDialog prompts with a caller-provided title, field label and
+	// description.
+	promptDialog(ctx context.Context, title, label, desc string) (string, error)
 	// confirm shows an Allow/Deny dialog. Returns nil when the user allows,
 	// errPromptCancelled when the user denies, cancels, or lets it time out,
 	// and any other error when the prompter itself is unusable.
@@ -226,7 +248,7 @@ func isNonGUIFlavor(flavor string) bool {
 	return false
 }
 
-func (p *pinentryPrompter) promptDesc(ctx context.Context, desc string) (string, error) {
+func (p *pinentryPrompter) promptDialog(ctx context.Context, title, label, desc string) (string, error) {
 	paths := pinentryCandidatePaths()
 	if p.path != "" {
 		// The binary probed GUI-capable by available() goes first.
@@ -234,7 +256,7 @@ func (p *pinentryPrompter) promptDesc(ctx context.Context, desc string) (string,
 	}
 	var lastErr error
 	for _, path := range paths {
-		secret, err := promptPinentry(ctx, path, desc)
+		secret, err := promptPinentry(ctx, path, title, label, desc)
 		switch {
 		case err == nil:
 			return secret, nil
@@ -504,7 +526,7 @@ func confirmPinentry(ctx context.Context, path, title, desc string) error {
 	return nil
 }
 
-func promptPinentry(ctx context.Context, path, desc string) (string, error) {
+func promptPinentry(ctx context.Context, path, title, label, desc string) (string, error) {
 	ctx, cancel := withPromptDeadline(ctx)
 	defer cancel()
 	conn, err := dialAssuan(ctx, path)
@@ -524,8 +546,8 @@ func promptPinentry(ctx context.Context, path, desc string) (string, error) {
 	}
 
 	for _, cmd := range []string{
-		"SETTITLE OmaSeal",
-		"SETPROMPT Secret:",
+		"SETTITLE " + assuanEscape(title),
+		"SETPROMPT " + assuanEscape(label),
 		"SETDESC " + assuanEscape(desc),
 		fmt.Sprintf("SETTIMEOUT %d", int(guiPromptTimeout.Seconds())),
 	} {
@@ -573,7 +595,7 @@ func (p *zenityPrompter) available(context.Context) bool {
 	return true
 }
 
-func (p *zenityPrompter) promptDesc(ctx context.Context, desc string) (string, error) {
+func (p *zenityPrompter) promptDialog(ctx context.Context, title, label, desc string) (string, error) {
 	if p.path == "" {
 		paths := zenityCandidatePaths()
 		if len(paths) == 0 {
@@ -581,7 +603,7 @@ func (p *zenityPrompter) promptDesc(ctx context.Context, desc string) (string, e
 		}
 		p.path = paths[0]
 	}
-	return promptZenity(ctx, p.path, desc)
+	return promptZenity(ctx, p.path, title, label, desc)
 }
 
 func (p *zenityPrompter) confirm(ctx context.Context, title, desc string) error {
@@ -620,16 +642,26 @@ func confirmZenity(ctx context.Context, path, title, desc string) error {
 	return nil
 }
 
+// zenityText puts the field label on the first line of the dialog text —
+// zenity --password has no separate label — and pango-escapes both parts.
+// The generic default label adds nothing, so it is left off.
+func zenityText(label, desc string) string {
+	if label == "" || label == defaultPromptLabel {
+		return pangoEscape(desc)
+	}
+	return pangoEscape(label) + "\n" + pangoEscape(desc)
+}
+
 // promptZenity runs `zenity --password`: the dialog masks input and the secret
 // returns on stdout. Stderr is discarded so dialog chatter cannot contaminate
 // the secret or leak it.
-func promptZenity(ctx context.Context, path, desc string) (string, error) {
+func promptZenity(ctx context.Context, path, title, label, desc string) (string, error) {
 	ctx, cancel := withPromptDeadline(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path,
 		"--password",
-		"--title=OmaSeal",
-		"--text="+pangoEscape(desc),
+		"--title="+title,
+		"--text="+zenityText(label, desc),
 		fmt.Sprintf("--timeout=%d", int(guiPromptTimeout.Seconds())),
 	)
 	var out bytes.Buffer

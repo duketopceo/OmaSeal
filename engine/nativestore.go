@@ -1101,8 +1101,8 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 }
 
 // nativePromptGUI is the masked-graphical-prompt seam for the store
-// passphrase — tests stub it; real builds bind guiPromptDesc.
-var nativePromptGUI = guiPromptDesc
+// passphrase — tests stub it; real builds bind guiPromptPassphrase.
+var nativePromptGUI = guiPromptPassphrase
 
 // nativePassphrasePromptTTY reads the store passphrase on the TTY only.
 // ensureIdentity binds this via s.prompt, preserving the invariant that

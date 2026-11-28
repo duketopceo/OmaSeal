@@ -43,7 +43,7 @@ exit 0
 
 func TestPromptPinentryHappyPath(t *testing.T) {
 	stub, logPath := pinentryStub(t, "gnome3", `printf 'D s%%25ecret%%20here\nOK\n'`)
-	got, err := promptPinentry(context.Background(), stub, "Enter secret for svc/acct/one")
+	got, err := promptPinentry(context.Background(), stub, "OmaSeal", "Secret:", "Enter secret for svc/acct/one")
 	if err != nil {
 		t.Fatalf("promptPinentry: %v", err)
 	}
@@ -64,7 +64,7 @@ func TestPromptPinentryHappyPath(t *testing.T) {
 
 func TestPromptPinentryEscapesDialogText(t *testing.T) {
 	stub, logPath := pinentryStub(t, "gtk3", `printf 'D x\nOK\n'`)
-	if _, err := promptPinentry(context.Background(), stub, "s%vc\nINJECTED"); err != nil {
+	if _, err := promptPinentry(context.Background(), stub, "OmaSeal", "Secret:", "s%vc\nINJECTED"); err != nil {
 		t.Fatalf("promptPinentry: %v", err)
 	}
 	log, _ := os.ReadFile(logPath)
@@ -80,7 +80,7 @@ func TestPromptPinentryEscapesDialogText(t *testing.T) {
 
 func TestPromptPinentryCancel(t *testing.T) {
 	stub, _ := pinentryStub(t, "gnome3", `printf 'ERR 83886179 cancelled\n'`)
-	_, err := promptPinentry(context.Background(), stub, "s")
+	_, err := promptPinentry(context.Background(), stub, "OmaSeal", "Secret:", "s")
 	if !errors.Is(err, errPromptCancelled) {
 		t.Errorf("err = %v, want errPromptCancelled", err)
 	}
@@ -90,7 +90,7 @@ func TestPromptPinentryTimeout(t *testing.T) {
 	stub, _ := pinentryStub(t, "gnome3", `sleep 30`)
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	_, err := promptPinentry(ctx, stub, "s")
+	_, err := promptPinentry(ctx, stub, "OmaSeal", "Secret:", "s")
 	if !errors.Is(err, errPromptCancelled) {
 		t.Errorf("err = %v, want errPromptCancelled on deadline", err)
 	}
@@ -139,7 +139,7 @@ func zenityStub(t *testing.T, body string) string {
 
 func TestPromptZenityHappyPath(t *testing.T) {
 	stub := zenityStub(t, `printf 'hunter2\n'`)
-	got, err := promptZenity(context.Background(), stub, "s")
+	got, err := promptZenity(context.Background(), stub, "OmaSeal", "Secret:", "s")
 	if err != nil {
 		t.Fatalf("promptZenity: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestPromptZenityHappyPath(t *testing.T) {
 
 func TestPromptZenityCancel(t *testing.T) {
 	stub := zenityStub(t, `exit 1`)
-	_, err := promptZenity(context.Background(), stub, "s")
+	_, err := promptZenity(context.Background(), stub, "OmaSeal", "Secret:", "s")
 	if !errors.Is(err, errPromptCancelled) {
 		t.Errorf("err = %v, want errPromptCancelled", err)
 	}
@@ -283,5 +283,63 @@ func TestResolveGUIPromptCachesSecret(t *testing.T) {
 	}
 	if cached != "gui-secret" {
 		t.Errorf("cached = %q, want gui-secret", cached)
+	}
+}
+
+func TestPromptPinentryEscapesTitleAndLabel(t *testing.T) {
+	stub, logPath := pinentryStub(t, "gtk3", `printf 'D x\nOK\n'`)
+	if _, err := promptPinentry(context.Background(), stub, "T%1\nBYE", "svc\r/acct:\nINJECTED", "d"); err != nil {
+		t.Fatalf("promptPinentry: %v", err)
+	}
+	log, _ := os.ReadFile(logPath)
+	for _, l := range strings.Split(string(log), "\n") {
+		if l == "INJECTED" {
+			t.Fatalf("title/label escaped into a forged Assuan command:\n%s", log)
+		}
+	}
+	if strings.Count(string(log), "BYE") != 2 { // one in the escaped title, one real
+		t.Errorf("unexpected BYE lines:\n%s", log)
+	}
+	for _, want := range []string{"SETTITLE T%251%0ABYE", "SETPROMPT svc%0D/acct:%0AINJECTED"} {
+		if !strings.Contains(string(log), want+"\n") {
+			t.Errorf("missing %q:\n%s", want, log)
+		}
+	}
+}
+
+func TestPromptZenityTitleAndLabel(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "argv")
+	stub := zenityStub(t, `printf '%s\n' "$@" > "`+marker+`"; printf 'x\n'`)
+	if _, err := promptZenity(context.Background(), stub, "OmaSeal: save secret", "a<b>/c&d:", "desc"); err != nil {
+		t.Fatalf("promptZenity: %v", err)
+	}
+	raw, _ := os.ReadFile(marker)
+	got := string(raw)
+	if !strings.Contains(got, "--title=OmaSeal: save secret\n") {
+		t.Errorf("title missing:\n%s", got)
+	}
+	if !strings.Contains(got, "--text=a&lt;b&gt;/c&amp;d:\ndesc\n") {
+		t.Errorf("label not pango-escaped on first text line:\n%s", got)
+	}
+}
+
+func TestNativePassphrasePromptTitleIsUnlock(t *testing.T) {
+	t.Setenv("WAYLAND_DISPLAY", "test-wayland")
+	stub, logPath := pinentryStub(t, "gnome3", `printf 'D pw\nOK\n'`)
+	oldP, oldZ, oldTTY := pinentryCandidatePaths, zenityCandidatePaths, stdinIsTTY
+	pinentryCandidatePaths = func() []string { return []string{stub} }
+	zenityCandidatePaths = func() []string { return nil }
+	stdinIsTTY = func() bool { return false }
+	t.Cleanup(func() { pinentryCandidatePaths, zenityCandidatePaths, stdinIsTTY = oldP, oldZ, oldTTY })
+	t.Setenv("OMASEAL_GUI_PROMPT", "pinentry")
+
+	if _, err := nativePassphrasePrompt("OmaSeal passphrase"); err != nil {
+		t.Fatalf("nativePassphrasePrompt: %v", err)
+	}
+	log, _ := os.ReadFile(logPath)
+	for _, want := range []string{"SETTITLE OmaSeal: unlock", "SETPROMPT Passphrase:"} {
+		if !strings.Contains(string(log), want+"\n") {
+			t.Errorf("missing %q:\n%s", want, log)
+		}
 	}
 }
