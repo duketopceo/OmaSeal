@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/duketopceo/OmaSeal/engine/ui"
 )
@@ -56,4 +57,42 @@ func printError(prefix string, err error) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "error: %s (code: %s, help: %s)\n", prefix+err.Error(), code, help)
+}
+
+// unlockOutcomeError maps a coordinator outcome to its typed error.
+//
+// The codes are unlock_declined, unlock_timeout, unlock_unavailable and
+// unlock_pending. The message and help are written for the agent and never
+// contain a shell command (R5, R14); remaining is the cooldown left for
+// declined/timeout and the prompt time left for pending.
+func unlockOutcomeError(code string, remaining time.Duration) error {
+	secs := int((remaining + time.Second - 1) / time.Second)
+	var msg, help string
+	switch code {
+	case unlockDeclined:
+		msg = "The owner declined the unlock request; " + retryClause(secs) + " or continue without the secret."
+		help = "do not retry until the cooldown ends"
+	case unlockTimeout:
+		msg = "The unlock request timed out with no answer from the owner; " + retryClause(secs) + " or continue without the secret."
+		help = "do not retry until the cooldown ends"
+	case unlockPending:
+		msg = "The unlock request is still open on the owner's screen; call again to keep waiting"
+		if secs > 0 {
+			msg += fmt.Sprintf(" (about %ds left)", secs)
+		}
+		msg += "."
+		help = "call this tool again to join the open request"
+	default:
+		code = unlockUnavailable
+		msg = "OmaSeal cannot show an unlock prompt right now (no graphical session, or the screen is locked); continue without the secret."
+		help = "continue without the secret"
+	}
+	return newError(code, help, errors.New(msg))
+}
+
+func retryClause(secs int) string {
+	if secs > 0 {
+		return fmt.Sprintf("try again in %ds", secs)
+	}
+	return "try again later"
 }

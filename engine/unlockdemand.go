@@ -56,14 +56,12 @@ const (
 	unlockStateFile          = "unlock-demand.json"
 )
 
-// Seams. The prompt is wired to the real dialog by a later unit; the default
-// reports that no prompter is installed.
+// Seams. The prompt defaults to the real masked dialog (guiPromptDialog) and
+// the notification to D-Bus; tests replace both.
 var (
 	// unlockPromptSeam asks for a masked passphrase. ctx carries the absolute
 	// deadline; the dialog must close when it ends.
-	unlockPromptSeam = func(ctx context.Context, title, label, description string) (string, error) {
-		return "", errNoGUIPrompter
-	}
+	unlockPromptSeam = guiPromptDialog
 	// unlockNotifySeam draws attention to an open prompt. Errors are non-fatal.
 	unlockNotifySeam = defaultUnlockNotify
 )

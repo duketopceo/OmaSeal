@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -108,12 +109,25 @@ func TestMCPGetLockedModeRefuses(t *testing.T) {
 	}
 }
 
+// noUnlockPrompt stubs the on-demand unlock so a locked-store test sees the
+// refusal an agent gets when no prompt can be shown (U4 changed
+// agent_unauthorized into a prompt-or-unlock_unavailable outcome).
+func noUnlockPrompt(t *testing.T) {
+	t.Helper()
+	old := mcpRequestUnlock
+	mcpRequestUnlock = func(context.Context, unlockRequest, time.Duration) (string, time.Duration, error) {
+		return unlockUnavailable, 0, nil
+	}
+	t.Cleanup(func() { mcpRequestUnlock = old })
+}
+
 func TestMCPGetAskModeNoSessionRefuses(t *testing.T) {
 	cfg, ms := mcpFixture(t)
 	writeAgentPolicy(t, cfg, "ask", false)
+	noUnlockPrompt(t)
 	_ = ms.set("svc", "acct", "sekrit")
 	isErr, txt := mcpIsError(t, mcpCall("omaseal_get", map[string]any{"service": "svc", "account": "acct"}))
-	if !isErr || !strings.Contains(txt, "agent_unauthorized") {
+	if !isErr || !strings.Contains(txt, "unlock_unavailable") || strings.Contains(txt, "sekrit") {
 		t.Fatalf("ask without session should refuse: %q", txt)
 	}
 }
@@ -168,9 +182,10 @@ func TestMCPManifestAskNeedsSessionEvenInOpenMode(t *testing.T) {
 	cfg, ms := mcpFixture(t)
 	writeAgentPolicy(t, cfg, "open", false)
 	writeManifest(t, cfg, "ASK api/*\n")
+	noUnlockPrompt(t)
 	_ = ms.set("api", "key", "sekrit")
 	isErr, txt := mcpIsError(t, mcpCall("omaseal_get", map[string]any{"service": "api", "account": "key"}))
-	if !isErr || !strings.Contains(txt, "agent_unauthorized") {
+	if !isErr || !strings.Contains(txt, "unlock_unavailable") {
 		t.Fatalf("manifest ASK should require a session: %q", txt)
 	}
 	writeSessionExpiryAt(t, time.Now().UTC().Add(10*time.Minute))

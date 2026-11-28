@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -529,6 +530,19 @@ func validAgentReadName(kind, v string) error {
 // requireIndex is false for resolve, which can also be served by 1Password or
 // Bitwarden and so may name a secret the local index does not hold.
 func gateSecretRead(ctx context.Context, tool, service, account string, requireIndex bool) error {
+	err := gateChain(tool, service, account, requireIndex)
+	if codeFromError(err) != "agent_unauthorized" {
+		return err
+	}
+	if aerr := awaitUnlock(ctx, tool, service, account, err); aerr != nil {
+		return aerr
+	}
+	// The unlock may have changed anything: rerun the whole chain once.
+	return gateChain(tool, service, account, requireIndex)
+}
+
+// gateChain runs the gates once, with no unlock wait.
+func gateChain(tool, service, account string, requireIndex bool) error {
 	for _, c := range []struct{ kind, v string }{{"service", service}, {"account", account}} {
 		if err := validAgentReadName(c.kind, c.v); err != nil {
 			return newError("invalid_name", "omaseal set <service> <account>", err)
@@ -547,18 +561,58 @@ func gateSecretRead(ctx context.Context, tool, service, account string, requireI
 	if err == nil {
 		err = checkManifestPolicy(service, account)
 	}
-	if codeFromError(err) == "agent_unauthorized" {
-		return awaitUnlock(ctx, service, account, err)
-	}
 	return err
 }
 
+// readSecretOnDemand gates and reads. A native store that is still locked
+// after the gates pass (session expired, screen lock) gets one unlock wait,
+// then the full chain and the read run again.
+func readSecretOnDemand(ctx context.Context, tool, service, account string, requireIndex bool, read func() (string, error)) (string, error) {
+	if err := gateSecretRead(ctx, tool, service, account, requireIndex); err != nil {
+		return "", err
+	}
+	v, err := read()
+	if err == nil || codeFromError(err) != "locked" {
+		return v, err
+	}
+	if aerr := awaitUnlock(ctx, tool, service, account, err); aerr != nil {
+		return "", aerr
+	}
+	if gerr := gateChain(tool, service, account, requireIndex); gerr != nil {
+		return "", gerr
+	}
+	return read()
+}
+
+// Seams for on-demand unlock; tests substitute fakes so no test waits in
+// real time or draws a prompt.
+var (
+	mcpRequestUnlock = requestUnlock
+	mcpNow           = time.Now
+	// mcpShortWait is the KTD4 wait for clients that cut calls near 60 s.
+	mcpShortWait = 50 * time.Second
+)
+
 // awaitUnlock is the seam where on-demand unlock plugs in: it is called only
 // for a locked ask-mode session on a secret that exists, is not denied and
-// is not mode-locked, and returns nil once the caller may proceed. Until the
-// coordinator lands it returns the locked error unchanged.
-func awaitUnlock(ctx context.Context, service, account string, locked error) error {
-	return locked
+// is not mode-locked, and returns nil once the caller may proceed.
+func awaitUnlock(ctx context.Context, tool, service, account string, locked error) error {
+	client := mcpClientName()
+	start := mcpNow()
+	code, rem, err := mcpRequestUnlock(ctx, unlockRequest{Agent: client, Tool: tool, Service: service, Account: account}, mcpUnlockWait(client))
+	recordMCPWait(ctx, mcpNow().Sub(start))
+	if cerr := ctx.Err(); cerr != nil {
+		// Cancelled: the dispatcher drops this response, and the prompt
+		// belongs to the coordinator, so nothing is closed here.
+		return newError("cancelled", "request cancelled by the client", cerr)
+	}
+	if code == unlockOK {
+		return nil
+	}
+	if err != nil && code == "" {
+		code = unlockUnavailable
+	}
+	return unlockOutcomeError(code, rem)
 }
 
 // checkManifestDeny applies only the DENY side of the manifest (and its
@@ -643,10 +697,9 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		if err := gateSecretRead(req.context(), req.Name, service, account, true); err != nil {
-			return toolErrorResp(req, err)
-		}
-		v, err := storeGet(service, account)
+		v, err := readSecretOnDemand(req.context(), req.Name, service, account, true, func() (string, error) {
+			return storeGet(service, account)
+		})
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
@@ -667,10 +720,9 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		if err := gateSecretRead(req.context(), req.Name, service, account, false); err != nil {
-			return toolErrorResp(req, err)
-		}
-		v, err := Resolve(req.context(), service, account, true, false)
+		v, err := readSecretOnDemand(req.context(), req.Name, service, account, false, func() (string, error) {
+			return Resolve(req.context(), service, account, true, false)
+		})
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
@@ -878,4 +930,19 @@ func toolErrorResp(req mcpToolCall, err error) *mcpResponse {
 		"content": []map[string]any{{"type": "text", "text": text}},
 		"isError": true,
 	}, logCode: codeFromError(err)}
+}
+
+// mcpUnlockWait is the KTD4 wait for a client: OMASEAL_MCP_WAIT_SECONDS
+// (positive integer) for every client, else the full prompt window for
+// clients that hold calls for hours, else the short wait that returns
+// unlock_pending before a ~60 s client timeout cuts the call.
+func mcpUnlockWait(client string) time.Duration {
+	if n, err := strconv.Atoi(os.Getenv("OMASEAL_MCP_WAIT_SECONDS")); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	switch strings.ToLower(client) {
+	case "claude-code", "opencode":
+		return unlockPromptWindow
+	}
+	return mcpShortWait
 }
