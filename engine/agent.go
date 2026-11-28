@@ -64,6 +64,44 @@ type AgentPolicy struct {
 	MaxUnlockHours int      `json:"max_unlock_hours,omitempty"`
 	PrimaryAgent   string   `json:"primary_agent,omitempty"`
 	Agents         []string `json:"agents,omitempty"`
+	// AgentReads is "direct" (default; empty or invalid also mean direct) or
+	// "inject": under inject, MCP omaseal_get/omaseal_resolve refuse with
+	// use_inject and agents use omaseal_run instead. The CLI is unaffected.
+	AgentReads string `json:"agent_reads,omitempty"`
+}
+
+// agentReadsMode resolves AgentReads to "direct" or "inject"; anything
+// unrecognized fails to the default.
+func (p AgentPolicy) agentReadsMode() string {
+	if p.AgentReads == "inject" {
+		return "inject"
+	}
+	return "direct"
+}
+
+// SetAgentReads switches the agent reads policy. inject tightens and needs no
+// presence; direct loosens, so it goes through requirePresenceStrict, which
+// never honors allow_ungated.
+func SetAgentReads(ctx context.Context, value string) error {
+	if value != "inject" && value != "direct" {
+		return fmt.Errorf("invalid reads value %q; use inject or direct", value)
+	}
+	p, err := loadAgentPolicy()
+	if err != nil {
+		return err
+	}
+	if value == "direct" && p.agentReadsMode() == "inject" {
+		if err := requirePresenceStrict(ctx, "let agents read secret values directly",
+			"edit "+agentPolicyPath()+" directly"); err != nil {
+			return err
+		}
+	}
+	if value == "direct" {
+		p.AgentReads = "" // default: keep agent.json free of the key
+	} else {
+		p.AgentReads = "inject"
+	}
+	return saveAgentPolicy(p)
 }
 
 // defaultAgentPolicy is the fail-closed baseline: a missing policy file means
@@ -606,6 +644,7 @@ func PrintAgentStatus() {
 		keepAlive = "on"
 	}
 	fmt.Fprintf(os.Stderr, "keep-alive:       %s\n", keepAlive)
+	fmt.Fprintf(os.Stderr, "agent reads:      %s\n", p.agentReadsMode())
 	if p.PrimaryAgent != "" {
 		fmt.Fprintf(os.Stderr, "primary agent:    %s\n", p.PrimaryAgent)
 	}
@@ -647,6 +686,7 @@ func agentStatusJSON() (string, error) {
 		"mode":            p.Mode,
 		"session_minutes": p.SessionMinutes,
 		"keep_alive":      p.KeepAlive,
+		"agent_reads":     p.agentReadsMode(),
 		"session_active":  false,
 		"primary_agent":   p.PrimaryAgent,
 		"agents":          agents,
@@ -735,6 +775,7 @@ func handleAgent() {
 		fmt.Fprintln(os.Stderr, "       omaseal agent lock")
 		fmt.Fprintln(os.Stderr, "       omaseal agent status [--json]")
 		fmt.Fprintln(os.Stderr, "       omaseal agent keepalive [on|off]  (no arg = show current)")
+		fmt.Fprintln(os.Stderr, "       omaseal agent reads [inject|direct]  (no arg = show current)")
 		fmt.Fprintf(os.Stderr, "       omaseal agent primary <%s>\n", strings.Join(canonicalAgentNames(), "|"))
 		fmt.Fprintln(os.Stderr, "       omaseal agent defaults [names...]  (no names = show current)")
 		os.Exit(1)
@@ -831,6 +872,22 @@ func handleAgent() {
 			fmt.Println("Agent session keep-alive enabled — sessions renew on activity.")
 		} else {
 			fmt.Println("Agent session keep-alive disabled — unlock expiry is fixed.")
+		}
+	case "reads":
+		if len(os.Args) < 4 {
+			fmt.Println("agent reads: " + loadAgentPolicyOrDefault().agentReadsMode())
+			return
+		}
+		v := strings.ToLower(os.Args[3])
+		if err := SetAgentReads(context.Background(), v); err != nil {
+			fmt.Fprintf(os.Stderr, "error: reads change denied: %v\n", err)
+			os.Exit(1)
+		}
+		WriteLog("agent reads set to %s", v)
+		if v == "inject" {
+			fmt.Println("Agent reads set to inject: agents use secrets through omaseal_run; omaseal_get and omaseal_resolve refuse.")
+		} else {
+			fmt.Println("Agent reads set to direct.")
 		}
 	case "primary":
 		if len(os.Args) < 4 {

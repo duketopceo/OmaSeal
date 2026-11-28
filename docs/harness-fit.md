@@ -115,6 +115,64 @@ OMASEAL_MCP_WAIT_SECONDS = 120
 
 `OMASEAL_MCP_WAIT_SECONDS` overrides the wait for every client.
 
+## Inject-only agents
+
+By default agents may read a secret's value through the MCP tools
+`omaseal_get` and `omaseal_resolve` (`agent_reads: direct`). To keep values out
+of agent context entirely, switch to inject-only:
+
+```bash
+omaseal agent reads inject   # tightens; no confirmation needed
+omaseal agent reads direct   # loosens; asks for fingerprint or a desktop dialog
+omaseal agent reads          # show the current value
+```
+
+Under `inject`, `omaseal_get` and `omaseal_resolve` return the code
+`use_inject` before touching the store or showing an unlock prompt, and agents
+use `omaseal_run` (a command argv plus an env map of `NAME` to
+`service/account`) so the secret is set as an environment variable for that
+one command. `omaseal agent status --json` and `omaseal_status` report
+`agent_reads`. Switching back to `direct` never honors `allow_ungated`.
+
+The policy binds the MCP server only. `omaseal get` in your own terminal is
+unaffected. An agent with shell access can still run the CLI, so add a second
+layer in the client.
+
+Claude Code, in `settings.json`:
+
+```json
+{
+  "permissions": {
+    "deny": [
+      "Bash(omaseal get:*)",
+      "Bash(omaseal reveal:*)",
+      "Bash(omaseal getver:*)",
+      "Bash(omaseal resolve:*)",
+      "mcp__omaseal__omaseal_get",
+      "mcp__omaseal__omaseal_resolve"
+    ]
+  }
+}
+```
+
+The MCP tool names are `mcp__<server>__omaseal_get` and
+`mcp__<server>__omaseal_resolve`; replace `omaseal` with the server name in
+your config.
+
+Codex, in `~/.codex/config.toml`, disable the two read tools on the server
+entry (the `[mcp_servers."omaseal"]` table that already holds your per-tool
+`approval_mode` sections):
+
+```toml
+[mcp_servers."omaseal"]
+command = "omaseal"
+args = ["mcp"]
+disabled_tools = ["omaseal_get", "omaseal_resolve"]
+```
+
+Deny rules in the client stop the call before OmaSeal sees it; the engine
+policy covers clients that have no such rules. Use both.
+
 ## What `omaseal run` is not
 
 - It does not weaken the manifest/presence boundary — those govern the

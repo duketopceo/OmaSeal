@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -709,6 +710,13 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err := CheckAgentOperation(op); err != nil {
 			return toolErrorResp(req, err)
 		}
+	}
+
+	// Under the inject policy the read tools answer before any store access
+	// or unlock prompt.
+	if (req.Name == "omaseal_get" || req.Name == "omaseal_resolve") && loadAgentPolicyOrDefault().agentReadsMode() == "inject" {
+		return toolErrorResp(req, newError("use_inject", "call omaseal_run with an env map",
+			errors.New("The owner set OmaSeal to inject-only: secret values are not returned to agents. Use omaseal_run with a command argv and an env map of NAME to service/account, and the secret is set as an environment variable for that command.")))
 	}
 
 	switch req.Name {
