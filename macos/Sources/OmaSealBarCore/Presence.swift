@@ -59,6 +59,21 @@ public enum PresenceCheck {
         return r.isEmpty ? nil : r
     }
 
+    /// How the helper was invoked: single-shot presence (`--reason`),
+    /// lock-event stream (`--watch`), or an argument error.
+    public enum HelperMode: Equatable {
+        case reason(String)
+        case watch
+        case usage
+    }
+
+    /// Parses argv (without argv[0]) into the helper's mode.
+    public static func parseMode(_ args: [String]) -> HelperMode {
+        if args == ["--watch"] { return .watch }
+        if let r = parseReason(args) { return .reason(r) }
+        return .usage
+    }
+
     /// Maps an LAError code to denied vs unavailable.
     public static func classify(errorCode code: Int) -> PresenceOutcome {
         switch code {

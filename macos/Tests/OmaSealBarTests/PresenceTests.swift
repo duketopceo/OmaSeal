@@ -63,4 +63,13 @@ final class PresenceTests: XCTestCase {
         XCTAssertNil(PresenceCheck.parseReason(["--other", "a"]))
         XCTAssertNil(PresenceCheck.parseReason(["--reason", "\n\u{1}"]))
     }
+
+    func testModeParsing() {
+        XCTAssertEqual(PresenceCheck.parseMode(["--watch"]), .watch)
+        XCTAssertEqual(PresenceCheck.parseMode(["--reason", "unlock"]), .reason("unlock"))
+        XCTAssertEqual(PresenceCheck.parseMode([]), .usage)
+        XCTAssertEqual(PresenceCheck.parseMode(["--watch", "extra"]), .usage)
+        XCTAssertEqual(PresenceCheck.parseMode(["--watchx"]), .usage)
+        XCTAssertEqual(PresenceCheck.parseMode(["--reason"]), .usage)
+    }
 }
