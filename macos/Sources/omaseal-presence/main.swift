@@ -54,18 +54,29 @@ if mode == .watch {
 
     // Sleep — IOKit power notification. Acknowledging lets the kernel
     // proceed, but the Go-side session wipe is asynchronous once "sleep"
-    // lands in the pipe: defer the ack ~2s so the wipe completes before
-    // the machine actually suspends (macOS tolerates ~30s of hold). The
-    // delayed block must run on the main RunLoop — the callback fires on
-    // the IOKit thread and DispatchQueue.main.asyncAfter needs the loop
-    // turning, which RunLoop.main.run() below provides.
+    // lands in the pipe: the ack is held until Go writes back on stdin
+    // (bounded 4s). The wait block must run on the main RunLoop — the
+    // callback fires on the IOKit thread and needs the loop turning,
+    // which RunLoop.main.run() below provides.
     var powerPort: IONotificationPortRef?
     var powerNotifier: io_object_t = 0
     let rootPort = IORegisterForSystemPower(nil, &powerPort, { (_: UnsafeMutableRawPointer?, _: io_service_t, messageType: natural_t, messageArgument: UnsafeMutableRawPointer?) in
         if messageType == gMsgSystemWillSleep {
             emit("sleep")
             if gPowerRootPort != 0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                // Hold sleep until the Go watcher confirms the session
+                // wipe with an "ack" line on our stdin (EOF counts — a
+                // dead watcher must never stall suspend). Bounded 4s so
+                // a stalled wipe still releases; macOS tolerates ~30s.
+                let ackSem = DispatchSemaphore(value: 0)
+                FileHandle.standardInput.readabilityHandler = { h in
+                    _ = h.availableData
+                    FileHandle.standardInput.readabilityHandler = nil
+                    ackSem.signal()
+                }
+                DispatchQueue.main.async {
+                    _ = ackSem.wait(timeout: .now() + 4)
+                    FileHandle.standardInput.readabilityHandler = nil
                     IOAllowPowerChange(gPowerRootPort, Int(bitPattern: messageArgument))
                 }
             }

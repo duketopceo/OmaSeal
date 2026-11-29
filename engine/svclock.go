@@ -56,17 +56,21 @@ func (d *svcDaemon) watchLogind() {
 		WriteLog("provider: no system bus — suspend lock watch disabled (%v)", err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	obj := sys.Object(svcLogindName, svcLogindPath)
 
-	// Every setup call is bounded: a system-bus Call blocks until reply or
-	// conn death with no timeout of its own, and a hung logind must degrade
-	// to a logged skip — never a stuck goroutine.
-	if err := sys.AddMatchSignalContext(ctx,
+	// Every setup call gets its own bounded ctx — a system-bus Call blocks
+	// until reply or conn death with no timeout of its own, and a stalled
+	// call must eat only its own budget, never the next call's.
+	bounded := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 5*time.Second)
+	}
+	callCtx, cancel := bounded()
+	err = sys.AddMatchSignalContext(callCtx,
 		dbus.WithMatchSender(svcLogindName),
 		dbus.WithMatchInterface(svcLogindMgr),
-		dbus.WithMatchMember("PrepareForSleep")); err != nil {
+		dbus.WithMatchMember("PrepareForSleep"))
+	cancel()
+	if err != nil {
 		WriteLog("provider: suspend match failed (%v) — vault will not auto-lock on sleep", err)
 		return
 	}
@@ -75,9 +79,25 @@ func (d *svcDaemon) watchLogind() {
 	// the well-known name — pin deliveries to logind's resolved owner or
 	// every signal is dropped (fprintd.go does the same lookup).
 	var logindOwner string
-	if err := sys.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", 0, svcLogindName).Store(&logindOwner); err != nil {
+	callCtx, cancel = bounded()
+	err = sys.BusObject().CallWithContext(callCtx, "org.freedesktop.DBus.GetNameOwner", 0, svcLogindName).Store(&logindOwner)
+	cancel()
+	if err != nil {
 		WriteLog("provider: logind owner lookup failed (%v) — suspend lock watch disabled", err)
 		return
+	}
+
+	// Track logind's owner — a logind reconnect changes its unique name,
+	// and a stale pin would reject every later signal silently.
+	callCtx, cancel = bounded()
+	err = sys.AddMatchSignalContext(callCtx,
+		dbus.WithMatchSender("org.freedesktop.DBus"),
+		dbus.WithMatchInterface("org.freedesktop.DBus"),
+		dbus.WithMatchMember("NameOwnerChanged"),
+		dbus.WithMatchArg(0, svcLogindName))
+	cancel()
+	if err != nil {
+		WriteLog("provider: owner-change match failed — a logind reconnect would stale the pin (%v)", err)
 	}
 
 	// Session.Lock rides a per-session object path; a daemon with no
@@ -85,27 +105,35 @@ func (d *svcDaemon) watchLogind() {
 	// over-locking another user's session only relocks our vault.
 	var lockMatch []dbus.MatchOption
 	var sessPath dbus.ObjectPath
-	if err := obj.CallWithContext(ctx, svcLogindMgr+".GetSessionByPID", 0, uint32(os.Getpid())).Store(&sessPath); err == nil {
+	callCtx, cancel = bounded()
+	sessErr := obj.CallWithContext(callCtx, svcLogindMgr+".GetSessionByPID", 0, uint32(os.Getpid())).Store(&sessPath)
+	cancel()
+	if sessErr == nil {
 		lockMatch = append(lockMatch, dbus.WithMatchObjectPath(sessPath))
 	} else {
-		WriteLog("provider: no logind session for pid %d — matching Lock on all session paths (%v)", os.Getpid(), err)
+		WriteLog("provider: no logind session for pid %d — matching Lock on all session paths (%v)", os.Getpid(), sessErr)
 	}
 	lockMatch = append(lockMatch,
 		dbus.WithMatchSender(svcLogindName),
 		dbus.WithMatchInterface(svcLogindSess),
 		dbus.WithMatchMember("Lock"))
-	if err := sys.AddMatchSignalContext(ctx, lockMatch...); err != nil {
+	callCtx, cancel = bounded()
+	err = sys.AddMatchSignalContext(callCtx, lockMatch...)
+	cancel()
+	if err != nil {
 		WriteLog("provider: session-lock match failed (%v)", err)
 	}
 
-	inhibit := svcSleepInhibit(ctx, sys)
+	callCtx, cancel = bounded()
+	inhibit := svcSleepInhibit(callCtx, sys)
+	cancel()
 	if inhibit < 0 {
 		WriteLog("provider: sleep inhibitor refused — relock races suspend")
 	}
 
 	ch := make(chan *dbus.Signal, 8)
 	sys.Signal(ch)
-	go d.suspendLoop(sys, ch, inhibit, logindOwner)
+	go d.suspendLoop(sys, ch, inhibit, &logindOwner)
 	WriteLog("provider: suspend lock watch armed")
 }
 
@@ -127,12 +155,23 @@ func svcSleepInhibit(ctx context.Context, sys *dbus.Conn) int {
 // suspendLoop consumes logind signals for the life of the daemon. The
 // signal channel dying means the system-bus connection is gone — nothing
 // to do but log; the session-bus serve continues.
-func (d *svcDaemon) suspendLoop(sys *dbus.Conn, ch chan *dbus.Signal, inhibit int, owner string) {
+func (d *svcDaemon) suspendLoop(sys *dbus.Conn, ch chan *dbus.Signal, inhibit int, owner *string) {
 	for sig := range ch {
+		// logind reconnects (systemd updates) change its unique name —
+		// refresh the pin instead of going deaf.
+		if sig.Sender == "org.freedesktop.DBus" && sig.Name == "org.freedesktop.DBus.NameOwnerChanged" {
+			if len(sig.Body) == 3 && sig.Body[0] == svcLogindName {
+				if newOwner, ok := sig.Body[2].(string); ok && newOwner != "" {
+					*owner = newOwner
+					WriteLog("provider: logind owner changed — pin updated to %s", newOwner)
+				}
+			}
+			continue
+		}
 		// Only logind may send these — pinned to its resolved unique
 		// owner, since the shared system conn can carry other matches'
 		// signals.
-		if sig.Sender != owner {
+		if sig.Sender != *owner {
 			continue
 		}
 		switch sig.Name {

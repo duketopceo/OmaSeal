@@ -12,13 +12,20 @@
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
-	<!-- Crashed-only: exit 2 (no lock-event mechanism) and other clean
-	     exits settle instead of respawn-looping; real crashes restart. -->
+	<!-- Any failure restarts, throttled to one per minute — a helper
+	     crash self-heals, and an exit-2 "no mechanism" host flaps cheaply
+	     once a minute instead of staying dead or hot-looping. launchd
+	     can't discriminate exit codes, so exit 2 can't settle failed the
+	     way systemd's RestartPreventExitStatus allows. -->
 	<key>KeepAlive</key>
 	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
 		<key>Crashed</key>
 		<true/>
 	</dict>
+	<key>ThrottleInterval</key>
+	<integer>60</integer>
 	<key>ProcessType</key>
 	<string>Background</string>
 </dict>

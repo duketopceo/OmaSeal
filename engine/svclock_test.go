@@ -81,8 +81,9 @@ func TestSvcSuspendSignalRelocks(t *testing.T) {
 	sys := bus.connect(t)
 	ch := make(chan *dbus.Signal, 8)
 	done := make(chan struct{})
+	owner := ":1.4"
 	go func() {
-		d.suspendLoop(sys, ch, -1, ":1.4")
+		d.suspendLoop(sys, ch, -1, &owner)
 		close(done)
 	}()
 	ch <- &dbus.Signal{
@@ -113,8 +114,9 @@ func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
 	sys := bus.connect(t)
 	ch := make(chan *dbus.Signal, 8)
 	done := make(chan struct{})
+	owner := ":1.4"
 	go func() {
-		d.suspendLoop(sys, ch, -1, ":1.4")
+		d.suspendLoop(sys, ch, -1, &owner)
 		close(done)
 	}()
 

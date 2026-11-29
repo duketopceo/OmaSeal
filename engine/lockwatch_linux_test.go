@@ -24,7 +24,7 @@ func driveLockwatch(t *testing.T, signals []*dbus.Signal) ([]string, error) {
 	var reasons []string
 	done := make(chan error, 1)
 	go func() {
-		done <- lockwatchDispatch(context.Background(), sys, ch, owner, &inhibit, func(r string) {
+		done <- lockwatchDispatch(context.Background(), sys, ch, &owner, &inhibit, func(r string) {
 			reasons = append(reasons, r)
 		})
 	}()
@@ -76,7 +76,7 @@ func TestLockwatchDispatchCtxCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- lockwatchDispatch(ctx, sys, ch, ":1.4", &inhibit, func(string) {})
+		done <- lockwatchDispatch(ctx, sys, ch, new(string), &inhibit, func(string) {})
 	}()
 	cancel()
 	select {

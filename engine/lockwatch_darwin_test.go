@@ -13,7 +13,7 @@ import (
 
 // stubWatchSeams installs fake helper discovery + runner and restores
 // them on cleanup. runner receives the scripted stdout events.
-func stubWatchSeams(t *testing.T, helperPath string, runner func(ctx context.Context, path string) (io.ReadCloser, func() error, error)) {
+func stubWatchSeams(t *testing.T, helperPath string, runner func(ctx context.Context, path string) (io.ReadCloser, io.Writer, func() error, error)) {
 	t.Helper()
 	oldFind := watchFindHelperFunc
 	watchFindHelperFunc = func() string { return helperPath }
@@ -37,13 +37,13 @@ func TestWatchLockEventsUnavailableWithoutHelper(t *testing.T) {
 
 func TestWatchLockEventsDispatchesLockAndSleep(t *testing.T) {
 	var reasons []string
-	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, func() error, error) {
+	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, io.Writer, func() error, error) {
 		if path != "/fake/helper" {
 			t.Fatalf("helper path not threaded through: %q", path)
 		}
 		r := io.NopCloser(strings.NewReader("unlock\nlock\nsleep\n"))
 		wait := func() error { return errors.New("helper died") }
-		return r, wait, nil
+		return r, nil, wait, nil
 	})
 	err := watchLockEvents(context.Background(), func(reason string) {
 		reasons = append(reasons, reason)
@@ -60,8 +60,8 @@ func TestWatchLockEventsDispatchesLockAndSleep(t *testing.T) {
 
 func TestWatchLockEventsHelperStartError(t *testing.T) {
 	fired := false
-	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, func() error, error) {
-		return nil, nil, errors.New("exec refused")
+	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, io.Writer, func() error, error) {
+		return nil, nil, nil, errors.New("exec refused")
 	})
 	err := watchLockEvents(context.Background(), func(string) { fired = true })
 	if err == nil || !strings.Contains(err.Error(), "watch helper start") {
@@ -73,8 +73,8 @@ func TestWatchLockEventsHelperStartError(t *testing.T) {
 }
 
 func TestWatchLockEventsCleanExitStillFails(t *testing.T) {
-	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, func() error, error) {
-		return io.NopCloser(strings.NewReader("")), func() error { return nil }, nil
+	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, io.Writer, func() error, error) {
+		return io.NopCloser(strings.NewReader("")), nil, func() error { return nil }, nil
 	})
 	err := watchLockEvents(context.Background(), func(string) {})
 	if err == nil {
@@ -83,10 +83,10 @@ func TestWatchLockEventsCleanExitStillFails(t *testing.T) {
 }
 
 func TestWatchLockEventsCtxCancel(t *testing.T) {
-	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, func() error, error) {
+	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, io.Writer, func() error, error) {
 		// Pipe that never produces lines and never closes.
 		r, _ := io.Pipe()
-		return r, func() error { return nil }, nil
+		return r, nil, func() error { return nil }, nil
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

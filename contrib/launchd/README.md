@@ -7,6 +7,8 @@ by `omaseal-presence --watch` beside the omaseal binary.
 ## Install
 
 ```sh
+mkdir -p ~/Library/LaunchAgents
+
 # Replace USER in the plist path first, or copy with sed:
 sed "s|/Users/USER|$HOME|" com.duketopceo.omaseal-lockwatch.plist \
     > ~/Library/LaunchAgents/com.duketopceo.omaseal-lockwatch.plist
