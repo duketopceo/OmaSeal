@@ -366,3 +366,38 @@ daemon is governed by its own marker and TTL, not by session files.
 **Audit.** Every logged secret read carries `caller=cli|mcp|ipc`, for example
 `access svc/acct caller=mcp`. The caller tag sits before the chain hash;
 `omaseal stats` ignores it.
+
+## Lock-on-lock watcher and locked-hit notify (2026-11-29)
+
+Plan: `docs/plans/2026-11-29-001-feat-lock-on-lock-watch-plan.md`.
+
+`omaseal agent watch` is a long-running supervisor that drops all
+sessions when the machine locks or sleeps — the same wipe as
+`agent lock`. Linux subscribes to logind `PrepareForSleep` and the
+session `Lock` signal with the same delay-inhibitor pattern the provider
+daemon uses (`svclock.go`) — signals are pinned to logind's resolved
+unique bus owner, and `Lock` matches every session path when the watcher
+itself has no logind session (the shipped user unit never does);
+macOS execs `omaseal-presence --watch`, which streams
+`lock`/`unlock`/`sleep` lines from DistributedNotificationCenter and
+IOKit power notifications, holding the sleep acknowledgment ~2s so the
+wipe lands before suspend. Screen lockers that bypass logind (e.g.
+hyprlock without `loginctl lock-session`) emit no `Lock` signal —
+suspend coverage still applies. A platform with no mechanism exits 2 —
+the systemd unit's `RestartPreventExitStatus=2` and launchd's
+crashed-only KeepAlive leave it failed rather than respawn-looping, and
+the session timer remains the boundary, which is intended. Shipped
+units: `contrib/systemd/omaseal-lockwatch.service` (user unit) and
+`contrib/launchd/com.duketopceo.omaseal-lockwatch.plist`.
+
+`notify_locked_cmd` in `config.json` names a shell command run (via
+`/bin/sh -c` on a minimal env, 5s bound) whenever the engine raises a
+`locked` or `agent_locked` error — e.g. an ntfy publish that pings you
+to unlock. Fires are debounced through
+`~/.local/state/omaseal/notify-lock.json` at `notify_cooldown_minutes`
+(default 15), stamped before the command runs so the window covers the
+command's own execution; `OMASEAL_NOTIFY_INFLIGHT` in the child env
+blocks recursive notifies if the command itself hits a locked error.
+Plaintext, non-secret by design — the store is locked when it fires.
+Empty/unset disables the hook entirely; failures are logged and never
+surface to the caller.

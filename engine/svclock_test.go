@@ -81,12 +81,13 @@ func TestSvcSuspendSignalRelocks(t *testing.T) {
 	sys := bus.connect(t)
 	ch := make(chan *dbus.Signal, 8)
 	done := make(chan struct{})
+	owner := ":1.4"
 	go func() {
-		d.suspendLoop(sys, ch, -1)
+		d.suspendLoop(sys, ch, -1, &owner)
 		close(done)
 	}()
 	ch <- &dbus.Signal{
-		Sender: svcLogindName,
+		Sender: ":1.4",
 		Name:   svcLogindMgr + ".PrepareForSleep",
 		Body:   []any{true},
 	}
@@ -113,8 +114,9 @@ func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
 	sys := bus.connect(t)
 	ch := make(chan *dbus.Signal, 8)
 	done := make(chan struct{})
+	owner := ":1.4"
 	go func() {
-		d.suspendLoop(sys, ch, -1)
+		d.suspendLoop(sys, ch, -1, &owner)
 		close(done)
 	}()
 
@@ -126,9 +128,9 @@ func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
 		t.Fatal("forged-sender signal relocked the vault")
 	}
 	// Real logind Session.Lock — must relock.
-	ch <- &dbus.Signal{Sender: svcLogindName, Name: svcLogindSess + ".Lock"}
+	ch <- &dbus.Signal{Sender: ":1.4", Name: svcLogindSess + ".Lock"}
 	// Malformed PrepareForSleep body — must not panic.
-	ch <- &dbus.Signal{Sender: svcLogindName, Name: svcLogindMgr + ".PrepareForSleep", Body: []any{}}
+	ch <- &dbus.Signal{Sender: ":1.4", Name: svcLogindMgr + ".PrepareForSleep", Body: []any{}}
 	close(ch)
 
 	select {

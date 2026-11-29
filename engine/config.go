@@ -31,6 +31,15 @@ type omasealConfig struct {
 	// committed snapshot in the native store dir — see nativerecipients.go.
 	// saveConfig writes this after a gated add/remove so the two agree.
 	Recipients []namedRecipient `json:"recipients,omitempty"`
+	// NotifyLockedCmd is a shell command run (via sh -c, debounced) when
+	// the engine reports a locked vault — e.g. an ntfy publish that pings
+	// you to unlock. Plaintext and non-secret by design: it must NOT rely
+	// on secrets in the store — the store is locked when this fires.
+	// Empty disables the hook entirely.
+	NotifyLockedCmd string `json:"notify_locked_cmd,omitempty"`
+	// NotifyCooldownMinutes bounds how often NotifyLockedCmd may run;
+	// <=0 falls back to the default of 15 minutes.
+	NotifyCooldownMinutes int `json:"notify_cooldown_minutes,omitempty"`
 }
 
 // namedRecipient is an additional machine that may decrypt every secret.

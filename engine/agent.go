@@ -327,6 +327,23 @@ func clearAgentSession() error {
 	return errors.Join(errs...)
 }
 
+// lockAllSessions drops all active sessions and demotes an open policy to
+// ask — LockAgent's non-printing core, shared with the lock-watch path
+// (`omaseal agent watch` calls it on every OS lock/sleep event).
+func lockAllSessions() error {
+	if err := clearAgentSession(); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("clear sessions: %w", err)
+	}
+	p, err := loadAgentPolicy()
+	if err != nil {
+		return err
+	}
+	if p.Mode == "open" {
+		return SetAgentMode("ask", p.SessionMinutes, false)
+	}
+	return nil
+}
+
 // AgentMode returns the current mode for use in status/CLI output.
 func AgentMode() string {
 	p := loadAgentPolicyOrDefault()
@@ -576,17 +593,8 @@ func UnlockAgent(passphraseStdin bool) error {
 // LockAgent revokes any active agent session and, if mode is not locked, sets
 // the persistent policy to ask so the next access requires re-authorization.
 func LockAgent() error {
-	if err := clearAgentSession(); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("clear agent session: %w", err)
-	}
-	p, err := loadAgentPolicy()
-	if err != nil {
+	if err := lockAllSessions(); err != nil {
 		return err
-	}
-	if p.Mode == "open" {
-		if err := SetAgentMode("ask", p.SessionMinutes, false); err != nil {
-			return err
-		}
 	}
 	fmt.Println("Agent session cleared. Agent mode is now " + AgentMode() + ".")
 	return nil
@@ -733,6 +741,7 @@ func handleAgent() {
 		fmt.Fprintln(os.Stderr, "usage: omaseal agent mode <open|ask|lock> [session-minutes] [--ungated]")
 		fmt.Fprintln(os.Stderr, "       omaseal agent unlock")
 		fmt.Fprintln(os.Stderr, "       omaseal agent lock")
+		fmt.Fprintln(os.Stderr, "       omaseal agent watch  (long-running: relock on OS lock/sleep)")
 		fmt.Fprintln(os.Stderr, "       omaseal agent status [--json]")
 		fmt.Fprintln(os.Stderr, "       omaseal agent keepalive [on|off]  (no arg = show current)")
 		fmt.Fprintf(os.Stderr, "       omaseal agent primary <%s>\n", strings.Join(canonicalAgentNames(), "|"))
@@ -791,6 +800,17 @@ func handleAgent() {
 			os.Exit(1)
 		}
 		WriteLog("agent locked")
+	case "watch":
+		if err := agentWatch(); err != nil {
+			printError("", err)
+			if errors.Is(err, errLockwatchUnavailable) {
+				// Distinct code for "nothing to watch here" — supervisors
+				// (systemd restart policies, launchd) treat a missing
+				// platform mechanism differently from a crashed watch.
+				os.Exit(2)
+			}
+			os.Exit(1)
+		}
 	case "status":
 		if hasFlag(os.Args, "--json") {
 			s, err := agentStatusJSON()

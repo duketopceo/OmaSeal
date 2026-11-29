@@ -83,6 +83,16 @@ func nativeTestStore(t *testing.T) (*nativeStore, string) {
 	oldTTY := stdinIsTTY
 	stdinIsTTY = func() bool { return true }
 	t.Cleanup(func() { stdinIsTTY = oldTTY })
+	// newError's locked-notify hook resolves the real config + debounce
+	// state — isolate XDG so locked-error tests never read the user's
+	// config.json or stamp the real notify-lock.json. Fixtures like
+	// setupAgentEnv already point XDG into os.TempDir; a value anywhere
+	// else (including a developer's exported XDG_*) is treated as real.
+	for _, k := range []string{"XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
+		if v := os.Getenv(k); v == "" || !strings.HasPrefix(v, os.TempDir()) {
+			t.Setenv(k, t.TempDir())
+		}
+	}
 	dir := t.TempDir()
 	rt := t.TempDir()
 	return newNativeStoreAt(dir, rt), dir
