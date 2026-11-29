@@ -52,16 +52,22 @@ if mode == .watch {
         emit("unlock")
     }
 
-    // Sleep — IOKit power notification. The callback must acknowledge the
-    // pending power change so the kernel can proceed; emit first so the
-    // relock line lands before the machine actually sleeps.
+    // Sleep — IOKit power notification. Acknowledging lets the kernel
+    // proceed, but the Go-side session wipe is asynchronous once "sleep"
+    // lands in the pipe: defer the ack ~2s so the wipe completes before
+    // the machine actually suspends (macOS tolerates ~30s of hold). The
+    // delayed block must run on the main RunLoop — the callback fires on
+    // the IOKit thread and DispatchQueue.main.asyncAfter needs the loop
+    // turning, which RunLoop.main.run() below provides.
     var powerPort: IONotificationPortRef?
     var powerNotifier: io_object_t = 0
     let rootPort = IORegisterForSystemPower(nil, &powerPort, { (_: UnsafeMutableRawPointer?, _: io_service_t, messageType: natural_t, messageArgument: UnsafeMutableRawPointer?) in
         if messageType == gMsgSystemWillSleep {
             emit("sleep")
             if gPowerRootPort != 0 {
-                IOAllowPowerChange(gPowerRootPort, Int(bitPattern: messageArgument))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    IOAllowPowerChange(gPowerRootPort, Int(bitPattern: messageArgument))
+                }
             }
         } else if messageType == gMsgCanSystemSleep && gPowerRootPort != 0 {
             IOAllowPowerChange(gPowerRootPort, Int(bitPattern: messageArgument))

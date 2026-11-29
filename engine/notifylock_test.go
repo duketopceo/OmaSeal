@@ -116,9 +116,10 @@ func TestNotifyLockedFailureStillReturnsLocked(t *testing.T) {
 	if codeFromError(err) != "locked" {
 		t.Fatalf("notify failure must not change the error, got code %q", codeFromError(err))
 	}
-	// A failed notify leaves no timestamp, so the next hit retries.
-	if _, statErr := os.Stat(notifyStateFile(t)); !os.IsNotExist(statErr) {
-		t.Fatalf("failed notify should not write debounce state")
+	// The debounce stamps before exec, so a failed notify is still inside
+	// its cooldown — the window covers the attempt, not just successes.
+	if _, statErr := os.Stat(notifyStateFile(t)); statErr != nil {
+		t.Fatalf("debounce state should be stamped before the run: %v", statErr)
 	}
 }
 

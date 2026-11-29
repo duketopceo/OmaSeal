@@ -51,9 +51,24 @@ func TestWatchLockEventsDispatchesLockAndSleep(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "watch helper exited") {
 		t.Fatalf("helper EOF should surface its exit error, got %v", err)
 	}
-	// lock and sleep lines each trigger onLock; unlock does not.
-	if len(reasons) != 2 {
-		t.Fatalf("want 2 lock events (lock, sleep), got %v", reasons)
+	// lock and sleep lines each trigger onLock; unlock does not. Values
+	// carry the WriteLog provenance for the two OS events.
+	if len(reasons) != 2 || reasons[0] != "screen lock" || reasons[1] != "sleep" {
+		t.Fatalf("want [screen lock sleep], got %v", reasons)
+	}
+}
+
+func TestWatchLockEventsHelperStartError(t *testing.T) {
+	fired := false
+	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, func() error, error) {
+		return nil, nil, errors.New("exec refused")
+	})
+	err := watchLockEvents(context.Background(), func(string) { fired = true })
+	if err == nil || !strings.Contains(err.Error(), "watch helper start") {
+		t.Fatalf("start failure should surface wrapped, got %v", err)
+	}
+	if fired {
+		t.Fatal("onLock fired without any helper output")
 	}
 }
 

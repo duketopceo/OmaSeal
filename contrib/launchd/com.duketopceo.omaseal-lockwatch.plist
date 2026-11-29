@@ -12,8 +12,13 @@
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
+	<!-- Crashed-only: exit 2 (no lock-event mechanism) and other clean
+	     exits settle instead of respawn-looping; real crashes restart. -->
 	<key>KeepAlive</key>
-	<true/>
+	<dict>
+		<key>Crashed</key>
+		<true/>
+	</dict>
 	<key>ProcessType</key>
 	<string>Background</string>
 </dict>

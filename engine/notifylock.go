@@ -26,14 +26,18 @@ import (
 //	reachable anyway.
 //
 // Debounce is a timestamp file under the state dir
-// ($XDG_STATE_HOME/omaseal/notify-lock.json), surviving CLI exit; the
-// timestamp updates only on a successful run so a failed ping retries
-// sooner. No locking: a rare same-second collision just means one extra
+// ($XDG_STATE_HOME/omaseal/notify-lock.json), surviving CLI exit. It's
+// stamped before the command runs so the window covers the command's own
+// execution — a slow or self-notifying command can't re-fire mid-flight.
+// No locking: a rare same-second collision just means one extra
 // notification.
 
 const (
 	defaultNotifyCooldownMinutes = 15
-	notifyCmdTimeout             = 5 * time.Second
+	// ~1 year — beyond that, Duration conversion can overflow and the
+	// "debounce" silently becomes fire-every-hit.
+	maxNotifyCooldownMinutes = 24 * 60 * 365
+	notifyCmdTimeout         = 5 * time.Second
 )
 
 // notifyLockStatePath resolves the debounce file under the omaseal state
@@ -50,10 +54,24 @@ type notifyLockState struct {
 	LastFired int64 `json:"last_fired"`
 }
 
+// OMASEAL_NOTIFY_INFLIGHT blocks recursion: the notify command's own
+// environment carries it, so an omaseal call inside the command that hits
+// a locked error exits this hook early instead of fanning a notify storm.
+const notifyInflightEnv = "OMASEAL_NOTIFY_INFLIGHT"
+
 // notifyRunFunc runs the command — a seam so tests observe the fire
-// without spawning shells.
+// without spawning shells. /bin/sh is pinned (not PATH-resolved) and the
+// env is a minimal allowlist, matching presenceHelperEnv's posture — the
+// hook fires inside daemon/MCP request paths whose ambient env is not
+// ours to hand a shell.
 var notifyRunFunc = func(ctx context.Context, cmd string) error {
-	return exec.CommandContext(ctx, "sh", "-c", cmd).Run()
+	c := exec.CommandContext(ctx, "/bin/sh", "-c", cmd)
+	c.Env = []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + os.Getenv("HOME"),
+		notifyInflightEnv + "=1",
+	}
+	return c.Run()
 }
 
 // maybeNotifyLocked fires the configured notify command for locked-class
@@ -64,6 +82,9 @@ func maybeNotifyLocked(code string) {
 	if code != "locked" && code != "agent_locked" {
 		return
 	}
+	if os.Getenv(notifyInflightEnv) != "" {
+		return
+	}
 	cfg, err := loadConfig()
 	if err != nil || cfg.NotifyLockedCmd == "" {
 		return
@@ -71,9 +92,21 @@ func maybeNotifyLocked(code string) {
 	cooldown := cfg.NotifyCooldownMinutes
 	if cooldown <= 0 {
 		cooldown = defaultNotifyCooldownMinutes
+	} else if cooldown > maxNotifyCooldownMinutes {
+		cooldown = maxNotifyCooldownMinutes
 	}
-	if path := notifyLockStatePath(); path != "" && notifyDebounced(path, cooldown) {
+	path := notifyLockStatePath()
+	if path != "" && notifyDebounced(path, cooldown) {
 		return
+	}
+	// Stamp before exec: the debounce window covers the command's own
+	// run, so a slow or self-notifying command can't re-fire mid-flight.
+	if path != "" {
+		if data, err := json.Marshal(notifyLockState{LastFired: time.Now().Unix()}); err == nil {
+			if err := writeFileMode(path, data, 0600); err != nil {
+				WriteLog("notify: state write failed: %v", err)
+			}
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), notifyCmdTimeout)
 	err = notifyRunFunc(ctx, cfg.NotifyLockedCmd)
@@ -83,17 +116,6 @@ func maybeNotifyLocked(code string) {
 		return
 	}
 	WriteLog("notify: locked-cmd fired")
-	path := notifyLockStatePath()
-	if path == "" {
-		return
-	}
-	data, err := json.Marshal(notifyLockState{LastFired: time.Now().Unix()})
-	if err != nil {
-		return
-	}
-	if err := writeFileMode(path, data, 0600); err != nil {
-		WriteLog("notify: state write failed: %v", err)
-	}
 }
 
 // notifyDebounced reports whether the state file records a fire inside
@@ -106,6 +128,11 @@ func notifyDebounced(path string, cooldownMinutes int) bool {
 	}
 	var st notifyLockState
 	if json.Unmarshal(data, &st) != nil || st.LastFired <= 0 {
+		return false
+	}
+	// A timestamp in the future (clock skew, hand edit) would suppress
+	// every ping until wall time catches up — treat as expired.
+	if st.LastFired > time.Now().Unix() {
 		return false
 	}
 	return time.Since(time.Unix(st.LastFired, 0)) < time.Duration(cooldownMinutes)*time.Minute

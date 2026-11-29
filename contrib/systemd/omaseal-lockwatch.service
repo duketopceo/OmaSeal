@@ -8,9 +8,9 @@
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now omaseal-lockwatch
 #
-# On a host with no lock-event mechanism (headless server, no logind
-# session for the watcher) `omaseal agent watch` exits nonzero and the
-# unit goes failed — that is the intended signal, not a crash to fix.
+# On a host with no lock-event mechanism (headless server, no logind)
+# `omaseal agent watch` exits 2 and RestartPreventExitStatus keeps the
+# unit failed — that is the intended signal, not a crash to fix.
 # The session timer remains the boundary on those hosts.
 [Unit]
 Description=OmaSeal lock-on-lock session watcher
@@ -21,6 +21,7 @@ ExecStart=%h/.local/bin/omaseal agent watch
 LimitCORE=0
 Restart=on-failure
 RestartSec=30
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=default.target

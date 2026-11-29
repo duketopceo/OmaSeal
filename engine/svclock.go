@@ -71,20 +71,31 @@ func (d *svcDaemon) watchLogind() {
 		return
 	}
 
-	// Session.Lock needs our own session object path; a daemon started
-	// outside a logind session (dbus-run-session, some autostart paths)
-	// can't resolve one — sleep coverage still applies.
+	// The bus stamps SENDER with the sender's unique name (":1.N"), never
+	// the well-known name — pin deliveries to logind's resolved owner or
+	// every signal is dropped (fprintd.go does the same lookup).
+	var logindOwner string
+	if err := sys.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", 0, svcLogindName).Store(&logindOwner); err != nil {
+		WriteLog("provider: logind owner lookup failed (%v) — suspend lock watch disabled", err)
+		return
+	}
+
+	// Session.Lock rides a per-session object path; a daemon with no
+	// logind session of its own falls back to Lock on every session path —
+	// over-locking another user's session only relocks our vault.
+	var lockMatch []dbus.MatchOption
 	var sessPath dbus.ObjectPath
 	if err := obj.CallWithContext(ctx, svcLogindMgr+".GetSessionByPID", 0, uint32(os.Getpid())).Store(&sessPath); err == nil {
-		if err := sys.AddMatchSignalContext(ctx,
-			dbus.WithMatchSender(svcLogindName),
-			dbus.WithMatchInterface(svcLogindSess),
-			dbus.WithMatchMember("Lock"),
-			dbus.WithMatchObjectPath(sessPath)); err != nil {
-			WriteLog("provider: session-lock match failed (%v)", err)
-		}
+		lockMatch = append(lockMatch, dbus.WithMatchObjectPath(sessPath))
 	} else {
-		WriteLog("provider: no logind session for pid %d — session Lock not watched (%v)", os.Getpid(), err)
+		WriteLog("provider: no logind session for pid %d — matching Lock on all session paths (%v)", os.Getpid(), err)
+	}
+	lockMatch = append(lockMatch,
+		dbus.WithMatchSender(svcLogindName),
+		dbus.WithMatchInterface(svcLogindSess),
+		dbus.WithMatchMember("Lock"))
+	if err := sys.AddMatchSignalContext(ctx, lockMatch...); err != nil {
+		WriteLog("provider: session-lock match failed (%v)", err)
 	}
 
 	inhibit := svcSleepInhibit(ctx, sys)
@@ -94,7 +105,7 @@ func (d *svcDaemon) watchLogind() {
 
 	ch := make(chan *dbus.Signal, 8)
 	sys.Signal(ch)
-	go d.suspendLoop(sys, ch, inhibit)
+	go d.suspendLoop(sys, ch, inhibit, logindOwner)
 	WriteLog("provider: suspend lock watch armed")
 }
 
@@ -116,11 +127,12 @@ func svcSleepInhibit(ctx context.Context, sys *dbus.Conn) int {
 // suspendLoop consumes logind signals for the life of the daemon. The
 // signal channel dying means the system-bus connection is gone — nothing
 // to do but log; the session-bus serve continues.
-func (d *svcDaemon) suspendLoop(sys *dbus.Conn, ch chan *dbus.Signal, inhibit int) {
+func (d *svcDaemon) suspendLoop(sys *dbus.Conn, ch chan *dbus.Signal, inhibit int, owner string) {
 	for sig := range ch {
-		// Only logind may send these — same sender pin watchNames uses,
-		// since the shared system conn can carry other matches' signals.
-		if sig.Sender != svcLogindName {
+		// Only logind may send these — pinned to its resolved unique
+		// owner, since the shared system conn can carry other matches'
+		// signals.
+		if sig.Sender != owner {
 			continue
 		}
 		switch sig.Name {
