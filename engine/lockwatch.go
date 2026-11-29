@@ -29,25 +29,11 @@ import (
 
 var errLockwatchUnavailable = errors.New("no lock-watch mechanism on this platform")
 
-// lockAllSessions drops all active sessions and demotes an open policy to
-// ask — LockAgent's non-printing core, shared with the watch path.
-func lockAllSessions() error {
-	if err := clearAgentSession(); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("clear sessions: %w", err)
-	}
-	p, err := loadAgentPolicy()
-	if err != nil {
-		return err
-	}
-	if p.Mode == "open" {
-		return SetAgentMode("ask", p.SessionMinutes, false)
-	}
-	return nil
-}
-
 // agentWatch blocks until the context ends or the platform watcher dies,
 // relocking sessions on each lock/sleep event. Errors surface to the
 // caller (and a supervisor's logs); successes are silent except WriteLog.
+// The error preserves errLockwatchUnavailable so the caller can exit with
+// a distinct code for "nothing to watch on this platform".
 func agentWatch() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -59,9 +45,6 @@ func agentWatch() error {
 		WriteLog("lockwatch: %s — sessions locked", reason)
 	}
 	if err := watchLockEvents(ctx, onLock); err != nil {
-		if errors.Is(err, errLockwatchUnavailable) {
-			return fmt.Errorf("agent watch: %w", err)
-		}
 		return fmt.Errorf("agent watch: %w", err)
 	}
 	return nil

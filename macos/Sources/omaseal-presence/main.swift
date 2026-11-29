@@ -39,8 +39,9 @@ func finish(_ outcome: PresenceOutcome) -> Never {
 }
 
 let args = Array(CommandLine.arguments.dropFirst())
+let mode = PresenceCheck.parseMode(args)
 
-if PresenceCheck.parseMode(args) == .watch {
+if mode == .watch {
     // Screen lock / unlock — DistributedNotificationCenter delivers to
     // plain CLI processes, no WindowServer connection needed.
     let dist = DistributedNotificationCenter.default()
@@ -80,7 +81,7 @@ if PresenceCheck.parseMode(args) == .watch {
     exit(0)
 }
 
-guard case .reason(let reason) = PresenceCheck.parseMode(args) else {
+guard case .reason(let reason) = mode else {
     finish(.unavailable("usage: omaseal-presence --reason <text> | --watch"))
 }
 

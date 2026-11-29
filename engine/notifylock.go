@@ -37,13 +37,13 @@ const (
 )
 
 // notifyLockStatePath resolves the debounce file under the omaseal state
-// dir — the same XDG fallback chain the log and session paths use.
+// dir — ensureLogDir owns the XDG fallback + mkdir (0700) already.
 func notifyLockStatePath() string {
-	base := svcXDGDir("XDG_STATE_HOME", ".local", "state")
-	if base == "" {
+	dir, err := ensureLogDir()
+	if err != nil {
 		return ""
 	}
-	return filepath.Join(base, "omaseal", "notify-lock.json")
+	return filepath.Join(dir, "notify-lock.json")
 }
 
 type notifyLockState struct {
@@ -72,15 +72,8 @@ func maybeNotifyLocked(code string) {
 	if cooldown <= 0 {
 		cooldown = defaultNotifyCooldownMinutes
 	}
-	path := notifyLockStatePath()
-	if path != "" {
-		if data, err := os.ReadFile(path); err == nil {
-			var st notifyLockState
-			if json.Unmarshal(data, &st) == nil && st.LastFired > 0 &&
-				time.Since(time.Unix(st.LastFired, 0)) < time.Duration(cooldown)*time.Minute {
-				return
-			}
-		}
+	if path := notifyLockStatePath(); path != "" && notifyDebounced(path, cooldown) {
+		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), notifyCmdTimeout)
 	err = notifyRunFunc(ctx, cfg.NotifyLockedCmd)
@@ -90,6 +83,7 @@ func maybeNotifyLocked(code string) {
 		return
 	}
 	WriteLog("notify: locked-cmd fired")
+	path := notifyLockStatePath()
 	if path == "" {
 		return
 	}
@@ -97,11 +91,22 @@ func maybeNotifyLocked(code string) {
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		WriteLog("notify: state dir failed: %v", err)
-		return
-	}
 	if err := writeFileMode(path, data, 0600); err != nil {
 		WriteLog("notify: state write failed: %v", err)
 	}
+}
+
+// notifyDebounced reports whether the state file records a fire inside
+// the cooldown window. Unreadable or corrupt state fails open — the
+// notify still fires.
+func notifyDebounced(path string, cooldownMinutes int) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var st notifyLockState
+	if json.Unmarshal(data, &st) != nil || st.LastFired <= 0 {
+		return false
+	}
+	return time.Since(time.Unix(st.LastFired, 0)) < time.Duration(cooldownMinutes)*time.Minute
 }

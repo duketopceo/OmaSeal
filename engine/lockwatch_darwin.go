@@ -9,6 +9,7 @@ import (
 	"io"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // macOS lock watch: the OS lock edge comes from the sibling
@@ -17,7 +18,7 @@ import (
 //
 //	lock    — com.apple.screenIsLocked
 //	unlock  — com.apple.screenIsUnlocked (log only; nothing to relock)
-//	sleep   — NSWorkspace willSleepNotification
+//	sleep   — IOKit system-will-sleep notification
 //
 // The helper already owns the trusted-binary contract: discovery and
 // safety checks go through findPresenceHelper (sibling binary, then app
@@ -43,8 +44,9 @@ func watchLockEvents(ctx context.Context, onLock func(reason string)) error {
 	for {
 		select {
 		case <-ctx.Done():
-			// CommandContext kills the helper; wait() reaps it via the
-			// returned error, which we don't need on a clean shutdown.
+			// CommandContext kills the helper, but the kill alone doesn't
+			// reap it — Wait performs the reap and lets the scanner hit EOF.
+			_ = wait()
 			return nil
 		case line, ok := <-lines:
 			if !ok {
@@ -80,6 +82,12 @@ var watchHelperRunFunc = func(ctx context.Context, path string) (io.ReadCloser, 
 	cmd := exec.CommandContext(ctx, path, "--watch")
 	cmd.Stdin = nil
 	cmd.Stderr = nil
+	// Same trust posture as the single-shot presence check: the helper
+	// runs on the allowlisted env, not the full process environment.
+	cmd.Env = presenceHelperEnv()
+	// Bound Wait if a descendant ever holds the pipe open past ctx kill —
+	// the same exposure guiprompt's dialAssuan covers with WaitDelay.
+	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, nil, err

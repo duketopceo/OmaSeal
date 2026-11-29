@@ -165,7 +165,7 @@ func TestEveryPreRevampVerbStillResolves(t *testing.T) {
 	for _, sub := range [][]string{
 		{"mcp", "install"}, {"mcp", "install-all"}, {"mcp", "install-detected"}, {"mcp", "status"},
 		{"logs", "verify"}, {"logs", "seal"}, {"keyring", "migrate"}, {"keyring", "status"},
-		{"agent", "mode"}, {"agent", "unlock"}, {"agent", "lock"}, {"agent", "status"},
+		{"agent", "mode"}, {"agent", "unlock"}, {"agent", "lock"}, {"agent", "watch"}, {"agent", "status"},
 		{"agent", "keepalive"}, {"agent", "keep-alive"}, {"agent", "primary"}, {"agent", "defaults"},
 		{"manifest", "show"}, {"manifest", "init"}, {"manifest", "check"}, {"manifest", "path"},
 		{"manifest", "audit"}, {"manifest", "apply"}, {"import", "1password"}, {"import", "op"},

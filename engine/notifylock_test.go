@@ -44,7 +44,12 @@ func writeNotifyConfig(t *testing.T, body string) {
 }
 
 func notifyStateFile(t *testing.T) string {
-	return filepath.Join(os.Getenv("XDG_STATE_HOME"), "omaseal", "notify-lock.json")
+	t.Helper()
+	path := notifyLockStatePath()
+	if path == "" {
+		t.Fatal("notifyLockStatePath returned empty under isolated XDG_STATE_HOME")
+	}
+	return path
 }
 
 func TestNotifyLockedUnset(t *testing.T) {
@@ -61,12 +66,22 @@ func TestNotifyLockedFiresOncePerCooldown(t *testing.T) {
 	writeNotifyConfig(t, `{"backend":"native","notify_locked_cmd":"echo fired"}`)
 	_ = newError("locked", "help", errNotifyTest)
 	_ = newError("locked", "help", errNotifyTest)
-	_ = newError("agent_locked", "help", errNotifyTest)
 	if got := atomic.LoadInt64(calls); got != 1 {
 		t.Fatalf("expected exactly 1 fire inside cooldown, got %d", got)
 	}
 	if _, err := os.Stat(notifyStateFile(t)); err != nil {
 		t.Fatalf("debounce state file missing: %v", err)
+	}
+}
+
+func TestNotifyAgentLockedFires(t *testing.T) {
+	calls := setupNotifyEnv(t)
+	writeNotifyConfig(t, `{"backend":"native","notify_locked_cmd":"echo fired"}`)
+	// agent_locked on a fresh env — proves the code itself fires, not
+	// just that it isn't debounce-suppressed after a locked error.
+	_ = newError("agent_locked", "help", errNotifyTest)
+	if got := atomic.LoadInt64(calls); got != 1 {
+		t.Fatalf("agent_locked should fire the notify hook, got %d", got)
 	}
 }
 

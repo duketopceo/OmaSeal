@@ -65,6 +65,14 @@ func watchLockEvents(ctx context.Context, onLock func(reason string)) error {
 	if inhibit < 0 {
 		WriteLog("lockwatch: sleep inhibitor refused — relock races suspend")
 	}
+	// A still-armed inhibitor fd would delay every future suspend — release
+	// it on any exit. Reads the final value, so the mid-loop release in
+	// PrepareForSleep(true) (inhibit = -1) skips correctly.
+	defer func() {
+		if inhibit >= 0 {
+			_ = unix.Close(inhibit)
+		}
+	}()
 
 	ch := make(chan *dbus.Signal, 8)
 	sys.Signal(ch)
@@ -74,15 +82,9 @@ func watchLockEvents(ctx context.Context, onLock func(reason string)) error {
 	for {
 		select {
 		case <-ctx.Done():
-			if inhibit >= 0 {
-				_ = unix.Close(inhibit)
-			}
 			return nil
 		case sig, ok := <-ch:
 			if !ok {
-				if inhibit >= 0 {
-					_ = unix.Close(inhibit)
-				}
 				return errors.New("system bus signal channel closed")
 			}
 			// Only logind may send these — the shared system conn can
