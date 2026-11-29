@@ -576,17 +576,8 @@ func UnlockAgent(passphraseStdin bool) error {
 // LockAgent revokes any active agent session and, if mode is not locked, sets
 // the persistent policy to ask so the next access requires re-authorization.
 func LockAgent() error {
-	if err := clearAgentSession(); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("clear agent session: %w", err)
-	}
-	p, err := loadAgentPolicy()
-	if err != nil {
+	if err := lockAllSessions(); err != nil {
 		return err
-	}
-	if p.Mode == "open" {
-		if err := SetAgentMode("ask", p.SessionMinutes, false); err != nil {
-			return err
-		}
 	}
 	fmt.Println("Agent session cleared. Agent mode is now " + AgentMode() + ".")
 	return nil
@@ -791,6 +782,11 @@ func handleAgent() {
 			os.Exit(1)
 		}
 		WriteLog("agent locked")
+	case "watch":
+		if err := agentWatch(); err != nil {
+			printError("", err)
+			os.Exit(1)
+		}
 	case "status":
 		if hasFlag(os.Args, "--json") {
 			s, err := agentStatusJSON()
