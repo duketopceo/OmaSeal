@@ -1,0 +1,26 @@
+# OmaSeal lock watch — drops agent + native sessions the moment the
+# machine locks or sleeps (loginctl lock-session, suspend, lid-close).
+# This is the OS-lock boundary on top of the wall-clock session timer.
+#
+# Install (user unit — follows your login session, needs no root):
+#   mkdir -p ~/.config/systemd/user
+#   cp omaseal-lockwatch.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now omaseal-lockwatch
+#
+# On a host with no lock-event mechanism (headless server, no logind
+# session for the watcher) `omaseal agent watch` exits nonzero and the
+# unit goes failed — that is the intended signal, not a crash to fix.
+# The session timer remains the boundary on those hosts.
+[Unit]
+Description=OmaSeal lock-on-lock session watcher
+Documentation=https://github.com/duketopceo/OmaSeal
+
+[Service]
+ExecStart=%h/.local/bin/omaseal agent watch
+LimitCORE=0
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -366,3 +366,27 @@ daemon is governed by its own marker and TTL, not by session files.
 **Audit.** Every logged secret read carries `caller=cli|mcp|ipc`, for example
 `access svc/acct caller=mcp`. The caller tag sits before the chain hash;
 `omaseal stats` ignores it.
+
+## Lock-on-lock watcher and locked-hit notify (2026-11-29)
+
+Plan: `docs/plans/2026-11-29-001-feat-lock-on-lock-watch-plan.md`.
+
+`omaseal agent watch` is a long-running supervisor that drops all
+sessions when the machine locks or sleeps — the same wipe as
+`agent lock`. Linux subscribes to logind `PrepareForSleep` and the own
+session's `Lock` signal with the same delay-inhibitor pattern the
+provider daemon uses (`svclock.go`); macOS execs `omaseal-presence
+--watch`, which streams `lock`/`unlock`/`sleep` lines from
+DistributedNotificationCenter and IOKit power notifications. A platform
+with no mechanism exits nonzero — on a headless server the unit goes
+failed and the session timer remains the boundary, which is intended.
+Shipped units: `contrib/systemd/omaseal-lockwatch.service` (user unit)
+and `contrib/launchd/com.duketopceo.omaseal-lockwatch.plist`.
+
+`notify_locked_cmd` in `config.json` names a shell command run (via
+`sh -c`, 5s bound) whenever the engine raises a `locked` or
+`agent_locked` error — e.g. an ntfy publish that pings you to unlock.
+Fires are debounced through `~/.local/state/omaseal/notify-lock.json`
+at `notify_cooldown_minutes` (default 15). Plaintext, non-secret by
+design — the store is locked when it fires. Empty/unset disables the
+hook entirely; failures are logged and never surface to the caller.
