@@ -23,6 +23,7 @@ func (e *omasealError) Unwrap() error {
 }
 
 func newError(code, help string, err error) error {
+	maybeNotifyLocked(code)
 	return &omasealError{code: code, help: help, err: err}
 }
 
