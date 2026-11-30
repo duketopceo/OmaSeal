@@ -217,7 +217,10 @@ func (d *svcDaemon) suspendLoop(sys *dbus.Conn, ch chan *dbus.Signal, inhibit in
 func (d *svcDaemon) relockForSuspend(reason string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.store.identity.Load() == nil && !d.promptIdentity {
+	if d.store.identity.Load() == nil {
+		// A prompt flight may be open with no identity yet: it must not
+		// commit after this lock event.
+		d.bumpLockGenLocked()
 		// Daemon holds nothing, but a CLI-seeded session may sit on tmpfs for
 		// another process to read across the sleep boundary: wipe it too.
 		if err := errors.Join(d.store.wipeSession(), wipeAgentSession()); err != nil {

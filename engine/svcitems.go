@@ -147,8 +147,8 @@ func svcItemKey(attrs map[string]string) string {
 // --- daemon-side helpers -------------------------------------------------
 
 // ensureStoreIdentity gives the daemon a read identity: adopt a live CLI
-// session file when present (file-derived provenance, KTD2); prompt-derived
-// identities are already held in memory.
+// session file when present; a provider prompt unlock seeds that same
+// session, so every unlock is session-backed.
 func (d *svcDaemon) ensureStoreIdentity() error {
 	if d.store.identity.Load() != nil {
 		return nil
@@ -163,14 +163,12 @@ func (d *svcDaemon) locked() bool {
 	return d.lockedLocked()
 }
 
-// lockedLocked is locked() for callers already holding mu. Enforces the
-// provenance rules: prompt-derived identity dies with its marker/TTL;
-// file-derived (adopted CLI session) dies when the session files go away.
+// lockedLocked is locked() for callers already holding mu. The identity is
+// session-backed: it dies when the tmpfs session files expire or go away
+// (TTL, `agent lock`, lockDaemon), whichever process seeded them.
 func (d *svcDaemon) lockedLocked() bool {
 	if d.store.identity.Load() != nil {
-		if d.promptIdentity {
-			d.checkPromptIdentity()
-		} else if err := d.store.loadSession(); err != nil {
+		if err := d.store.loadSession(); err != nil {
 			d.store.identity.Store(nil) // session files removed or expired
 		}
 	} else {

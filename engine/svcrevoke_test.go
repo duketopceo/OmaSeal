@@ -242,51 +242,51 @@ func TestSvcLockUnlinksCliSession(t *testing.T) {
 	}
 }
 
-// --- #9: prompt-identity revocation ----------------------------------------
+// --- #9: prompt-unlock revocation (session-backed) -------------------------
 
-// armPromptIdentity puts the daemon in the prompt-derived-unlocked state:
-// identity in memory, provenance flag set, marker file on disk.
-func armPromptIdentity(t *testing.T, d *svcDaemon, ttl time.Duration) string {
+// armSessionUnlock puts the daemon in the state a provider prompt unlock
+// leaves: identity in memory plus a seeded tmpfs session expiring after ttl on
+// the daemon's controlled clock. The store's runtime dir is the agent runtime
+// dir, as in production.
+func armSessionUnlock(t *testing.T, d *svcDaemon, ttl time.Duration) {
 	t.Helper()
 	id, err := age.GenerateX25519Identity()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	d.store.runtimeDir = agentRuntimeDir()
+	d.store.now = d.now
 	d.store.identity.Store(id)
-	d.promptIdentity = true
-	d.promptExpiry = d.now().Add(ttl)
-	marker := svcUnlockEpochPath()
-	if err := writeFileMode(marker, []byte("1"), 0600); err != nil {
+	if err := d.store.seedSession(d.now().Add(ttl)); err != nil {
 		t.Fatal(err)
 	}
-	return marker
 }
 
-func TestSvcPromptIdentityMarkerGoneRelocks(t *testing.T) {
+func TestSvcSessionFilesGoneRelocks(t *testing.T) {
 	bus := newSvcTestBus(t)
 	d, _ := newRevokeDaemon(t, bus)
-	marker := armPromptIdentity(t, d, time.Hour)
+	armSessionUnlock(t, d, time.Hour)
+	if d.locked() {
+		t.Fatal("daemon locked right after a session unlock")
+	}
 
-	if err := os.Remove(marker); err != nil {
+	if err := d.store.unlinkSessionFiles(); err != nil {
 		t.Fatal(err)
 	}
 	if !d.locked() {
-		t.Fatal("daemon still unlocked after marker removal")
-	}
-	if d.promptIdentity {
-		t.Fatal("promptIdentity flag not cleared")
+		t.Fatal("daemon still unlocked after the session files were removed")
 	}
 }
 
-func TestSvcPromptIdentityTTLRelocks(t *testing.T) {
+func TestSvcSessionTTLRelocks(t *testing.T) {
 	bus := newSvcTestBus(t)
 	d, now := newRevokeDaemon(t, bus)
-	armPromptIdentity(t, d, time.Hour)
+	armSessionUnlock(t, d, time.Hour)
 
 	*now = now.Add(2 * time.Hour) // step the controlled clock past TTL
 	if !d.locked() {
-		t.Fatal("daemon still unlocked after prompt TTL")
+		t.Fatal("daemon still unlocked after the session TTL")
 	}
 }
 
@@ -318,12 +318,12 @@ func TestSvcModeLockDeniesLiveSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.store.identity.Store(id)
-	d.promptIdentity = true
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	if err := writeFileMode(svcUnlockEpochPath(), []byte("1"), 0600); err != nil {
+	d.store.runtimeDir = agentRuntimeDir()
+	d.store.now = d.now
+	if err := d.store.seedSession(d.now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	d.promptExpiry = d.now().Add(time.Hour)
 
 	client := bus.connect(t)
 	obj := client.Object(svcBusName, svcBasePath)
