@@ -41,6 +41,7 @@ done
 # be checked against checksums fetched from the same mutable release, which
 # is not an independent integrity binding.
 OMASEAL_VERSION="v0.5.0"
+PLUGIN_DIR="${HOME}/.config/omarchy/plugins/io.github.duketopceo.omaseal"
 OMASEAL_SIGNING_FINGERPRINT="${OMASEAL_SIGNING_FINGERPRINT:-}"
 OMASEAL_KEYSERVER="${OMASEAL_KEYSERVER:-keyserver.ubuntu.com}"
 
@@ -75,6 +76,8 @@ if [[ "$DRY_RUN" == true ]]; then
   echo "[dry-run] Would run ${BIN_DIR}/omaseal.new --version"
   echo "[dry-run] Would rename ${BIN_DIR}/omaseal -> ${BIN_DIR}/omaseal.previous"
   echo "[dry-run] Would move ${BIN_DIR}/omaseal.new -> ${BIN_DIR}/omaseal"
+  echo "[dry-run] Would install plugin (manifest.json + *.qml) -> ${PLUGIN_DIR}"
+  echo "[dry-run] Would install systemd unit -> ${HOME}/.config/systemd/user/omaseal-lockwatch.service"
   exit 0
 fi
 
@@ -149,6 +152,28 @@ fi
 mv -f "$NEW_BIN" "$OLD_BIN"
 echo "OmaSeal installed to ${OLD_BIN}"
 echo "Previous binary kept at ${PREV_BIN} for rollback."
+
+# Omarchy shell plugin — the tarball ships the QML + manifest; installing
+# only the binary is how panel updates get missed. Overwrites in place;
+# the panel picks up new files on next load.
+STAGE_DIR="${TMPDIR}/omaseal-linux-${ARCH_NAME}"
+if [[ -f "${STAGE_DIR}/manifest.json" ]]; then
+  mkdir -p "$PLUGIN_DIR"
+  cp "${STAGE_DIR}/manifest.json" "${STAGE_DIR}"/*.qml "$PLUGIN_DIR/"
+  echo "Omarchy plugin updated in ${PLUGIN_DIR}"
+else
+  echo "NOTE: tarball has no plugin files — panel not updated." >&2
+fi
+
+# Lock-on-lock watcher unit — installed inert; enablement is the user's
+# call per the unit's own comments.
+if [[ -f "${STAGE_DIR}/units/omaseal-lockwatch.service" ]]; then
+  UNIT_DIR="${HOME}/.config/systemd/user"
+  mkdir -p "$UNIT_DIR"
+  cp "${STAGE_DIR}/units/omaseal-lockwatch.service" "$UNIT_DIR/"
+  echo "Lock watcher unit installed to ${UNIT_DIR}/omaseal-lockwatch.service"
+  echo "  Enable with: systemctl --user daemon-reload && systemctl --user enable --now omaseal-lockwatch"
+fi
 
 if ! echo "$PATH" | tr ':' '\n' | grep -qx "$BIN_DIR"; then
   echo ""
