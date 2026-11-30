@@ -508,6 +508,14 @@ var readPassphraseStdin = func() (string, error) {
 	return strings.TrimRight(s, "\r\n"), err
 }
 
+// unlockKeyringCollection unlocks the Secret Service login collection (the
+// store on backend: secretservice). keyringStore runs the unlock with its
+// prompt-scale timeout. A var so tests never dial a real bus.
+var unlockKeyringCollection = func() error {
+	_, _, err := keyringStore()
+	return err
+}
+
 // UnlockAgent creates a time-bounded session after a user-presence
 // confirmation the calling process cannot answer itself (fingerprint, then
 // GUI confirm). With no presence mechanism it fails closed unless the policy
@@ -526,10 +534,9 @@ func UnlockAgent(passphraseStdin bool) error {
 	if p.Mode == "lock" {
 		return fmt.Errorf("agent mode is locked; run `omaseal agent mode ask` (or open) first")
 	}
-	if p.Mode == "open" {
-		fmt.Println("Agent mode is open; unlock is not needed.")
-		return nil
-	}
+	// One unlock: the store opens in every mode but lock. The agent session
+	// exists only in ask mode — open mode needs none.
+	ask := p.Mode == "ask"
 
 	if passphraseStdin {
 		ns, ok := currentStore.(*nativeStore)
@@ -548,34 +555,48 @@ func UnlockAgent(passphraseStdin bool) error {
 			WriteLog("presence: passphrase unlock failed (stdin)")
 			return fmt.Errorf("native store unlock: %w", err)
 		}
-		if err := writeSessionExpiry(expiry); err != nil {
-			if cerr := ns.clearNativeSession(); cerr != nil {
-				return fmt.Errorf("%w (native session material remains: %v)", err, cerr)
+		if ask {
+			if err := writeSessionExpiry(expiry); err != nil {
+				if cerr := ns.clearNativeSession(); cerr != nil {
+					return fmt.Errorf("%w (native session material remains: %v)", err, cerr)
+				}
+				return err
 			}
-			return err
+			WriteLog("presence: passphrase-verified agent unlock (stdin)")
+			printAgentUnlocked(expiry)
+		} else {
+			WriteLog("presence: passphrase-verified store unlock (stdin, mode open)")
+			fmt.Println("Agent mode is open; no agent session is needed.")
 		}
-		WriteLog("presence: passphrase-verified agent unlock (stdin)")
-		fmt.Printf("Agent access unlocked until %s (%d minutes).\n", expiry.Format(time.RFC3339), int(expiry.Sub(agentNow()).Round(time.Minute)/time.Minute))
 		fmt.Println("Native store unlocked for the same window.")
 		return nil
 	}
 
-	if err := requireUserPresence(context.Background(), "agent unlock", p); err != nil {
-		return fmt.Errorf("agent unlock denied: %w", err)
-	}
-
 	expiry := unlockExpiryAt(agentNow())
-	if err := writeSessionExpiry(expiry); err != nil {
-		return err
+	ns, native := currentStore.(*nativeStore)
+	// Ask mode arms agents, so it needs a presence proof the caller cannot
+	// answer itself. Open mode grants agents nothing new: the store's own
+	// prompt (passphrase, or the keyring's unlock dialog) is the proof.
+	if ask {
+		if err := requireUserPresence(context.Background(), "agent unlock", p); err != nil {
+			return fmt.Errorf("agent unlock denied: %w", err)
+		}
 	}
-	fmt.Printf("Agent access unlocked until %s (%d minutes).\n", expiry.Format(time.RFC3339), int(expiry.Sub(agentNow()).Round(time.Minute)/time.Minute))
+	if ask {
+		if err := writeSessionExpiry(expiry); err != nil {
+			return err
+		}
+		printAgentUnlocked(expiry)
+	} else {
+		fmt.Println("Agent mode is open; no agent session is needed.")
+	}
 
 	// Native backend: the agent session alone doesn't give agents a
 	// decryption path — seed the tmpfs session identity under the same
 	// expiry so Get can unwrap for the window. Prompts on the TTY, or a
 	// masked GUI prompt when a graphical session has no TTY (e.g. the
 	// panel's Unlock button); only truly headless callers land here.
-	if ns, ok := currentStore.(*nativeStore); ok {
+	if native {
 		const maxAttempts = 3
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			pass, err := nativePassphrasePrompt("OmaSeal store passphrase (decrypts secrets for this window)")
@@ -597,8 +618,24 @@ func UnlockAgent(passphraseStdin bool) error {
 			fmt.Println("Native store unlocked for the same window.")
 			break
 		}
+		return nil
+	}
+
+	// Secret Service backend: unlock the login collection too, so one
+	// unlock covers the store as well. A failure here is a warning — the
+	// agent session (when one was written) stays valid.
+	if _, ok := currentStore.(ssStore); ok {
+		if err := unlockKeyringCollection(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: keyring still locked (%s): %v\n", codeFromError(err), err)
+		} else {
+			fmt.Println("Keyring unlocked.")
+		}
 	}
 	return nil
+}
+
+func printAgentUnlocked(expiry time.Time) {
+	fmt.Printf("Agent access unlocked until %s (%d minutes).\n", expiry.Format(time.RFC3339), int(expiry.Sub(agentNow()).Round(time.Minute)/time.Minute))
 }
 
 // LockAgent revokes any active agent session and, if mode is not locked, sets
