@@ -15,11 +15,11 @@ import (
 // Prompt object lives at /prompt/<id>; the owner calls Prompt() to run the
 // GUI prompter; exactly one Completed signal fires per prompt, always.
 //
-// Prompt-derived unlocks hold identity in memory only — they never write
-// native-session files. Instead a non-secret `unlock-epoch` marker lands in
-// the runtime dir so `omaseal agent lock` (or Service.Lock, or the TTL) can
-// revoke a daemon-only unlock: all three paths unlink the marker, and the
-// daemon drops identity when the marker is gone.
+// A prompt unlock is session-backed: it seeds the same tmpfs native session
+// (and, in ask mode, agent session) the CLI paths use, so `omaseal agent
+// lock`, Service.Lock and the TTL revoke it through the session files and the
+// daemon re-derives its state from them per call. svcUnlockEpochFile is a
+// legacy v0.7.1 marker: it is no longer written, only removed on lock.
 
 const svcUnlockEpochFile = "unlock-epoch"
 const svcMaxPromptsGlobal = 256
@@ -173,16 +173,79 @@ func (d *svcDaemon) finishPrompt(path dbus.ObjectPath, dismissed bool, unlocked 
 	_ = d.conn.Emit(path, "org.freedesktop.Secret.Prompt.Completed", dismissed || opErr != nil, result)
 }
 
+// svcUnlockPrompt is the passphrase prompt seam: tests count calls and block
+// on it; real builds use the GUI prompter.
+var svcUnlockPrompt = guiPromptDesc
+
+// svcUnlockFlight is one in-flight prompt unlock shared by every caller that
+// joined it (KTD3). gen is the daemon lockGen when it began; refs counts the
+// callers still waiting.
+type svcUnlockFlight struct {
+	gen    uint64
+	cancel context.CancelFunc
+	refs   int
+	done   chan struct{}
+	err    error // valid once done is closed
+}
+
 // unlockViaPrompt runs the GUI passphrase prompt (caller exe attributed in
-// the description) and, on success, holds the identity in memory only —
-// plus the unlock-epoch marker that lets `agent lock` revoke it later.
-// The passphrase/unwrap work happens OFF d.mu; only the state commit locks.
-// A cancelled context vetoes the commit — Dismiss mid-prompt must not
-// leave the vault armed.
+// the description) and, on success, seeds the shared tmpfs native session and
+// (ask mode) the agent session, so one unlock opens OmaSeal for apps, the CLI
+// and agents. Concurrent calls join one flight and share its error. The
+// flight runs under its own context: one caller going away does not cancel it
+// for the others; it is cancelled when every caller is gone or on any lock
+// event, and a lock event vetoes its commit.
 func (d *svcDaemon) unlockViaPrompt(ctx context.Context, exe string) error {
-	pctx, cancel := withPromptDeadline(ctx)
+	d.mu.Lock()
+	f := d.flight
+	if f == nil || f.gen != d.lockGen {
+		fctx, cancel := context.WithCancel(context.Background())
+		f = &svcUnlockFlight{gen: d.lockGen, cancel: cancel, done: make(chan struct{})}
+		d.flight = f
+		go d.runUnlockFlight(fctx, f, exe)
+	}
+	f.refs++
+	d.mu.Unlock()
+
+	select {
+	case <-f.done:
+		return f.err
+	case <-ctx.Done():
+		d.mu.Lock()
+		f.refs--
+		if f.refs == 0 {
+			f.cancel()
+			if d.flight == f {
+				d.flight = nil // never let a new caller join a cancelled flight
+			}
+		}
+		d.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (d *svcDaemon) runUnlockFlight(fctx context.Context, f *svcUnlockFlight, exe string) {
+	err := withUnlockGate(fctx,
+		func() bool {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return !d.lockedLocked() // live identity, or adopt a session another process seeded
+		},
+		func() error { return d.promptAndCommit(fctx, f, exe) })
+	d.mu.Lock()
+	if d.flight == f {
+		d.flight = nil
+	}
+	d.mu.Unlock()
+	f.cancel()
+	f.err = err
+	close(f.done)
+}
+
+func (d *svcDaemon) promptAndCommit(fctx context.Context, f *svcUnlockFlight, exe string) error {
+	pctx, cancel := withPromptDeadline(fctx)
 	defer cancel()
-	pass, err := guiPromptDesc(pctx, "Unlock the OmaSeal vault (requested by "+exe+")")
+	pass, err := svcUnlockPrompt(pctx, "Unlock OmaSeal for apps, the CLI and agents until the session expires (requested by "+exe+")")
 	if err != nil {
 		return err
 	}
@@ -191,8 +254,8 @@ func (d *svcDaemon) unlockViaPrompt(ctx context.Context, exe string) error {
 	}
 	// scrypt unwrap is the ~500ms path — keep it off the daemon mutex. The
 	// identity is NOT published here: an in-flight unwrap completing after
-	// Service.Lock or Dismiss must not arm the vault behind its back, so
-	// the store happens only under mu after the cancellation check.
+	// a lock event must not arm the vault behind its back, so the store
+	// happens only under mu after the generation check.
 	id, err := d.store.unwrapIdentityPass(pass)
 	if err != nil {
 		return err
@@ -200,20 +263,18 @@ func (d *svcDaemon) unlockViaPrompt(ctx context.Context, exe string) error {
 	expiry := unlockExpiryAt(d.now()) // same window rule + hard cap as the CLI paths
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if ctx.Err() != nil {
-		// Dismissed or locked while the prompter was open — the passphrase
+	if d.lockGen != f.gen || fctx.Err() != nil {
+		// Locked or abandoned while the prompter was open — the passphrase
 		// succeeded but the identity was never published.
-		return ctx.Err()
+		return context.Canceled
 	}
 	d.store.identity.Store(id)
-	d.promptIdentity = true
-	d.promptExpiry = expiry
-	if werr := writeFileMode(svcUnlockEpochPath(), []byte(fmt.Sprintf("%d", expiry.Unix())), 0600); werr != nil {
-		d.promptIdentity = false
-		d.store.identity.Store(nil)
-		return fmt.Errorf("unlock-epoch marker: %w", werr)
+	if err := d.store.seedSession(expiry); err != nil {
+		_ = d.store.wipeSession() // no identity and no partial session files
+		return err
 	}
-	WriteLog("provider: vault unlocked via prompt (memory only, expiry %s)", expiry.Format(time.RFC3339))
+	mintAgentSessionIfAsk(expiry)
+	WriteLog("provider: vault unlocked via prompt (session until %s)", expiry.Format(time.RFC3339))
 	return nil
 }
 
@@ -237,7 +298,7 @@ func (d *svcDaemon) lockDaemonLocked() {
 			p.cancel()
 		}
 	}
-	d.promptIdentity = false
+	d.bumpLockGenLocked()
 	if err := d.store.wipeSession(); err != nil {
 		WriteLog("provider: native session unlink: %v", err)
 	}
@@ -254,20 +315,12 @@ func (d *svcDaemon) lockDaemonLocked() {
 	WriteLog("provider: vault locked")
 }
 
-// checkPromptIdentity enforces the prompt-derived lifecycle: TTL expiry and
-// external marker removal (agent lock) both relock. Called from lockedLocked
-// under mu; does no prompting, just stat+time checks.
-func (d *svcDaemon) checkPromptIdentity() {
-	if !d.promptIdentity || d.store.identity.Load() == nil {
-		return
-	}
-	if d.now().After(d.promptExpiry) {
-		WriteLog("provider: prompt-derived unlock expired")
-		d.lockDaemonLocked()
-		return
-	}
-	if _, err := os.Stat(svcUnlockEpochPath()); err != nil {
-		WriteLog("provider: unlock-epoch marker gone — relocking")
-		d.lockDaemonLocked()
+// bumpLockGenLocked records a lock event: it vetoes any in-flight unlock's
+// commit and closes its dialog. Callers hold mu.
+func (d *svcDaemon) bumpLockGenLocked() {
+	d.lockGen++
+	if d.flight != nil {
+		d.flight.cancel()
+		d.flight = nil
 	}
 }

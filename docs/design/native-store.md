@@ -339,7 +339,8 @@ They are now one window.
 (`unlockExpiryAt`: now + `session_minutes`, 15 minutes if unset) and hands
 the same instant to both sessions: the `ensureIdentity` prompt,
 `agent unlock` (presence plus prompt, and `--passphrase-stdin`), and the
-provider daemon's prompt unlock (memory-only; it mints no files). An unlock is
+provider daemon's prompt unlock (it seeds the shared tmpfs native session and,
+in ask mode, the agent session). An unlock is
 a fresh presence proof, so it replaces any older agent session, even a longer
 one.
 
@@ -360,8 +361,9 @@ pair, the agent session, `session-start`, and (for the daemon) the
 `unlock-epoch` marker. Both succeed when files are already gone. A long-lived
 process (MCP server, provider daemon) that holds the identity from a tmpfs
 session re-checks the session file on each access (`ensureIdentity`) and drops
-the identity when the file is gone or expired. A prompt-derived identity in the
-daemon is governed by its own marker and TTL, not by session files.
+the identity when the file is gone or expired. The daemon's prompt unlock is
+session-backed like the CLI paths, so the same session files govern it; the
+legacy `unlock-epoch` marker is no longer written and is only removed on lock.
 
 **Audit.** Every logged secret read carries `caller=cli|mcp|ipc`, for example
 `access svc/acct caller=mcp`. The caller tag sits before the chain hash;

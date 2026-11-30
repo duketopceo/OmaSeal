@@ -512,22 +512,23 @@ func (s *nativeStore) unlockIdentity(passphrase string, expires time.Time) error
 // unexpired. It reads only the non-secret JSON header's expiry; key material
 // stays untouched.
 func (s *nativeStore) sessionLive() bool {
-	raw, err := os.ReadFile(filepath.Join(s.runtimeDir, nativeSessJSONFile))
-	if err != nil {
-		return false
-	}
-	var sess nativeSession
-	if json.Unmarshal(raw, &sess) != nil {
-		return false
-	}
-	return s.now().Unix() <= sess.Expires
+	sess, err := s.readSessionHeader()
+	return err == nil && s.now().Unix() <= sess.Expires
 }
 
-// unwrapIdentity is unlockIdentity minus the tmpfs session seed — the
-// provider daemon's prompt-derived unlock stops here, holding identity in
-// memory only so file-derived vs prompt-derived provenance stays
-// distinguishable and `agent lock` revocation is never faked by leftover
-// session files (KTD2).
+// readSessionHeader reads the non-secret JSON half of the tmpfs session.
+func (s *nativeStore) readSessionHeader() (nativeSession, error) {
+	var sess nativeSession
+	raw, err := os.ReadFile(filepath.Join(s.runtimeDir, nativeSessJSONFile))
+	if err != nil {
+		return sess, err
+	}
+	err = json.Unmarshal(raw, &sess)
+	return sess, err
+}
+
+// unwrapIdentity verifies the passphrase and holds the identity in memory
+// only, without seeding the tmpfs session; unlockIdentity adds the seed.
 func (s *nativeStore) unwrapIdentity(passphrase string) error {
 	id, err := s.unwrapIdentityPass(passphrase)
 	if err != nil {
@@ -586,17 +587,31 @@ func (s *nativeStore) ensureIdentity() error {
 	if err := s.loadSession(); err == nil {
 		return nil
 	}
-	if s.prompt != nil {
-		pass, err := s.prompt("OmaSeal passphrase")
-		if err == nil && pass != "" {
-			// One computed expiry for both the native and agent windows.
-			exp := unlockExpiryAt(s.now())
-			if uerr := s.unlockIdentity(pass, exp); uerr == nil {
+	// Only a caller that can actually prompt joins the unlock gate; agents,
+	// the MCP server and the daemon's store (no TTY) fail fast as before.
+	if s.prompt != nil && stdinIsTTY() {
+		declined := false
+		gerr := withUnlockGate(context.Background(),
+			func() bool { return s.loadSession() == nil },
+			func() error {
+				pass, err := s.prompt("OmaSeal passphrase")
+				if err != nil || pass == "" {
+					declined = true
+					return nil
+				}
+				// One computed expiry for both the native and agent windows.
+				exp := unlockExpiryAt(s.now())
+				if uerr := s.unlockIdentity(pass, exp); uerr != nil {
+					return uerr
+				}
 				mintAgentSessionIfAsk(exp)
 				return nil
-			} else {
-				return uerr
-			}
+			})
+		if gerr != nil {
+			return gerr
+		}
+		if !declined {
+			return nil
 		}
 	}
 	return lockedOrUnreachable()
@@ -639,10 +654,10 @@ func (s *nativeStore) seedSession(expires time.Time) error {
 	if err := os.MkdirAll(s.runtimeDir, 0700); err != nil {
 		return keyringError(err)
 	}
-	if err := atomicWriteFile(filepath.Join(s.runtimeDir, nativeSessJSONFile), raw, 0600); err != nil {
+	if err := atomicWriteSharedFile(filepath.Join(s.runtimeDir, nativeSessJSONFile), raw, 0600); err != nil {
 		return keyringError(err)
 	}
-	if err := atomicWriteFile(filepath.Join(s.runtimeDir, nativeSessAgeFile), buf.Bytes(), 0600); err != nil {
+	if err := atomicWriteSharedFile(filepath.Join(s.runtimeDir, nativeSessAgeFile), buf.Bytes(), 0600); err != nil {
 		return keyringError(err)
 	}
 	s.sessionIdent.Store(s.identity.Load())
@@ -675,7 +690,7 @@ func renewNativeSessionExpiry(dir string, expiry, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(path, out, 0600)
+	return atomicWriteSharedFile(path, out, 0600)
 }
 
 // loadSession unwraps the tmpfs session identity if present and unexpired.
@@ -1098,6 +1113,42 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		_ = f.Close()
 	}
 	return os.Rename(tmp, path)
+}
+
+// atomicWriteSharedFile is atomicWriteFile with a unique temp name per write,
+// for runtime-dir session files the provider daemon and CLI processes can
+// write at the same moment with no common lock: a shared fixed temp path
+// would let one writer rename the other's file away. The runtime dir is
+// tmpfs, so a temp orphaned by a crash dies at logout.
+func atomicWriteSharedFile(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // nativePromptGUI is the masked-graphical-prompt seam for the store

@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,13 +14,40 @@ import (
 )
 
 // armTestUnlock puts the daemon fixture in the unlocked state a real
-// prompt-derived unlock produces: in-memory identity + promptIdentity flag.
+// prompt unlock produces: in-memory identity plus a seeded tmpfs session.
 func armTestUnlock(t *testing.T, d *svcDaemon) {
 	t.Helper()
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
 	d.mu.Lock()
-	d.store.identity.Store(&age.X25519Identity{})
-	d.promptIdentity = true
-	d.mu.Unlock()
+	defer d.mu.Unlock()
+	d.store.identity.Store(id)
+	if err := d.store.seedSession(d.now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// sessionFilesPresent reports whether both halves of the daemon store's
+// tmpfs session exist.
+func sessionFilesPresent(d *svcDaemon) bool {
+	for _, n := range []string{nativeSessJSONFile, nativeSessAgeFile} {
+		if _, err := os.Stat(filepath.Join(d.store.runtimeDir, n)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// sessionFilesGone reports whether the daemon store's tmpfs session is wiped.
+func sessionFilesGone(d *svcDaemon) bool {
+	for _, n := range []string{nativeSessJSONFile, nativeSessAgeFile} {
+		if _, err := os.Stat(filepath.Join(d.store.runtimeDir, n)); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
 }
 
 func TestSvcRelockForSuspendLocksVault(t *testing.T) {
@@ -31,8 +60,8 @@ func TestSvcRelockForSuspendLocksVault(t *testing.T) {
 	if d.store.identity.Load() != nil {
 		t.Fatal("suspend relock left identity in memory")
 	}
-	if d.promptIdentity {
-		t.Fatal("suspend relock left promptIdentity set")
+	if !sessionFilesGone(d) {
+		t.Fatal("suspend relock left session files")
 	}
 }
 
@@ -44,7 +73,7 @@ func TestSvcRelockForSuspendNoopWhenLocked(t *testing.T) {
 	// state churn — and must not panic.
 	d.relockForSuspend("suspend")
 
-	if d.store.identity.Load() != nil || d.promptIdentity {
+	if d.store.identity.Load() != nil || !sessionFilesGone(d) {
 		t.Fatal("locked daemon gained state from a no-op relock")
 	}
 }
@@ -98,7 +127,7 @@ func TestSvcSuspendSignalRelocks(t *testing.T) {
 		t.Fatal("suspendLoop did not exit on channel close")
 	}
 
-	if d.store.identity.Load() != nil || d.promptIdentity {
+	if d.store.identity.Load() != nil || !sessionFilesGone(d) {
 		t.Fatal("PrepareForSleep did not lock the vault")
 	}
 }
@@ -127,7 +156,7 @@ func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
 	// beat to consume it before asserting the vault is still armed.
 	ch <- &dbus.Signal{Sender: ":1.666", Name: svcLogindMgr + ".PrepareForSleep", Body: []any{true}}
 	time.Sleep(150 * time.Millisecond)
-	if d.store.identity.Load() == nil || !d.promptIdentity {
+	if d.store.identity.Load() == nil || !sessionFilesPresent(d) {
 		t.Fatal("forged-sender signal relocked the vault")
 	}
 	// Real logind Session.Lock — must relock.
@@ -141,7 +170,7 @@ func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("suspendLoop did not exit on channel close")
 	}
-	if d.store.identity.Load() != nil || d.promptIdentity {
+	if d.store.identity.Load() != nil || !sessionFilesGone(d) {
 		t.Fatal("Session.Lock did not relock the vault")
 	}
 }
@@ -179,12 +208,12 @@ func TestSvcSessionLockKeepsUnlockedWhenOptedIn(t *testing.T) {
 	}
 	armTestUnlock(t, d)
 	driveSuspendLoop(t, d, bus, &dbus.Signal{Sender: ":1.4", Name: svcLogindSess + ".Lock"})
-	if d.store.identity.Load() == nil || !d.promptIdentity {
+	if d.store.identity.Load() == nil || !sessionFilesPresent(d) {
 		t.Fatal("Session.Lock relocked despite keep_unlocked_on_screen_lock")
 	}
 
 	driveSuspendLoop(t, d, bus, &dbus.Signal{Sender: ":1.4", Name: svcLogindMgr + ".PrepareForSleep", Body: []any{true}})
-	if d.store.identity.Load() != nil || d.promptIdentity {
+	if d.store.identity.Load() != nil || !sessionFilesGone(d) {
 		t.Fatal("PrepareForSleep(true) must still relock with the setting on")
 	}
 }

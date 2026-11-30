@@ -42,10 +42,11 @@ type svcDaemon struct {
 	prompts  map[dbus.ObjectPath]*svcPrompt
 	index    *svcIndex
 
-	// Prompt-derived unlock provenance (KTD2): identity held in memory
-	// only, revoked by unlock-epoch marker removal, Service.Lock, or TTL.
-	promptIdentity bool
-	promptExpiry   time.Time
+	// Unlock single-flight (KTD3): concurrent prompt unlocks join one flight.
+	// lockGen bumps on every lock event (lockDaemonLocked, relockForSuspend)
+	// so a flight that began before the lock cannot commit after it.
+	lockGen uint64
+	flight  *svcUnlockFlight
 
 	lostName chan struct{} // closed when the well-known name is lost
 

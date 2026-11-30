@@ -171,7 +171,7 @@ func writeSessionStart(dir string, start time.Time) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return atomicWriteFile(sessionStartPath(dir), []byte(strconv.FormatInt(start.Unix(), 10)), 0o600)
+	return atomicWriteSharedFile(sessionStartPath(dir), []byte(strconv.FormatInt(start.Unix(), 10)), 0o600)
 }
 
 func readSessionStart(dir string) (time.Time, bool) {
@@ -595,40 +595,65 @@ func UnlockAgent(passphraseStdin bool) error {
 	// masked GUI prompt when a graphical session has no TTY (e.g. the
 	// panel's Unlock button); only truly headless callers land here.
 	if ns, native := currentStore.(*nativeStore); native {
-		const maxAttempts = 3
-		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			pass, err := nativePassphrasePrompt("OmaSeal store passphrase (decrypts secrets for this window)")
-			// Open mode has no agent session to fall back on: a store that
-			// stays locked is a failed unlock, not a warning.
-			if err != nil && !ask {
-				return fmt.Errorf("native store still locked: prompt failed: %w", err)
-			}
-			if pass == "" && !ask {
-				return errors.New("native store still locked: empty passphrase")
-			}
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "warning: native store still locked — prompt failed: %v; re-run `omaseal agent unlock` to retry.\n", err)
-				break
-			}
-			if pass == "" {
-				fmt.Fprintln(os.Stderr, "warning: native store still locked — empty passphrase; re-run `omaseal agent unlock` to retry.")
-				break
-			}
-			if !ask {
-				expiry = unlockExpiryAt(agentNow())
-			}
-			if err := ns.unlockIdentity(pass, expiry); err != nil {
-				if codeFromError(err) == "unlock_denied" && attempt < maxAttempts {
-					fmt.Fprintf(os.Stderr, "incorrect passphrase — %d attempt(s) left.\n", maxAttempts-attempt)
-					continue
+		alreadyUnlocked := false
+		gerr := withUnlockGate(context.Background(),
+			func() bool {
+				alreadyUnlocked = ns.loadSession() == nil
+				return alreadyUnlocked
+			},
+			func() error {
+				const maxAttempts = 3
+				for attempt := 1; attempt <= maxAttempts; attempt++ {
+					pass, err := nativePassphrasePrompt("OmaSeal store passphrase (decrypts secrets for this window)")
+					// Open mode has no agent session to fall back on: a store that
+					// stays locked is a failed unlock, not a warning.
+					if err != nil && !ask {
+						return fmt.Errorf("native store still locked: prompt failed: %w", err)
+					}
+					if pass == "" && !ask {
+						return errors.New("native store still locked: empty passphrase")
+					}
+					if err != nil {
+						fmt.Fprintf(os.Stderr, "warning: native store still locked — prompt failed: %v; re-run `omaseal agent unlock` to retry.\n", err)
+						return nil
+					}
+					if pass == "" {
+						fmt.Fprintln(os.Stderr, "warning: native store still locked — empty passphrase; re-run `omaseal agent unlock` to retry.")
+						return nil
+					}
+					if !ask {
+						expiry = unlockExpiryAt(agentNow())
+					} else if !agentNow().Before(expiry) {
+						// The ask-mode window ran out while this unlock waited on
+						// the gate or the prompt: start a fresh one for both
+						// sessions so they still end together.
+						expiry = unlockExpiryAt(agentNow())
+						if err := writeSessionExpiry(expiry); err != nil {
+							return err
+						}
+					}
+					if err := ns.unlockIdentity(pass, expiry); err != nil {
+						if codeFromError(err) == "unlock_denied" && attempt < maxAttempts {
+							fmt.Fprintf(os.Stderr, "incorrect passphrase — %d attempt(s) left.\n", maxAttempts-attempt)
+							continue
+						}
+						return fmt.Errorf("native store unlock: %w", err)
+					}
+					if !ask {
+						fmt.Println("Agent mode is open; no agent session is needed.")
+					}
+					fmt.Println("Native store unlocked for the same window.")
+					return nil
 				}
-				return fmt.Errorf("native store unlock: %w", err)
+				return nil
+			})
+		if gerr != nil {
+			return gerr
+		}
+		if alreadyUnlocked {
+			if err := reportNativeAlreadyUnlocked(ns, ask); err != nil {
+				return err
 			}
-			if !ask {
-				fmt.Println("Agent mode is open; no agent session is needed.")
-			}
-			fmt.Println("Native store unlocked for the same window.")
-			break
 		}
 	} else if _, ok := currentStore.(ssStore); ok {
 		// Secret Service backend: unlock the login collection too, so one
@@ -952,4 +977,26 @@ func handleAgent() {
 		fmt.Fprintf(os.Stderr, "error: unknown agent subcommand %q\n", sub)
 		os.Exit(1)
 	}
+}
+
+// reportNativeAlreadyUnlocked handles the gate finding the store unlocked
+// (by the provider or another terminal): no passphrase prompt. In ask mode the
+// agent session is rewritten with the live native session's expiry so the two
+// windows end together; open mode needs no agent session.
+func reportNativeAlreadyUnlocked(ns *nativeStore, ask bool) error {
+	fmt.Println("Native store already unlocked; no passphrase needed.")
+	if !ask {
+		fmt.Println("Agent mode is open; no agent session is needed.")
+		return nil
+	}
+	sess, err := ns.readSessionHeader()
+	if err != nil {
+		return err
+	}
+	expiry := time.Unix(sess.Expires, 0).UTC()
+	if err := writeSessionExpiry(expiry); err != nil {
+		return err
+	}
+	printAgentUnlocked(expiry)
+	return nil
 }
