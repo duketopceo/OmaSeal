@@ -203,7 +203,7 @@ func TestPreRevampNamesAreHidden(t *testing.T) {
 	}
 	// Roughly eight groups of everyday commands, not twenty-odd verbs.
 	// Rotation flags (flag/unflag) added two verbs after the revamp.
-	// Encrypted backup (backup) and multi-machine recipients each added one.
+	// Encrypted backup (backup) and multi-machine recipients each added one. (feat(engine): encrypted full-copy backup — export, restore, doctor check)
 	var top int
 	for _, c := range root.Commands() {
 		if !c.Hidden && c.GroupID != "" {
