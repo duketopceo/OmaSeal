@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -103,6 +104,31 @@ func busUnreachable() bool {
 
 // sessionUnreachableHint is the shared recovery text for session_unreachable.
 const sessionUnreachableHint = "run from the desktop session, or export XDG_RUNTIME_DIR=/run/user/$(id -u)"
+
+var (
+	errRuntimeDirUnreachable = errors.New("login session runtime dir is not reachable from this shell (XDG_RUNTIME_DIR unset), so an unlock done in the desktop session is not visible here")
+	errBusUnreachable        = errors.New("no session bus is reachable from this shell (DBUS_SESSION_BUS_ADDRESS unset and no login-session bus)")
+)
+
+// lockedOrUnreachable is the error for a locked native store: when the login
+// session's runtime dir was not reachable, the store may well be unlocked
+// in the desktop session, so say that instead of `locked`.
+func lockedOrUnreachable() error {
+	if runtimeDirUnreachable() {
+		return newError("session_unreachable", sessionUnreachableHint, errRuntimeDirUnreachable)
+	}
+	return newError("locked", "omaseal agent unlock (or run omaseal get in a terminal)", errNativeLocked)
+}
+
+// unauthorizedOrUnreachable is the ask-mode refusal: an agent session the
+// desktop opened is invisible from an unreachable runtime dir, so asking the
+// owner to unlock again would misdirect them.
+func unauthorizedOrUnreachable(err error) error {
+	if runtimeDirUnreachable() {
+		return newError("session_unreachable", sessionUnreachableHint, errRuntimeDirUnreachable)
+	}
+	return newError("agent_unauthorized", "omaseal agent unlock", err)
+}
 
 func pathExists(p string) bool {
 	_, err := os.Lstat(p)

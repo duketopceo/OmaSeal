@@ -367,7 +367,7 @@ func CheckAgentOperation(op string) error {
 		if agentSessionActive(p) {
 			return nil
 		}
-		return newError("agent_unauthorized", "omaseal agent unlock", fmt.Errorf("agent must unlock before %s", op))
+		return unauthorizedOrUnreachable(fmt.Errorf("agent must unlock before %s", op))
 	}
 	return nil
 }

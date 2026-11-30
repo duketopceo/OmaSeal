@@ -66,6 +66,17 @@ func keyringError(err error) error {
 	return newError("keyring_unavailable", "omaseal doctor", fmt.Errorf("keyring: %w", err))
 }
 
+// keyringConnectError classifies a failed Secret Service connect: with no
+// session bus reachable from this shell the keyring may be fine in the
+// desktop session, so report session_unreachable rather than a broken
+// keyring.
+func keyringConnectError(err error) error {
+	if busUnreachable() && !errors.Is(err, errKeyringTimeout) {
+		return newError("session_unreachable", sessionUnreachableHint, fmt.Errorf("%w: %v", errBusUnreachable, err))
+	}
+	return keyringError(err)
+}
+
 // errKeyringTimeout marks operations that exceeded their deadline against the
 // Secret Service daemon. Callers can errors.Is it to distinguish a wedged
 // daemon from a real failure — a wedged daemon must fail fast instead of
@@ -117,7 +128,7 @@ func keyringStore() (*ss.SecretService, dbus.BusObject, error) {
 		return ss.NewSecretService()
 	})
 	if err != nil {
-		return nil, nil, keyringError(err)
+		return nil, nil, keyringConnectError(err)
 	}
 	collection := svc.GetLoginCollection()
 	if err := runWithTimeout("unlock collection", keyringPromptTimeout, func() error {

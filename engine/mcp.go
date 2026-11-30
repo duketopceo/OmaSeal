@@ -299,7 +299,7 @@ func checkManifestPolicy(service, account string) error {
 	case PolicyAsk:
 		p, _ := loadAgentPolicy()
 		if !agentSessionActive(p) {
-			return newError("agent_unauthorized", "omaseal agent unlock",
+			return unauthorizedOrUnreachable(
 				fmt.Errorf("manifest requires confirmation for %s/%s (%s)", service, account, desc))
 		}
 	}

@@ -599,7 +599,7 @@ func (s *nativeStore) ensureIdentity() error {
 			}
 		}
 	}
-	return newError("locked", "omaseal agent unlock (or run omaseal get in a terminal)", errNativeLocked)
+	return lockedOrUnreachable()
 }
 
 // seedSession re-wraps the in-memory identity to an ephemeral key in the
