@@ -18,7 +18,7 @@ Item {
   onExpandedChanged: model.rebuildModel()
   property string serviceFilter: ""      // "" = all vaults
   onServiceFilterChanged: model.rebuildModel()
-  property string sortMode: "used"       // "used" | "recent" | "name"
+  property string sortMode: "recent"       // "used" | "recent" | "name"
   onSortModeChanged: model.rebuildModel()
   readonly property int collapsedLimit: 14
   property var serviceGroups: []         // SearchableDropdown options
