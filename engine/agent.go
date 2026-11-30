@@ -572,22 +572,22 @@ func UnlockAgent(passphraseStdin bool) error {
 		return nil
 	}
 
-	expiry := unlockExpiryAt(agentNow())
-	ns, native := currentStore.(*nativeStore)
 	// Ask mode arms agents, so it needs a presence proof the caller cannot
 	// answer itself. Open mode grants agents nothing new: the store's own
 	// prompt (passphrase, or the keyring's unlock dialog) is the proof.
+	// The window starts after the (possibly slow) presence prompt.
+	var expiry time.Time
 	if ask {
 		if err := requireUserPresence(context.Background(), "agent unlock", p); err != nil {
 			return fmt.Errorf("agent unlock denied: %w", err)
 		}
-	}
-	if ask {
+		expiry = unlockExpiryAt(agentNow())
 		if err := writeSessionExpiry(expiry); err != nil {
 			return err
 		}
 		printAgentUnlocked(expiry)
 	} else {
+		expiry = unlockExpiryAt(agentNow())
 		fmt.Println("Agent mode is open; no agent session is needed.")
 	}
 
@@ -596,7 +596,7 @@ func UnlockAgent(passphraseStdin bool) error {
 	// expiry so Get can unwrap for the window. Prompts on the TTY, or a
 	// masked GUI prompt when a graphical session has no TTY (e.g. the
 	// panel's Unlock button); only truly headless callers land here.
-	if native {
+	if ns, native := currentStore.(*nativeStore); native {
 		const maxAttempts = 3
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			pass, err := nativePassphrasePrompt("OmaSeal store passphrase (decrypts secrets for this window)")
@@ -618,13 +618,10 @@ func UnlockAgent(passphraseStdin bool) error {
 			fmt.Println("Native store unlocked for the same window.")
 			break
 		}
-		return nil
-	}
-
-	// Secret Service backend: unlock the login collection too, so one
-	// unlock covers the store as well. A failure here is a warning — the
-	// agent session (when one was written) stays valid.
-	if _, ok := currentStore.(ssStore); ok {
+	} else if _, ok := currentStore.(ssStore); ok {
+		// Secret Service backend: unlock the login collection too, so one
+		// unlock covers the store as well. A failure here is a warning —
+		// the agent session (when one was written) stays valid.
 		if err := unlockKeyringCollection(); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: keyring still locked (%s): %v\n", codeFromError(err), err)
 		} else {

@@ -72,7 +72,7 @@ func keyringError(err error) error {
 // keyring.
 func keyringConnectError(err error) error {
 	if busUnreachable() && !errors.Is(err, errKeyringTimeout) {
-		return newError("session_unreachable", sessionUnreachableHint, fmt.Errorf("%w: %v", errBusUnreachable, err))
+		return newSessionUnreachable(fmt.Errorf("%w: %v", errBusUnreachable, err))
 	}
 	return keyringError(err)
 }
