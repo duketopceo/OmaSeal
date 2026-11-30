@@ -981,12 +981,8 @@ func reportNativeAlreadyUnlocked(ns *nativeStore, ask bool) error {
 		fmt.Println("Agent mode is open; no agent session is needed.")
 		return nil
 	}
-	raw, err := os.ReadFile(filepath.Join(ns.runtimeDir, nativeSessJSONFile))
+	sess, err := ns.readSessionHeader()
 	if err != nil {
-		return err
-	}
-	var sess nativeSession
-	if err := json.Unmarshal(raw, &sess); err != nil {
 		return err
 	}
 	expiry := time.Unix(sess.Expires, 0).UTC()

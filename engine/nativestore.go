@@ -512,22 +512,23 @@ func (s *nativeStore) unlockIdentity(passphrase string, expires time.Time) error
 // unexpired. It reads only the non-secret JSON header's expiry; key material
 // stays untouched.
 func (s *nativeStore) sessionLive() bool {
-	raw, err := os.ReadFile(filepath.Join(s.runtimeDir, nativeSessJSONFile))
-	if err != nil {
-		return false
-	}
-	var sess nativeSession
-	if json.Unmarshal(raw, &sess) != nil {
-		return false
-	}
-	return s.now().Unix() <= sess.Expires
+	sess, err := s.readSessionHeader()
+	return err == nil && s.now().Unix() <= sess.Expires
 }
 
-// unwrapIdentity is unlockIdentity minus the tmpfs session seed: it verifies
-// the passphrase and holds the identity in memory only. The provider's prompt
-// unlock no longer stops here: it commits via unwrapIdentityPass and seeds
-// the same tmpfs session as the CLI paths, so one unlock opens the provider,
-// the store and the agent session together.
+// readSessionHeader reads the non-secret JSON half of the tmpfs session.
+func (s *nativeStore) readSessionHeader() (nativeSession, error) {
+	var sess nativeSession
+	raw, err := os.ReadFile(filepath.Join(s.runtimeDir, nativeSessJSONFile))
+	if err != nil {
+		return sess, err
+	}
+	err = json.Unmarshal(raw, &sess)
+	return sess, err
+}
+
+// unwrapIdentity verifies the passphrase and holds the identity in memory
+// only, without seeding the tmpfs session; unlockIdentity adds the seed.
 func (s *nativeStore) unwrapIdentity(passphrase string) error {
 	id, err := s.unwrapIdentityPass(passphrase)
 	if err != nil {
