@@ -1,6 +1,6 @@
 pkgbase = omaseal
 	pkgdesc = First-party Omarchy keyring manager
-	pkgver = 0.6.0
+	pkgver = 0.7.0
 	pkgrel = 1
 	url = https://github.com/duketopceo/OmaSeal
 	install = omaseal.install
@@ -13,7 +13,7 @@ pkgbase = omaseal
 	optdepends = wl-clipboard: conditional clipboard clear (clipclear, panel copy)
 	optdepends = pinentry: GUI unlock prompt
 	conflicts = omaseal-bin
-	source = omaseal-0.6.0.tar.gz::https://github.com/duketopceo/OmaSeal/archive/refs/tags/v0.6.0.tar.gz
-	sha256sums = f772b8657b94c20cbe51dbd2073f4320ca802e0842028d3c0497f61fbbac1ef2
+	source = omaseal-0.7.0.tar.gz::https://github.com/duketopceo/OmaSeal/archive/refs/tags/v0.7.0.tar.gz
+	sha256sums = 6db793bb458d33242cef76dd102dbf202d08a8f9bee76b7449f88363c5ad7502
 
 pkgname = omaseal
