@@ -623,7 +623,7 @@ func TestEnsureIdentityNoTTYDoesNotWaitOnGate(t *testing.T) {
 
 // Concurrent writers to one path (provider daemon and CLI writing the same
 // runtime-dir file) must all succeed and leave no temp files behind.
-func TestAtomicWriteFileConcurrentWriters(t *testing.T) {
+func TestAtomicWriteSharedFileConcurrentWriters(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "session-start")
 	var wg sync.WaitGroup
@@ -632,7 +632,7 @@ func TestAtomicWriteFileConcurrentWriters(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = atomicWriteFile(path, []byte(strconv.Itoa(i)), 0600)
+			errs[i] = atomicWriteSharedFile(path, []byte(strconv.Itoa(i)), 0600)
 		}(i)
 	}
 	wg.Wait()

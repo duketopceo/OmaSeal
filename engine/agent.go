@@ -171,7 +171,7 @@ func writeSessionStart(dir string, start time.Time) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return atomicWriteFile(sessionStartPath(dir), []byte(strconv.FormatInt(start.Unix(), 10)), 0o600)
+	return atomicWriteSharedFile(sessionStartPath(dir), []byte(strconv.FormatInt(start.Unix(), 10)), 0o600)
 }
 
 func readSessionStart(dir string) (time.Time, bool) {

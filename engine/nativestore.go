@@ -654,10 +654,10 @@ func (s *nativeStore) seedSession(expires time.Time) error {
 	if err := os.MkdirAll(s.runtimeDir, 0700); err != nil {
 		return keyringError(err)
 	}
-	if err := atomicWriteFile(filepath.Join(s.runtimeDir, nativeSessJSONFile), raw, 0600); err != nil {
+	if err := atomicWriteSharedFile(filepath.Join(s.runtimeDir, nativeSessJSONFile), raw, 0600); err != nil {
 		return keyringError(err)
 	}
-	if err := atomicWriteFile(filepath.Join(s.runtimeDir, nativeSessAgeFile), buf.Bytes(), 0600); err != nil {
+	if err := atomicWriteSharedFile(filepath.Join(s.runtimeDir, nativeSessAgeFile), buf.Bytes(), 0600); err != nil {
 		return keyringError(err)
 	}
 	s.sessionIdent.Store(s.identity.Load())
@@ -690,7 +690,7 @@ func renewNativeSessionExpiry(dir string, expiry, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	return atomicWriteFile(path, out, 0600)
+	return atomicWriteSharedFile(path, out, 0600)
 }
 
 // loadSession unwraps the tmpfs session identity if present and unexpired.
@@ -1104,9 +1104,23 @@ func wrapNativeIdentity(id *age.X25519Identity, passphrase string) ([]byte, erro
 // atomicWriteFile is temp + fsync + rename — a crash leaves the prior
 // coherent file, never a partial one.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	// A unique temp name per write: the provider daemon and CLI processes can
-	// write the same runtime-dir file at once, and a shared fixed temp path
-	// would let one writer rename the other's file away.
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return err
+	}
+	if f, err := os.OpenFile(tmp, os.O_RDWR, 0); err == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
+	return os.Rename(tmp, path)
+}
+
+// atomicWriteSharedFile is atomicWriteFile with a unique temp name per write,
+// for runtime-dir session files the provider daemon and CLI processes can
+// write at the same moment with no common lock: a shared fixed temp path
+// would let one writer rename the other's file away. The runtime dir is
+// tmpfs, so a temp orphaned by a crash dies at logout.
+func atomicWriteSharedFile(path string, data []byte, perm os.FileMode) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
