@@ -575,7 +575,8 @@ func UnlockAgent(passphraseStdin bool) error {
 	// Ask mode arms agents, so it needs a presence proof the caller cannot
 	// answer itself. Open mode grants agents nothing new: the store's own
 	// prompt (passphrase, or the keyring's unlock dialog) is the proof.
-	// The window starts after the (possibly slow) presence prompt.
+	// The window starts after the (possibly slow) presence prompt; in open
+	// mode it starts when the store passphrase is accepted.
 	var expiry time.Time
 	if ask {
 		if err := requireUserPresence(context.Background(), "agent unlock", p); err != nil {
@@ -586,9 +587,6 @@ func UnlockAgent(passphraseStdin bool) error {
 			return err
 		}
 		printAgentUnlocked(expiry)
-	} else {
-		expiry = unlockExpiryAt(agentNow())
-		fmt.Println("Agent mode is open; no agent session is needed.")
 	}
 
 	// Native backend: the agent session alone doesn't give agents a
@@ -600,6 +598,14 @@ func UnlockAgent(passphraseStdin bool) error {
 		const maxAttempts = 3
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			pass, err := nativePassphrasePrompt("OmaSeal store passphrase (decrypts secrets for this window)")
+			// Open mode has no agent session to fall back on: a store that
+			// stays locked is a failed unlock, not a warning.
+			if err != nil && !ask {
+				return fmt.Errorf("native store still locked: prompt failed: %w", err)
+			}
+			if pass == "" && !ask {
+				return errors.New("native store still locked: empty passphrase")
+			}
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "warning: native store still locked — prompt failed: %v; re-run `omaseal agent unlock` to retry.\n", err)
 				break
@@ -608,6 +614,9 @@ func UnlockAgent(passphraseStdin bool) error {
 				fmt.Fprintln(os.Stderr, "warning: native store still locked — empty passphrase; re-run `omaseal agent unlock` to retry.")
 				break
 			}
+			if !ask {
+				expiry = unlockExpiryAt(agentNow())
+			}
 			if err := ns.unlockIdentity(pass, expiry); err != nil {
 				if codeFromError(err) == "unlock_denied" && attempt < maxAttempts {
 					fmt.Fprintf(os.Stderr, "incorrect passphrase — %d attempt(s) left.\n", maxAttempts-attempt)
@@ -615,14 +624,21 @@ func UnlockAgent(passphraseStdin bool) error {
 				}
 				return fmt.Errorf("native store unlock: %w", err)
 			}
+			if !ask {
+				fmt.Println("Agent mode is open; no agent session is needed.")
+			}
 			fmt.Println("Native store unlocked for the same window.")
 			break
 		}
 	} else if _, ok := currentStore.(ssStore); ok {
 		// Secret Service backend: unlock the login collection too, so one
-		// unlock covers the store as well. A failure here is a warning —
-		// the agent session (when one was written) stays valid.
+		// unlock covers the store as well. In ask mode a failure is a
+		// warning — the agent session stays valid; in open mode it is the
+		// whole command, so it fails.
 		if err := unlockKeyringCollection(); err != nil {
+			if !ask {
+				return fmt.Errorf("keyring still locked: %w", err)
+			}
 			fmt.Fprintf(os.Stderr, "warning: keyring still locked (%s): %v\n", codeFromError(err), err)
 		} else {
 			fmt.Println("Keyring unlocked.")

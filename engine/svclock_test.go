@@ -107,6 +107,9 @@ func TestSvcSuspendSignalRelocks(t *testing.T) {
 // non-logind sender is ignored even when the name matches, and a real
 // Session.Lock from logind relocks.
 func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
+	// The Session.Lock relock reads keep_unlocked_on_screen_lock from the
+	// user config; isolate it so a developer's own setting cannot flip this.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	bus := newSvcTestBus(t)
 	d := newSvcTestDaemon(t, bus)
 	armTestUnlock(t, d)

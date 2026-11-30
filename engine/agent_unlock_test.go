@@ -129,3 +129,58 @@ func TestSecretServiceKeyringFailureOnlyWarns(t *testing.T) {
 		t.Fatal("agent session missing after a keyring warning")
 	}
 }
+
+// Open mode has nothing to fall back on: a store that stays locked is a
+// failed unlock, not a warning.
+func TestOpenModePromptFailureIsAnError(t *testing.T) {
+	for name, prompt := range map[string]func(context.Context, string) (string, error){
+		"empty":     func(context.Context, string) (string, error) { return "", nil },
+		"cancelled": func(context.Context, string) (string, error) { return "", errors.New("cancelled") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			windowEnv(t, false)
+			setMode(t, "open")
+			oldTTY, oldGUI := stdinIsTTY, nativePromptGUI
+			stdinIsTTY = func() bool { return false }
+			nativePromptGUI = prompt
+			t.Cleanup(func() { stdinIsTTY, nativePromptGUI = oldTTY, oldGUI })
+			t.Setenv("WAYLAND_DISPLAY", "wayland-test")
+			if err := UnlockAgent(false); err == nil {
+				t.Fatal("open-mode unlock with no passphrase must fail")
+			}
+		})
+	}
+}
+
+// The open-mode window starts when the passphrase is accepted, not before
+// a slow prompt.
+func TestOpenModeWindowStartsAfterPrompt(t *testing.T) {
+	clk, s := windowEnv(t, false)
+	setMode(t, "open")
+	oldTTY, oldGUI := stdinIsTTY, nativePromptGUI
+	stdinIsTTY = func() bool { return false }
+	nativePromptGUI = func(context.Context, string) (string, error) {
+		clk.t = clk.t.Add(20 * time.Minute) // longer than the 15m window
+		return "win-pass", nil
+	}
+	t.Cleanup(func() { stdinIsTTY, nativePromptGUI = oldTTY, oldGUI })
+	t.Setenv("WAYLAND_DISPLAY", "wayland-test")
+	if err := UnlockAgent(false); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := nativeSessionExpiry(t, s.runtimeDir), clk.t.Add(15*time.Minute).Unix(); got != want {
+		t.Fatalf("native expiry %d, want %d (window must start after the prompt)", got, want)
+	}
+}
+
+func TestOpenModeSecretServiceFailureIsAnError(t *testing.T) {
+	setupAgentEnv(t)
+	setMode(t, "open")
+	oldStore := currentStore
+	currentStore = ssStore{}
+	t.Cleanup(func() { currentStore = oldStore })
+	unlockKeyringCollection = func() error { return newError("keyring_unavailable", "omaseal doctor", errors.New("boom")) }
+	if err := UnlockAgent(false); err == nil {
+		t.Fatal("open-mode keyring unlock failure must fail the command")
+	}
+}
