@@ -18,10 +18,10 @@ if [[ -d $PLUGIN_DIR/.git ]]; then
   if git -C "$PLUGIN_DIR" fetch --tags -q origin 2>/dev/null; then
     latest=$(git -C "$PLUGIN_DIR" tag -l 'v*' --sort=-v:refname | head -1)
     if [[ -n $latest ]] && [[ $(git -C "$PLUGIN_DIR" describe --tags 2>/dev/null) != "$latest" ]]; then
-      if git -C "$PLUGIN_DIR" checkout -q "$latest" 2>/dev/null; then
+      if git -C "$PLUGIN_DIR" checkout -qf "$latest" 2>/dev/null; then
         omarchy-notification-send "OmaSeal" "Plugin updated to $latest." 2>/dev/null || true
       else
-        echo "omaseal plugin: checkout $latest failed (local changes?)" >&2
+        echo "omaseal plugin: checkout $latest failed" >&2
       fi
     fi
   else
