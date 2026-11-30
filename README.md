@@ -62,8 +62,12 @@ not yet published to AUR.)
 ### From a release tarball (verified)
 
 `install.sh` pins an immutable release tag (`OMASEAL_VERSION`, default
-`v0.4.0`) and verifies the tarball against a checksum embedded in the
-script — it never follows `latest`:
+`v0.4.0`), verifies the tarball against a checksum embedded in the
+script — it never follows `latest` — and installs all three surfaces:
+the binary to `~/.local/bin`, the Omarchy plugin (QML + manifest) to
+`~/.config/omarchy/plugins/io.github.duketopceo.omaseal/`, and the
+lock-on-lock systemd user unit (installed inert; enable with
+`systemctl --user enable --now omaseal-lockwatch`):
 
 ```sh
 ./install.sh            # pinned v0.4.0, embedded sha256 verify
