@@ -40,6 +40,12 @@ type omasealConfig struct {
 	// NotifyCooldownMinutes bounds how often NotifyLockedCmd may run;
 	// <=0 falls back to the default of 15 minutes.
 	NotifyCooldownMinutes int `json:"notify_cooldown_minutes,omitempty"`
+	// KeepUnlockedOnScreenLock makes both lock watchers skip the relock on
+	// a screen-lock event (sleep/suspend still relocks; the session timer
+	// still applies). Trade-off: a closed or stolen laptop that locks but
+	// does not sleep stays unlocked until the session timer ends. Read at
+	// event time, so an edit takes effect without restarting the watcher.
+	KeepUnlockedOnScreenLock bool `json:"keep_unlocked_on_screen_lock,omitempty"`
 }
 
 // namedRecipient is an additional machine that may decrypt every secret.

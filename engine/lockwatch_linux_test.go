@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -24,8 +25,8 @@ func driveLockwatch(t *testing.T, signals []*dbus.Signal) ([]string, error) {
 	var reasons []string
 	done := make(chan error, 1)
 	go func() {
-		done <- lockwatchDispatch(context.Background(), sys, ch, &owner, &inhibit, func(r string) {
-			reasons = append(reasons, r)
+		done <- lockwatchDispatch(context.Background(), sys, ch, &owner, &inhibit, func(k lockKind, r string) {
+			reasons = append(reasons, fmt.Sprintf("%d:%s", k, r))
 		})
 	}()
 	for _, sig := range signals {
@@ -53,7 +54,7 @@ func TestLockwatchDispatchFiresOnRealSignals(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "channel closed") {
 		t.Fatalf("channel close should surface, got %v", err)
 	}
-	if len(reasons) != 2 || reasons[0] != "suspend" || reasons[1] != "session lock" {
+	if len(reasons) != 2 || reasons[0] != fmt.Sprintf("%d:suspend", lockKindSleep) || reasons[1] != fmt.Sprintf("%d:session lock", lockKindScreen) {
 		t.Fatalf("want [suspend session lock], got %v", reasons)
 	}
 }
@@ -76,7 +77,7 @@ func TestLockwatchDispatchCtxCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- lockwatchDispatch(ctx, sys, ch, new(string), &inhibit, func(string) {})
+		done <- lockwatchDispatch(ctx, sys, ch, new(string), &inhibit, func(lockKind, string) {})
 	}()
 	cancel()
 	select {

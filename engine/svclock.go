@@ -193,6 +193,10 @@ func (d *svcDaemon) suspendLoop(sys *dbus.Conn, ch chan *dbus.Signal, inhibit in
 				cancel()
 			}
 		case svcLogindSess + ".Lock":
+			if skipRelockOnScreenLock() {
+				WriteLog("provider: screen lock — kept unlocked (keep_unlocked_on_screen_lock)")
+				continue
+			}
 			d.relockForSuspend("session lock")
 		}
 	}

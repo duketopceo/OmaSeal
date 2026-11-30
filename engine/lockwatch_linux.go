@@ -29,7 +29,7 @@ import (
 // relock that races the suspend ramp — still better than missing it.
 // Unlike the daemon's watch, an unusable bus is fatal here (R4): there is
 // no serve loop to fall back on, only a promise that would never fire.
-func watchLockEvents(ctx context.Context, onLock func(reason string)) error {
+func watchLockEvents(ctx context.Context, onLock func(kind lockKind, reason string)) error {
 	sys, err := svcSystemBus()
 	if err != nil {
 		return fmt.Errorf("%w: no system bus (%v)", errLockwatchUnavailable, err)
@@ -130,7 +130,7 @@ func watchLockEvents(ctx context.Context, onLock func(reason string)) error {
 // dies. The inhibit fd and the logind owner pin are shared via pointers:
 // the mid-loop release/re-arm updates what the defer sees, and a
 // NameOwnerChanged signal refreshes the pin when logind reconnects.
-func lockwatchDispatch(ctx context.Context, sys *dbus.Conn, ch chan *dbus.Signal, owner *string, inhibit *int, onLock func(reason string)) error {
+func lockwatchDispatch(ctx context.Context, sys *dbus.Conn, ch chan *dbus.Signal, owner *string, inhibit *int, onLock func(kind lockKind, reason string)) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -162,7 +162,7 @@ func lockwatchDispatch(ctx context.Context, sys *dbus.Conn, ch chan *dbus.Signal
 				}
 				sleeping, _ := sig.Body[0].(bool)
 				if sleeping {
-					onLock("suspend")
+					onLock(lockKindSleep, "suspend")
 					if *inhibit >= 0 {
 						_ = unix.Close(*inhibit)
 						*inhibit = -1
@@ -174,7 +174,7 @@ func lockwatchDispatch(ctx context.Context, sys *dbus.Conn, ch chan *dbus.Signal
 					armCancel()
 				}
 			case svcLogindSess + ".Lock":
-				onLock("session lock")
+				onLock(lockKindScreen, "session lock")
 			}
 		}
 	}
