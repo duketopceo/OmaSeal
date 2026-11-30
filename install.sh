@@ -40,7 +40,7 @@ done
 # version override: a version without an installer-embedded digest could only
 # be checked against checksums fetched from the same mutable release, which
 # is not an independent integrity binding.
-OMASEAL_VERSION="v0.5.0"
+OMASEAL_VERSION="v0.6.0"
 PLUGIN_DIR="${HOME}/.config/omarchy/plugins/io.github.duketopceo.omaseal"
 OMASEAL_SIGNING_FINGERPRINT="${OMASEAL_SIGNING_FINGERPRINT:-}"
 OMASEAL_KEYSERVER="${OMASEAL_KEYSERVER:-keyserver.ubuntu.com}"
@@ -49,11 +49,11 @@ ARCH=$(uname -m)
 case "$ARCH" in
   x86_64)
     ARCH_NAME=x86_64
-    EXPECTED_SHA256="c169eed802e417309df28a0273ca8219c233dd6adee9cb842434927af582d7f9"
+    EXPECTED_SHA256="5bc4e633e19ad8a8d55f017059a3bcc51b1f4c11b30c224c281abde734e820d0"
     ;;
   aarch64|arm64)
     ARCH_NAME=aarch64
-    EXPECTED_SHA256="9dc66171223ce45e0e593cca597dc359a05725ba58437f9307fe84ce50cb8e63"
+    EXPECTED_SHA256="275e2deeef188e5a22efe77df2efc3dc6f46a721f3e97ca9bce73e032ca936e4"
     ;;
   *)
     echo "Unsupported architecture: $ARCH" >&2
