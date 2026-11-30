@@ -121,7 +121,11 @@ const mcpInstructions = `OmaSeal is the system keyring on this Omarchy machine �
 	`call omaseal_flag to mark it for rotation — every later read then carries a warning until it is replaced with omaseal_set. ` +
 	`Per-secret access is governed by ~/.config/omaseal/ai-manifest.txt: ALLOW secrets read freely, ` +
 	`ASK secrets need an unlocked session, DENY secrets are refused with code manifest_denied. ` +
-	`If a call fails with code agent_unauthorized, tell the user to run "omaseal agent unlock"; ` +
+	`If a call fails with code agent_unauthorized or locked, ask the user to unlock once (the OmaSeal panel or "omaseal agent unlock") — ` +
+	`that one unlock opens the store and the agent session together, so do not ask for a second unlock; ` +
+	`for session_unreachable, the store may already be unlocked but this shell cannot reach the user's login session ` +
+	`(XDG_RUNTIME_DIR unset, e.g. over SSH) — do not ask the user to unlock; ask them to run the agent from the desktop session ` +
+	`or export XDG_RUNTIME_DIR=/run/user/$(id -u); ` +
 	`for manifest_denied, do not retry — suggest the user review the rule with "omaseal manifest check <service> <account>"; ` +
 	`for not_found, suggest "omaseal set <service> <account>" or omaseal_set.`
 
@@ -299,7 +303,7 @@ func checkManifestPolicy(service, account string) error {
 	case PolicyAsk:
 		p, _ := loadAgentPolicy()
 		if !agentSessionActive(p) {
-			return newError("agent_unauthorized", "omaseal agent unlock",
+			return unauthorizedOrUnreachable(
 				fmt.Errorf("manifest requires confirmation for %s/%s (%s)", service, account, desc))
 		}
 	}

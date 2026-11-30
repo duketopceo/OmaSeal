@@ -178,14 +178,23 @@ func TestPresenceMechanismLabels(t *testing.T) {
 	}
 }
 
-func TestUnlockAgentOpenModeIsNoOp(t *testing.T) {
+// Open mode needs no agent session, so `agent unlock` skips the presence
+// gate and only unlocks the store (here the keyring, via its own prompt).
+func TestUnlockAgentOpenModeSkipsPresenceGate(t *testing.T) {
 	setupAgentEnv(t)
 	if err := saveAgentPolicy(AgentPolicy{Mode: "open", SessionMinutes: 15}); err != nil {
 		t.Fatalf("save policy: %v", err)
 	}
 	stubPresence(t, false, nil, errNoGUIPrompter) // gate must not even run
+	oldStore, oldUnlock := currentStore, unlockKeyringCollection
+	currentStore = ssStore{}
+	unlockKeyringCollection = func() error { return nil }
+	t.Cleanup(func() { currentStore, unlockKeyringCollection = oldStore, oldUnlock })
 	if err := UnlockAgent(false); err != nil {
-		t.Fatalf("open-mode unlock should be a no-op, got %v", err)
+		t.Fatalf("open-mode unlock should not need presence, got %v", err)
+	}
+	if _, ok := readSessionExpiry(); ok {
+		t.Fatal("open mode must not write an agent session")
 	}
 }
 

@@ -64,6 +64,7 @@ func doctorChecks() []checkResult {
 	checks := []func() checkResult{
 		checkBinary,
 		checkBackend,
+		checkSessionEnv,
 		checkSecretService,
 		checkKeyringEncryption,
 		checkFprintd,

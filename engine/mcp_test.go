@@ -89,3 +89,20 @@ func TestToolOperationExcludesStatus(t *testing.T) {
 		t.Fatal("status tool is gated")
 	}
 }
+
+// The instructions are the only guidance an agent gets for error codes:
+// one unlock covers both locks, and session_unreachable is not a lock.
+func TestMCPInstructionsCoverUnlockCodes(t *testing.T) {
+	for _, want := range []string{
+		"agent_unauthorized or locked",
+		"one unlock opens the store and the agent session together",
+		"session_unreachable",
+		"do not ask the user to unlock",
+		"XDG_RUNTIME_DIR",
+		"manifest_denied",
+	} {
+		if !strings.Contains(mcpInstructions, want) {
+			t.Errorf("mcpInstructions missing %q", want)
+		}
+	}
+}

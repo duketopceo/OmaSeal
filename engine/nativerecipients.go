@@ -151,7 +151,7 @@ func (s *nativeStore) encryptEnvelope(env nativeEnvelope) (string, error) {
 func (s *nativeStore) decryptEnvelope(service, account string, it nativeItem) (string, error) {
 	id := s.identity.Load()
 	if id == nil {
-		return "", newError("locked", "omaseal agent unlock (or run omaseal get in a terminal)", errNativeLocked)
+		return "", lockedOrUnreachable()
 	}
 	raw, err := base64.StdEncoding.DecodeString(it.CT)
 	if err != nil {

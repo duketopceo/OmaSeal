@@ -66,6 +66,9 @@ func sameHandler(a, b string) bool {
 
 func main() {
 	SetLogOutput()
+	// Before anything resolves a runtime dir or dials the bus: an SSH or
+	// headless shell must see the same sessions the desktop unlocked.
+	sessionEnv = recoverSessionEnv()
 
 	// `--version` / `-v` keep their exact historic output and exit path.
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-v") {

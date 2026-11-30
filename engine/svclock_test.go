@@ -107,6 +107,9 @@ func TestSvcSuspendSignalRelocks(t *testing.T) {
 // non-logind sender is ignored even when the name matches, and a real
 // Session.Lock from logind relocks.
 func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
+	// The Session.Lock relock reads keep_unlocked_on_screen_lock from the
+	// user config; isolate it so a developer's own setting cannot flip this.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	bus := newSvcTestBus(t)
 	d := newSvcTestDaemon(t, bus)
 	armTestUnlock(t, d)
@@ -140,6 +143,49 @@ func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
 	}
 	if d.store.identity.Load() != nil || d.promptIdentity {
 		t.Fatal("Session.Lock did not relock the vault")
+	}
+}
+
+// driveSuspendLoop feeds signals through suspendLoop and waits for exit.
+func driveSuspendLoop(t *testing.T, d *svcDaemon, bus *svcTestBus, sigs ...*dbus.Signal) {
+	t.Helper()
+	sys := bus.connect(t)
+	ch := make(chan *dbus.Signal, 8)
+	done := make(chan struct{})
+	owner := ":1.4"
+	go func() {
+		d.suspendLoop(sys, ch, -1, &owner)
+		close(done)
+	}()
+	for _, s := range sigs {
+		ch <- s
+	}
+	close(ch)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("suspendLoop did not exit on channel close")
+	}
+}
+
+// With keep_unlocked_on_screen_lock set, the daemon's Session.Lock branch
+// must not relock; PrepareForSleep(true) still does.
+func TestSvcSessionLockKeepsUnlockedWhenOptedIn(t *testing.T) {
+	bus := newSvcTestBus(t)
+	d := newSvcTestDaemon(t, bus)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := saveConfig(omasealConfig{Backend: "native", KeepUnlockedOnScreenLock: true}); err != nil {
+		t.Fatal(err)
+	}
+	armTestUnlock(t, d)
+	driveSuspendLoop(t, d, bus, &dbus.Signal{Sender: ":1.4", Name: svcLogindSess + ".Lock"})
+	if d.store.identity.Load() == nil || !d.promptIdentity {
+		t.Fatal("Session.Lock relocked despite keep_unlocked_on_screen_lock")
+	}
+
+	driveSuspendLoop(t, d, bus, &dbus.Signal{Sender: ":1.4", Name: svcLogindMgr + ".PrepareForSleep", Body: []any{true}})
+	if d.store.identity.Load() != nil || d.promptIdentity {
+		t.Fatal("PrepareForSleep(true) must still relock with the setting on")
 	}
 }
 

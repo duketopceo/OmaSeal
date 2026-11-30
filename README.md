@@ -482,6 +482,28 @@ To feed secrets to *other* MCP servers without putting values in config
 files, wrap them in `omaseal run` — it works in every harness that takes a
 `command`. Per-harness details: [docs/harness-fit.md](docs/harness-fit.md).
 
+### One unlock, SSH, and screen lock
+
+One unlock covers everything: typing the passphrase in the panel, at a
+`get` prompt, or in `omaseal agent unlock` opens the store and (in ask
+mode) the agent session under one expiry, so agents stop hitting
+`locked` once you have unlocked.
+
+From an SSH or headless shell that lacks `XDG_RUNTIME_DIR` /
+`DBUS_SESSION_BUS_ADDRESS`, OmaSeal falls back to your own
+`/run/user/<uid>` and its bus socket, so it sees the session the desktop
+unlocked. When no login session is reachable, calls fail with
+`session_unreachable` rather than `locked`; run from the desktop session
+or `export XDG_RUNTIME_DIR=/run/user/$(id -u)`. `omaseal doctor` shows
+which source it used.
+
+The lock watcher relocks on screen lock and sleep. For headless runs on a
+closed laptop that locks without sleeping, set
+`"keep_unlocked_on_screen_lock": true` in `~/.config/omaseal/config.json`:
+screen lock then leaves sessions alone (sleep still relocks). Trade-off:
+a closed or stolen laptop that is locked but awake stays unlocked until
+the session timer ends. Default off.
+
 ## Manifest audit + Jev (optional)
 
 `omaseal manifest audit` lints `ai-manifest.txt` against the live keyring —

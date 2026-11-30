@@ -25,7 +25,7 @@ import (
 // safety checks go through findPresenceHelper (sibling binary, then app
 // bundles; owner/mode verified). Helper death or missing binary fails the
 // watch — a supervisor restarts it or reports the platform (R4).
-func watchLockEvents(ctx context.Context, onLock func(reason string)) error {
+func watchLockEvents(ctx context.Context, onLock func(kind lockKind, reason string)) error {
 	path := watchFindHelperFunc()
 	if path == "" {
 		return fmt.Errorf("%w: omaseal-presence helper not found or unsafe", errLockwatchUnavailable)
@@ -66,9 +66,9 @@ func watchLockEvents(ctx context.Context, onLock func(reason string)) error {
 			}
 			switch strings.TrimSpace(line) {
 			case "lock":
-				onLock("screen lock")
+				onLock(lockKindScreen, "screen lock")
 			case "sleep":
-				onLock("sleep")
+				onLock(lockKindSleep, "sleep")
 				// The helper holds the sleep ack until we confirm the
 				// wipe — write the ack byte so it can let the kernel
 				// proceed. Nil-safe: stub runners provide no stdin.

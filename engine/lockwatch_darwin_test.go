@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -29,7 +30,7 @@ func stubWatchSeams(t *testing.T, helperPath string, runner func(ctx context.Con
 
 func TestWatchLockEventsUnavailableWithoutHelper(t *testing.T) {
 	stubWatchSeams(t, "", nil)
-	err := watchLockEvents(context.Background(), func(string) {})
+	err := watchLockEvents(context.Background(), func(lockKind, string) {})
 	if !errors.Is(err, errLockwatchUnavailable) {
 		t.Fatalf("missing helper: want errLockwatchUnavailable, got %v", err)
 	}
@@ -45,15 +46,15 @@ func TestWatchLockEventsDispatchesLockAndSleep(t *testing.T) {
 		wait := func() error { return errors.New("helper died") }
 		return r, nil, wait, nil
 	})
-	err := watchLockEvents(context.Background(), func(reason string) {
-		reasons = append(reasons, reason)
+	err := watchLockEvents(context.Background(), func(k lockKind, reason string) {
+		reasons = append(reasons, fmt.Sprintf("%d:%s", k, reason))
 	})
 	if err == nil || !strings.Contains(err.Error(), "watch helper exited") {
 		t.Fatalf("helper EOF should surface its exit error, got %v", err)
 	}
 	// lock and sleep lines each trigger onLock; unlock does not. Values
 	// carry the WriteLog provenance for the two OS events.
-	if len(reasons) != 2 || reasons[0] != "screen lock" || reasons[1] != "sleep" {
+	if len(reasons) != 2 || reasons[0] != fmt.Sprintf("%d:screen lock", lockKindScreen) || reasons[1] != fmt.Sprintf("%d:sleep", lockKindSleep) {
 		t.Fatalf("want [screen lock sleep], got %v", reasons)
 	}
 }
@@ -63,7 +64,7 @@ func TestWatchLockEventsHelperStartError(t *testing.T) {
 	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, io.Writer, func() error, error) {
 		return nil, nil, nil, errors.New("exec refused")
 	})
-	err := watchLockEvents(context.Background(), func(string) { fired = true })
+	err := watchLockEvents(context.Background(), func(lockKind, string) { fired = true })
 	if err == nil || !strings.Contains(err.Error(), "watch helper start") {
 		t.Fatalf("start failure should surface wrapped, got %v", err)
 	}
@@ -76,7 +77,7 @@ func TestWatchLockEventsCleanExitStillFails(t *testing.T) {
 	stubWatchSeams(t, "/fake/helper", func(ctx context.Context, path string) (io.ReadCloser, io.Writer, func() error, error) {
 		return io.NopCloser(strings.NewReader("")), nil, func() error { return nil }, nil
 	})
-	err := watchLockEvents(context.Background(), func(string) {})
+	err := watchLockEvents(context.Background(), func(lockKind, string) {})
 	if err == nil {
 		t.Fatal("helper exiting cleanly still means the watch is dead — expect error")
 	}
@@ -90,7 +91,7 @@ func TestWatchLockEventsCtxCancel(t *testing.T) {
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- watchLockEvents(ctx, func(string) {}) }()
+	go func() { done <- watchLockEvents(ctx, func(lockKind, string) {}) }()
 	cancel()
 	select {
 	case err := <-done:

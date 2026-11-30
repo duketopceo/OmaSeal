@@ -13,6 +13,11 @@ func setupAgentEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	// UnlockAgent on the default secretservice store unlocks the keyring;
+	// never let a test dial the real session bus.
+	oldUnlock := unlockKeyringCollection
+	unlockKeyringCollection = func() error { return nil }
+	t.Cleanup(func() { unlockKeyringCollection = oldUnlock })
 }
 
 func askPolicy(t *testing.T, keepAlive bool) {

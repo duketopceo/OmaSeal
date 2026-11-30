@@ -11,6 +11,6 @@ import (
 // command exits nonzero and a supervisor's logs carry the reason (R4).
 // Windows lock events would need a service-side WTS session watch; the
 // engine has no presence there yet.
-func watchLockEvents(context.Context, func(reason string)) error {
+func watchLockEvents(context.Context, func(kind lockKind, reason string)) error {
 	return fmt.Errorf("%w: unsupported OS", errLockwatchUnavailable)
 }

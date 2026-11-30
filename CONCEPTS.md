@@ -8,7 +8,7 @@ A single stored credential addressed by a `(service, account)` pair — `service
 
 ## OmaSeal agent session
 
-The unlocked window in which `omaseal` answers secret reads without prompting. Unlocking starts a session with a finite lifetime; when it lapses, reads return a locked error while metadata operations such as listing and deleting may still succeed — the lock gates secret disclosure, not store structure.
+The unlocked window in which `omaseal` answers secret reads without prompting. Unlocking starts a session with a finite lifetime; when it lapses, reads return a locked error while metadata operations such as listing and deleting may still succeed — the lock gates secret disclosure, not store structure. The session lives in the login session's runtime dir, so a shell that cannot reach that dir sees no session; reads there return `session_unreachable`, not a locked error, because the store may be unlocked.
 
 ## Secrets panel
 
