@@ -210,7 +210,7 @@ func TestPreRevampNamesAreHidden(t *testing.T) {
 			top++
 		}
 	}
-	if top > 20 { (feat(engine): encrypted full-copy backup — export, restore, doctor check)
+	if top > 20 {
 		t.Errorf("%d visible top-level commands; the revamp promised a smaller surface", top)
 	}
 }

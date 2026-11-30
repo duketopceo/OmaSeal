@@ -235,7 +235,7 @@ var cliSpecs = []cmdSpec{
 		short:  "Remove a recipient and re-encrypt so its key can no longer decrypt",
 		legacy: []string{"recipients", "rm"}},
 	{path: "recipients local", short: "Print this machine's age public key (for the other machine to add)",
-		legacy: []string{"recipients", "local"}}, (feat(engine): encrypted full-copy backup — export, restore, doctor check)
+		legacy: []string{"recipients", "local"}},
 
 	// ── Hidden: plumbing and the pre-revamp names, kept for one release ─────
 	{path: "ipc", use: "<method> <json-args>", hidden: true, short: "JSON IPC for other plugins", legacy: []string{"ipc"}},
