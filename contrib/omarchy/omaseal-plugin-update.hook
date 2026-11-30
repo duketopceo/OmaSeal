@@ -1,0 +1,39 @@
+#!/bin/bash
+# Omarchy post-update hook: keep the OmaSeal wisp plugin current when the
+# system updates. Runs via omarchy-hook post-update (files in
+# ~/.config/omarchy/hooks/post-update.d/).
+# Failures warn but never block the system update.
+
+set -u
+
+PLUGIN_DIR="${OMASEAL_PLUGIN_DIR:-$HOME/.config/omarchy/plugins/io.github.duketopceo.omaseal}"
+
+# Nothing installed — stay silent, this hook is inert.
+[[ -d $PLUGIN_DIR ]] || exit 0
+
+# Git-checkout layout: plugin dir is a clone of the OmaSeal repo. Track the
+# newest release tag so the panel stays aligned with the release-pinned binary
+# rather than drifting onto unreleased main.
+if [[ -d $PLUGIN_DIR/.git ]]; then
+  if git -C "$PLUGIN_DIR" fetch --tags -q origin 2>/dev/null; then
+    latest=$(git -C "$PLUGIN_DIR" tag -l 'v*' --sort=-v:refname | head -1)
+    if [[ -n $latest ]] && [[ $(git -C "$PLUGIN_DIR" describe --tags 2>/dev/null) != "$latest" ]]; then
+      if git -C "$PLUGIN_DIR" checkout -q "$latest" 2>/dev/null; then
+        omarchy-notification-send "OmaSeal" "Plugin updated to $latest." 2>/dev/null || true
+      else
+        echo "omaseal plugin: checkout $latest failed (local changes?)" >&2
+      fi
+    fi
+  else
+    echo "omaseal plugin: fetch failed (offline?)" >&2
+  fi
+  exit 0
+fi
+
+# Copied-files layout (install.sh): refresh everything from the pinned release
+# when a repo checkout with install.sh is reachable.
+REPO_INSTALL="${OMASEAL_REPO:-$HOME/Documents/github/personal/OmaSeal}/install.sh"
+if [[ -f $REPO_INSTALL ]]; then
+  bash "$REPO_INSTALL" || echo "omaseal plugin: install.sh refresh failed" >&2
+fi
+exit 0

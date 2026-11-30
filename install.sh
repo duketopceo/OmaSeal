@@ -175,6 +175,16 @@ if [[ -f "${STAGE_DIR}/units/omaseal-lockwatch.service" ]]; then
   echo "  Enable with: systemctl --user daemon-reload && systemctl --user enable --now omaseal-lockwatch"
 fi
 
+# Omarchy post-update hook — refreshes the plugin (and binary, when install.sh
+# is reachable) inside `omarchy update`. Inert on non-Omarchy boxes.
+if [[ -f "${STAGE_DIR}/hooks/omaseal-plugin-update.hook" ]] && [[ -d "${HOME}/.config/omarchy" ]]; then
+  HOOK_DIR="${HOME}/.config/omarchy/hooks/post-update.d"
+  mkdir -p "$HOOK_DIR"
+  cp "${STAGE_DIR}/hooks/omaseal-plugin-update.hook" "${HOOK_DIR}/omaseal-plugin-update"
+  chmod +x "${HOOK_DIR}/omaseal-plugin-update"
+  echo "Omarchy post-update hook installed to ${HOOK_DIR}/omaseal-plugin-update"
+fi
+
 if ! echo "$PATH" | tr ':' '\n' | grep -qx "$BIN_DIR"; then
   echo ""
   echo "NOTE: ${BIN_DIR} is not on your PATH. Add it to your shell profile:"

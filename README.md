@@ -63,13 +63,15 @@ not yet published to AUR.)
 
 `install.sh` pins an immutable release tag (`OMASEAL_VERSION`, default
 `v0.5.0`), verifies the tarball against a checksum embedded in the
-script — it never follows `latest` — and installs all three surfaces:
+script — it never follows `latest` — and installs all four surfaces:
 the binary to `~/.local/bin`, the Omarchy plugin (QML + manifest) to
 `~/.config/omarchy/plugins/io.github.duketopceo.omaseal/`, and the
 lock-on-lock systemd user unit (installed inert; enable with
-`systemctl --user enable --now omaseal-lockwatch`). After a new GitHub
-Release, merge the automated packaging bump before expecting
-`./install.sh` to fetch that tag:
+`systemctl --user enable --now omaseal-lockwatch`), and an Omarchy
+`post-update` hook so `omarchy update` keeps the plugin on the newest
+release tag automatically. After a new GitHub Release, merge the
+automated packaging bump before expecting `./install.sh` to fetch that
+tag:
 
 ```sh
 ./install.sh            # pinned tag + embedded sha256 verify
