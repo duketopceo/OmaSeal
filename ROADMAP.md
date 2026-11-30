@@ -116,6 +116,9 @@ Simplification found: the engine carries two stores (Secret Service and native) 
   write (`omaseal ask-save`, MCP `omaseal_ask_save`)
 - [x] setec design-read (#52, #54) — notes on what the helper daemon should
   borrow, in `docs/decisions/setec-design-notes.md`
+- [x] One unlock prompt, one shared unlock (#104, `v0.7.2`) — concurrent
+  unlock requests at login share one passphrase prompt across the provider
+  and CLI, and a provider unlock now opens the store and agent session too
 
 ## v0.5.0 — Native store, provider, macOS replica (release cut)
 
