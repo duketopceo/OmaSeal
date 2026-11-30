@@ -2,6 +2,11 @@
 # machine locks or sleeps (loginctl lock-session, suspend, lid-close).
 # This is the OS-lock boundary on top of the wall-clock session timer.
 #
+# Headless runs on a closed laptop: set "keep_unlocked_on_screen_lock": true
+# in ~/.config/omaseal/config.json to skip the relock on screen lock (sleep
+# still relocks). Trade-off: a locked-but-awake laptop stays unlocked until
+# the session timer ends.
+#
 # Install (user unit — follows your login session, needs no root):
 #   mkdir -p ~/.config/systemd/user
 #   cp omaseal-lockwatch.service ~/.config/systemd/user/

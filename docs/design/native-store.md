@@ -401,3 +401,35 @@ blocks recursive notifies if the command itself hits a locked error.
 Plaintext, non-secret by design — the store is locked when it fires.
 Empty/unset disables the hook entirely; failures are logged and never
 surface to the caller.
+
+## One unlock, unreachable sessions, and screen-lock opt-out (2026-11-29)
+
+Plan: `docs/plans/2026-11-29-2023-fix-one-unlock-plan.md`.
+
+One passphrase unlock opens the store and, in ask mode, the agent session
+under the single `unlockExpiryAt` expiry. `omaseal agent unlock` (TTY, GUI,
+or the panel's `--passphrase-stdin`) now unlocks the native store in open
+mode too, where it used to return early and leave the store locked. On
+backend `secretservice` it also unlocks the login collection; a failure
+there is a warning. Lock mode still refuses before any prompt, and no MCP
+tool takes or triggers a passphrase.
+
+At startup the engine fills a missing `XDG_RUNTIME_DIR` with
+`/run/user/<uid>` and a missing `DBUS_SESSION_BUS_ADDRESS` with
+`unix:path=$XDG_RUNTIME_DIR/bus`, only when each path exists, is owned by
+the current user, is not a symlink, and (for the directory) is not group-
+or world-writable. A set variable is never overwritten. When logind is
+present but no usable runtime dir can be found, the locked native read,
+the ask-mode agent gate, and the manifest-ASK gate return
+`session_unreachable` instead of `locked` / `agent_unauthorized`: the store
+may be unlocked in the desktop session, and asking the owner to unlock
+again would misdirect them. A Secret Service connect failure with no
+reachable bus returns the same code. `notify_locked_cmd` does not fire for
+it. `omaseal doctor` reports where the runtime dir and bus came from
+(`env`, `login-session fallback`, `unreachable`, `not applicable`).
+
+`keep_unlocked_on_screen_lock: true` in `config.json` makes both lock
+watchers (`omaseal agent watch` and the provider daemon) skip the relock
+on a screen-lock event; sleep and suspend still relock, and the session
+timer still applies. Trade-off: a closed or stolen laptop that locks but
+does not sleep stays unlocked until the session timer ends. Default off.
