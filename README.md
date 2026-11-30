@@ -62,7 +62,7 @@ not yet published to AUR.)
 ### From a release tarball (verified)
 
 `install.sh` pins an immutable release tag (`OMASEAL_VERSION`, default
-`v0.7.1`), verifies the tarball against a checksum embedded in the
+`v0.7.2`), verifies the tarball against a checksum embedded in the
 script — it never follows `latest` — and installs all four surfaces:
 the binary to `~/.local/bin`, the Omarchy plugin (QML + manifest) to
 `~/.config/omarchy/plugins/io.github.duketopceo.omaseal/`, and the
@@ -85,7 +85,7 @@ that same release — confirm that checksum from a source you trust before
 installing:
 
 ```sh
-VER=v0.7.1   # keep in sync with install.sh OMASEAL_VERSION
+VER=v0.7.2   # keep in sync with install.sh OMASEAL_VERSION
 ARCH=$(uname -m)
 case "$ARCH" in
   x86_64)  TAR=omaseal-linux-x86_64.tar.gz ;;
