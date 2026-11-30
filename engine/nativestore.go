@@ -523,11 +523,11 @@ func (s *nativeStore) sessionLive() bool {
 	return s.now().Unix() <= sess.Expires
 }
 
-// unwrapIdentity is unlockIdentity minus the tmpfs session seed — the
-// provider daemon's prompt-derived unlock stops here, holding identity in
-// memory only so file-derived vs prompt-derived provenance stays
-// distinguishable and `agent lock` revocation is never faked by leftover
-// session files (KTD2).
+// unwrapIdentity is unlockIdentity minus the tmpfs session seed: it verifies
+// the passphrase and holds the identity in memory only. The provider's prompt
+// unlock no longer stops here: it commits via unwrapIdentityPass and seeds
+// the same tmpfs session as the CLI paths, so one unlock opens the provider,
+// the store and the agent session together.
 func (s *nativeStore) unwrapIdentity(passphrase string) error {
 	id, err := s.unwrapIdentityPass(passphrase)
 	if err != nil {
@@ -586,17 +586,31 @@ func (s *nativeStore) ensureIdentity() error {
 	if err := s.loadSession(); err == nil {
 		return nil
 	}
-	if s.prompt != nil {
-		pass, err := s.prompt("OmaSeal passphrase")
-		if err == nil && pass != "" {
-			// One computed expiry for both the native and agent windows.
-			exp := unlockExpiryAt(s.now())
-			if uerr := s.unlockIdentity(pass, exp); uerr == nil {
+	// Only a caller that can actually prompt joins the unlock gate; agents,
+	// the MCP server and the daemon's store (no TTY) fail fast as before.
+	if s.prompt != nil && stdinIsTTY() {
+		declined := false
+		gerr := withUnlockGate(context.Background(),
+			func() bool { return s.loadSession() == nil },
+			func() error {
+				pass, err := s.prompt("OmaSeal passphrase")
+				if err != nil || pass == "" {
+					declined = true
+					return nil
+				}
+				// One computed expiry for both the native and agent windows.
+				exp := unlockExpiryAt(s.now())
+				if uerr := s.unlockIdentity(pass, exp); uerr != nil {
+					return uerr
+				}
 				mintAgentSessionIfAsk(exp)
 				return nil
-			} else {
-				return uerr
-			}
+			})
+		if gerr != nil {
+			return gerr
+		}
+		if !declined {
+			return nil
 		}
 	}
 	return lockedOrUnreachable()

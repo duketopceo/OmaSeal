@@ -184,3 +184,102 @@ func TestOpenModeSecretServiceFailureIsAnError(t *testing.T) {
 		t.Fatal("open-mode keyring unlock failure must fail the command")
 	}
 }
+
+// liveNativeSession unlocks the store with a window distinct from the policy
+// default (5 min vs 15) so "equal expiry" cannot pass by coincidence.
+func liveNativeSession(t *testing.T, clk *winClock, s *nativeStore) time.Time {
+	t.Helper()
+	exp := clk.t.Add(5 * time.Minute)
+	if err := s.unlockIdentity("win-pass", exp); err != nil {
+		t.Fatal(err)
+	}
+	return exp
+}
+
+func countGUIPrompts(t *testing.T) *int {
+	t.Helper()
+	n := 0
+	oldTTY, oldGUI := stdinIsTTY, nativePromptGUI
+	stdinIsTTY = func() bool { return false }
+	nativePromptGUI = func(context.Context, string) (string, error) { n++; return "win-pass", nil }
+	t.Cleanup(func() { stdinIsTTY, nativePromptGUI = oldTTY, oldGUI })
+	t.Setenv("WAYLAND_DISPLAY", "wayland-test")
+	return &n
+}
+
+func TestAskModeUnlockWithLiveNativeSessionSharesExpiry(t *testing.T) {
+	clk, s := windowEnv(t, false)
+	prompts := countGUIPrompts(t)
+	want := liveNativeSession(t, clk, s)
+	if err := UnlockAgent(false); err != nil {
+		t.Fatal(err)
+	}
+	if *prompts != 0 {
+		t.Fatalf("passphrase prompted %d times with the store already unlocked", *prompts)
+	}
+	got, ok := readSessionExpiry()
+	if !ok || got.Unix() != want.Unix() {
+		t.Fatalf("agent expiry %v (ok=%v), want native expiry %v", got, ok, want)
+	}
+	if n := nativeSessionExpiry(t, s.runtimeDir); n != want.Unix() {
+		t.Fatalf("native expiry changed to %d, want %d", n, want.Unix())
+	}
+}
+
+func TestOpenModeUnlockWithLiveNativeSessionPromptsZeroTimes(t *testing.T) {
+	clk, s := windowEnv(t, false)
+	setMode(t, "open")
+	prompts := countGUIPrompts(t)
+	want := liveNativeSession(t, clk, s)
+	if err := UnlockAgent(false); err != nil {
+		t.Fatal(err)
+	}
+	if *prompts != 0 {
+		t.Fatalf("passphrase prompted %d times with the store already unlocked", *prompts)
+	}
+	if _, ok := readSessionExpiry(); ok {
+		t.Fatal("open mode wrote an agent session")
+	}
+	if n := nativeSessionExpiry(t, s.runtimeDir); n != want.Unix() {
+		t.Fatalf("native expiry changed to %d, want %d", n, want.Unix())
+	}
+}
+
+// With the store locked the gated loop still prompts once and seeds both
+// windows from one expiry.
+func TestAskModeUnlockLockedStorePromptsOnceUnderGate(t *testing.T) {
+	_, s := windowEnv(t, false)
+	prompts := countGUIPrompts(t)
+	if err := UnlockAgent(false); err != nil {
+		t.Fatal(err)
+	}
+	if *prompts != 1 {
+		t.Fatalf("prompted %d times, want 1", *prompts)
+	}
+	got, ok := readSessionExpiry()
+	if !ok || got.Unix() != nativeSessionExpiry(t, s.runtimeDir) {
+		t.Fatalf("agent expiry %v (ok=%v) != native %d", got, ok, nativeSessionExpiry(t, s.runtimeDir))
+	}
+}
+
+// --passphrase-stdin never takes the gate: it completes while another process
+// holds it.
+func TestPassphraseStdinIgnoresUnlockGate(t *testing.T) {
+	_, s := windowEnv(t, false)
+	release, err := acquireUnlockGate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	done := make(chan error, 1)
+	go func() { done <- UnlockAgent(true) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(30 * time.Second): // scrypt unwrap alone takes seconds
+		t.Fatal("--passphrase-stdin blocked on the unlock gate")
+	}
+	nativeSessionExpiry(t, s.runtimeDir)
+}

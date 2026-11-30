@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -92,6 +93,11 @@ func nativeTestStore(t *testing.T) (*nativeStore, string) {
 		if v := os.Getenv(k); v == "" || !strings.HasPrefix(v, os.TempDir()) {
 			t.Setenv(k, t.TempDir())
 		}
+	}
+	// The unlock gate's lock file lives in agentRuntimeDir(); keep it off the
+	// developer's real runtime dir.
+	if v := os.Getenv("XDG_RUNTIME_DIR"); v == "" || !strings.HasPrefix(v, os.TempDir()) {
+		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	}
 	dir := t.TempDir()
 	rt := t.TempDir()
@@ -476,9 +482,14 @@ func TestStorePromptUnlockMintsAgentSession(t *testing.T) {
 	s, _ := nativeTestStore(t)
 	initNative(t, s, "test-pass")
 	s.clearNativeSession()
+	prompts := 0
+	s.prompt = func(string) (string, error) { prompts++; return "test-pass", nil }
 
 	if _, err := s.Get("svc", "acct"); err != nil {
 		t.Fatalf("prompt unlock via Get: %v", err)
+	}
+	if prompts != 1 {
+		t.Fatalf("prompted %d times, want exactly 1", prompts)
 	}
 	exp, ok := readSessionExpiry()
 	if !ok {
@@ -531,5 +542,81 @@ func TestStorePromptUnlockReplacesExistingSession(t *testing.T) {
 	}
 	if nat := nativeSessionExpiry(t, s.runtimeDir); nat != exp.Unix() {
 		t.Fatalf("native %d != agent %d", nat, exp.Unix())
+	}
+}
+
+// U3/AE3: a request that waits behind another unlock re-checks once it holds
+// the gate; the holder seeded the session, so it never prompts.
+func TestEnsureIdentityWaitsForGateThenSkipsPrompt(t *testing.T) {
+	setupAgentEnv(t)
+	askPolicy(t, false)
+	old := unlockGatePoll
+	unlockGatePoll = 5 * time.Millisecond
+	t.Cleanup(func() { unlockGatePoll = old })
+	s, dir := nativeTestStore(t)
+	initNative(t, s, "test-pass")
+	s.clearNativeSession()
+	var prompts atomic.Int32
+	s.prompt = func(string) (string, error) { prompts.Add(1); return "test-pass", nil }
+
+	release, err := acquireUnlockGate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := s.Get("svc", "acct"); done <- err }()
+	select {
+	case err := <-done:
+		t.Fatalf("Get returned while the gate was held: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	// The holder (another process) unlocks, seeding the shared session.
+	other := newNativeStoreAt(dir, s.runtimeDir)
+	if err := other.unlockIdentity("test-pass", unlockExpiryAt(time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waiter Get = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter never proceeded after the gate was released")
+	}
+	if n := prompts.Load(); n != 0 {
+		t.Fatalf("waiter prompted %d times, want 0", n)
+	}
+}
+
+// A caller that cannot prompt (no TTY) never waits on the gate: it gets the
+// locked error immediately even while another prompt is open.
+func TestEnsureIdentityNoTTYDoesNotWaitOnGate(t *testing.T) {
+	setupAgentEnv(t)
+	askPolicy(t, false)
+	s, _ := nativeTestStore(t)
+	initNative(t, s, "test-pass")
+	s.clearNativeSession()
+	var prompts atomic.Int32
+	s.prompt = func(string) (string, error) { prompts.Add(1); return "test-pass", nil }
+	stdinIsTTY = func() bool { return false } // restored by nativeTestStore's cleanup
+
+	release, err := acquireUnlockGate(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	done := make(chan error, 1)
+	go func() { _, err := s.Get("svc", "acct"); done <- err }()
+	select {
+	case err := <-done:
+		if codeFromError(err) != "locked" {
+			t.Fatalf("Get = %v, want locked", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("non-TTY caller blocked on the unlock gate")
+	}
+	if n := prompts.Load(); n != 0 {
+		t.Fatalf("non-TTY caller prompted %d times", n)
 	}
 }
