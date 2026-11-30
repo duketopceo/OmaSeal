@@ -1,6 +1,6 @@
 pkgbase = omaseal-bin
 	pkgdesc = First-party Omarchy keyring manager (prebuilt binary)
-	pkgver = 0.7.0
+	pkgver = 0.7.1
 	pkgrel = 1
 	url = https://github.com/duketopceo/OmaSeal
 	install = omaseal-bin.install
@@ -13,9 +13,9 @@ pkgbase = omaseal-bin
 	optdepends = pinentry: GUI unlock prompt
 	provides = omaseal
 	conflicts = omaseal
-	source_x86_64 = omaseal-linux-x86_64-0.7.0.tar.gz::https://github.com/duketopceo/OmaSeal/releases/download/v0.7.0/omaseal-linux-x86_64.tar.gz
-	sha256sums_x86_64 = 5d87ec243647b8332c675d27b4107ff7ab3e59e33eb728e4b8c94d09242f395c
-	source_aarch64 = omaseal-linux-aarch64-0.7.0.tar.gz::https://github.com/duketopceo/OmaSeal/releases/download/v0.7.0/omaseal-linux-aarch64.tar.gz
-	sha256sums_aarch64 = d2c163b6fc6c13e80b118301a315f6fe51747818e13b23760f64437a0f1e986d
+	source_x86_64 = omaseal-linux-x86_64-0.7.1.tar.gz::https://github.com/duketopceo/OmaSeal/releases/download/v0.7.1/omaseal-linux-x86_64.tar.gz
+	sha256sums_x86_64 = 65bdb2a179f24123a06f901bd49d2d5e593086b7a164d6db343117b187a37cc8
+	source_aarch64 = omaseal-linux-aarch64-0.7.1.tar.gz::https://github.com/duketopceo/OmaSeal/releases/download/v0.7.1/omaseal-linux-aarch64.tar.gz
+	sha256sums_aarch64 = deb61cbcb7bed327924d98e7a637cf30fcad3a0f00f8b14a9a766282a034b146
 
 pkgname = omaseal-bin
