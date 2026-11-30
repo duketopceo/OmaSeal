@@ -623,6 +623,14 @@ func UnlockAgent(passphraseStdin bool) error {
 					}
 					if !ask {
 						expiry = unlockExpiryAt(agentNow())
+					} else if !agentNow().Before(expiry) {
+						// The ask-mode window ran out while this unlock waited on
+						// the gate or the prompt: start a fresh one for both
+						// sessions so they still end together.
+						expiry = unlockExpiryAt(agentNow())
+						if err := writeSessionExpiry(expiry); err != nil {
+							return err
+						}
 					}
 					if err := ns.unlockIdentity(pass, expiry); err != nil {
 						if codeFromError(err) == "unlock_denied" && attempt < maxAttempts {

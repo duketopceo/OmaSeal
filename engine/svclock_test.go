@@ -29,6 +29,17 @@ func armTestUnlock(t *testing.T, d *svcDaemon) {
 	}
 }
 
+// sessionFilesPresent reports whether both halves of the daemon store's
+// tmpfs session exist.
+func sessionFilesPresent(d *svcDaemon) bool {
+	for _, n := range []string{nativeSessJSONFile, nativeSessAgeFile} {
+		if _, err := os.Stat(filepath.Join(d.store.runtimeDir, n)); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // sessionFilesGone reports whether the daemon store's tmpfs session is wiped.
 func sessionFilesGone(d *svcDaemon) bool {
 	for _, n := range []string{nativeSessJSONFile, nativeSessAgeFile} {
@@ -145,7 +156,7 @@ func TestSvcSuspendLoopSenderAndMember(t *testing.T) {
 	// beat to consume it before asserting the vault is still armed.
 	ch <- &dbus.Signal{Sender: ":1.666", Name: svcLogindMgr + ".PrepareForSleep", Body: []any{true}}
 	time.Sleep(150 * time.Millisecond)
-	if d.store.identity.Load() == nil || sessionFilesGone(d) {
+	if d.store.identity.Load() == nil || !sessionFilesPresent(d) {
 		t.Fatal("forged-sender signal relocked the vault")
 	}
 	// Real logind Session.Lock — must relock.
@@ -197,7 +208,7 @@ func TestSvcSessionLockKeepsUnlockedWhenOptedIn(t *testing.T) {
 	}
 	armTestUnlock(t, d)
 	driveSuspendLoop(t, d, bus, &dbus.Signal{Sender: ":1.4", Name: svcLogindSess + ".Lock"})
-	if d.store.identity.Load() == nil || sessionFilesGone(d) {
+	if d.store.identity.Load() == nil || !sessionFilesPresent(d) {
 		t.Fatal("Session.Lock relocked despite keep_unlocked_on_screen_lock")
 	}
 

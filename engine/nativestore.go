@@ -1104,15 +1104,37 @@ func wrapNativeIdentity(id *age.X25519Identity, passphrase string) ([]byte, erro
 // atomicWriteFile is temp + fsync + rename — a crash leaves the prior
 // coherent file, never a partial one.
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
+	// A unique temp name per write: the provider daemon and CLI processes can
+	// write the same runtime-dir file at once, and a shared fixed temp path
+	// would let one writer rename the other's file away.
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	if f, err := os.OpenFile(tmp, os.O_RDWR, 0); err == nil {
-		_ = f.Sync()
-		_ = f.Close()
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(perm); err != nil {
+		f.Close()
+		return err
 	}
-	return os.Rename(tmp, path)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
 // nativePromptGUI is the masked-graphical-prompt seam for the store

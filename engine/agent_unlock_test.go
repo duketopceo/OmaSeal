@@ -283,3 +283,25 @@ func TestPassphraseStdinIgnoresUnlockGate(t *testing.T) {
 	}
 	nativeSessionExpiry(t, s.runtimeDir)
 }
+
+// An ask-mode window that ran out while the unlock waited (gate or prompt)
+// is restarted for both sessions, never seeded already expired.
+func TestAskModeUnlockRefreshesWindowExpiredDuringPrompt(t *testing.T) {
+	clk, s := windowEnv(t, false)
+	countGUIPrompts(t)
+	nativePromptGUI = func(context.Context, string) (string, error) {
+		clk.t = clk.t.Add(2 * time.Hour) // longer than any ask window
+		return "win-pass", nil
+	}
+	if err := UnlockAgent(false); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readSessionExpiry()
+	native := nativeSessionExpiry(t, s.runtimeDir)
+	if !ok || got.Unix() != native {
+		t.Fatalf("agent expiry %v (ok=%v) != native %d", got, ok, native)
+	}
+	if native <= clk.t.Unix() {
+		t.Fatalf("native session seeded already expired: %d <= now %d", native, clk.t.Unix())
+	}
+}

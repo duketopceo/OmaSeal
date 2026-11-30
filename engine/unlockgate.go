@@ -23,6 +23,11 @@ const unlockGateFile = "unlock-prompt.lock"
 // package var so tests can shorten it.
 var unlockGatePoll = 50 * time.Millisecond
 
+// unlockGateContended runs once per acquire, the first time the flock is
+// held by someone else. A no-op in real builds; tests use it to know a waiter
+// has actually reached contention before releasing the holder.
+var unlockGateContended = func() {}
+
 // withUnlockGate runs unlock under the per-user gate. If unlocked reports
 // true once the gate is held (someone else unlocked meanwhile, or already
 // was), unlock is skipped and nil returned. A ctx that ends while waiting
@@ -48,6 +53,7 @@ func acquireUnlockGate(ctx context.Context) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	contended := false
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -59,6 +65,10 @@ func acquireUnlockGate(ctx context.Context) (func(), error) {
 		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
 			f.Close()
 			return nil, err
+		}
+		if !contended {
+			contended = true
+			unlockGateContended()
 		}
 		select {
 		case <-ctx.Done():

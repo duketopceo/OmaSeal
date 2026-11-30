@@ -357,12 +357,13 @@ func TestSvcPromptGateHeldElsewhereSeedsSession(t *testing.T) {
 	fp := &fakePrompt{}
 	d, now := promptEnv(t, "ask", fp)
 
+	contention := waitForGateContention(t)
 	release, err := acquireUnlockGate(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := runUnlockCalls(d, 1)
-	time.Sleep(50 * time.Millisecond) // flight is parked on the gate
+	awaitContention(t, contention) // flight is parked on the gate
 	if fp.calls.Load() != 0 {
 		t.Fatal("prompted while another unlock held the gate")
 	}

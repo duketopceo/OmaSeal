@@ -21,10 +21,31 @@ func unlockGateTestDir(t *testing.T) string {
 	return dir
 }
 
+// waitForGateContention arms the contention hook; the returned channel
+// receives once a waiter has found the gate held.
+func waitForGateContention(t *testing.T) <-chan struct{} {
+	t.Helper()
+	ch := make(chan struct{}, 8)
+	old := unlockGateContended
+	unlockGateContended = func() { ch <- struct{}{} }
+	t.Cleanup(func() { unlockGateContended = old })
+	return ch
+}
+
+func awaitContention(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter never reached the held gate")
+	}
+}
+
 // Two concurrent requests: the holder prompts and unlocks; the waiter sees
 // the unlock after acquiring the gate and never prompts.
 func TestUnlockGateWaiterSharesSuccess(t *testing.T) {
 	unlockGateTestDir(t)
+	contention := waitForGateContention(t)
 	var isUnlocked atomic.Bool
 	var prompts atomic.Int32
 	entered := make(chan struct{})
@@ -45,7 +66,7 @@ func TestUnlockGateWaiterSharesSuccess(t *testing.T) {
 	<-entered
 	wg.Add(1)
 	go func() { defer wg.Done(); errs[1] = withUnlockGate(context.Background(), isUnlocked.Load, unlock) }()
-	time.Sleep(30 * time.Millisecond) // waiter is polling the held flock
+	awaitContention(t, contention)
 	close(release)
 	wg.Wait()
 	if errs[0] != nil || errs[1] != nil {
@@ -60,6 +81,7 @@ func TestUnlockGateWaiterSharesSuccess(t *testing.T) {
 // itself, never concurrently with the holder.
 func TestUnlockGateWaiterPromptsAfterFailure(t *testing.T) {
 	unlockGateTestDir(t)
+	contention := waitForGateContention(t)
 	var active, maxActive, prompts atomic.Int32
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -84,7 +106,7 @@ func TestUnlockGateWaiterPromptsAfterFailure(t *testing.T) {
 	<-entered
 	wg.Add(1)
 	go func() { defer wg.Done(); errs[1] = withUnlockGate(context.Background(), never, unlock) }()
-	time.Sleep(30 * time.Millisecond)
+	awaitContention(t, contention)
 	close(release)
 	wg.Wait()
 	if errs[0] == nil || errs[1] != nil {

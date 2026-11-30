@@ -96,9 +96,7 @@ func nativeTestStore(t *testing.T) (*nativeStore, string) {
 	}
 	// The unlock gate's lock file lives in agentRuntimeDir(); keep it off the
 	// developer's real runtime dir.
-	if v := os.Getenv("XDG_RUNTIME_DIR"); v == "" || !strings.HasPrefix(v, os.TempDir()) {
-		t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
-	}
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	dir := t.TempDir()
 	rt := t.TempDir()
 	return newNativeStoreAt(dir, rt), dir
@@ -558,6 +556,7 @@ func TestEnsureIdentityWaitsForGateThenSkipsPrompt(t *testing.T) {
 	s.clearNativeSession()
 	var prompts atomic.Int32
 	s.prompt = func(string) (string, error) { prompts.Add(1); return "test-pass", nil }
+	contention := waitForGateContention(t)
 
 	release, err := acquireUnlockGate(context.Background())
 	if err != nil {
@@ -565,10 +564,11 @@ func TestEnsureIdentityWaitsForGateThenSkipsPrompt(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { _, err := s.Get("svc", "acct"); done <- err }()
+	awaitContention(t, contention)
 	select {
 	case err := <-done:
 		t.Fatalf("Get returned while the gate was held: %v", err)
-	case <-time.After(60 * time.Millisecond):
+	default:
 	}
 	// The holder (another process) unlocks, seeding the shared session.
 	other := newNativeStoreAt(dir, s.runtimeDir)
@@ -618,5 +618,35 @@ func TestEnsureIdentityNoTTYDoesNotWaitOnGate(t *testing.T) {
 	}
 	if n := prompts.Load(); n != 0 {
 		t.Fatalf("non-TTY caller prompted %d times", n)
+	}
+}
+
+// Concurrent writers to one path (provider daemon and CLI writing the same
+// runtime-dir file) must all succeed and leave no temp files behind.
+func TestAtomicWriteFileConcurrentWriters(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session-start")
+	var wg sync.WaitGroup
+	errs := make([]error, 16)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			errs[i] = atomicWriteFile(path, []byte(strconv.Itoa(i)), 0600)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("writer %d: %v", i, err)
+		}
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("stat %v perm %v", err, fi.Mode().Perm())
+	}
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Fatalf("leftover files: %d entries", len(ents))
 	}
 }
