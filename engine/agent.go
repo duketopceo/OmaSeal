@@ -576,15 +576,26 @@ func UnlockAgent(passphraseStdin bool) error {
 	// masked GUI prompt when a graphical session has no TTY (e.g. the
 	// panel's Unlock button); only truly headless callers land here.
 	if ns, ok := currentStore.(*nativeStore); ok {
-		if pass, err := nativePassphrasePrompt("OmaSeal passphrase"); err == nil && pass != "" {
+		const maxAttempts = 3
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			pass, err := nativePassphrasePrompt("OmaSeal store passphrase (decrypts secrets for this window)")
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "warning: native store still locked — prompt failed: %v; re-run `omaseal agent unlock` to retry.\n", err)
+				break
+			}
+			if pass == "" {
+				fmt.Fprintln(os.Stderr, "warning: native store still locked — empty passphrase; re-run `omaseal agent unlock` to retry.")
+				break
+			}
 			if err := ns.unlockIdentity(pass, expiry); err != nil {
+				if codeFromError(err) == "unlock_denied" && attempt < maxAttempts {
+					fmt.Fprintf(os.Stderr, "incorrect passphrase — %d attempt(s) left.\n", maxAttempts-attempt)
+					continue
+				}
 				return fmt.Errorf("native store unlock: %w", err)
 			}
 			fmt.Println("Native store unlocked for the same window.")
-		} else if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: native store still locked — prompt failed: %v; re-run `omaseal agent unlock` to retry.\n", err)
-		} else {
-			fmt.Fprintln(os.Stderr, "warning: native store still locked — empty passphrase; re-run `omaseal agent unlock` to retry.")
+			break
 		}
 	}
 	return nil

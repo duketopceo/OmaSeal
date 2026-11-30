@@ -39,6 +39,15 @@ Panel {
   readonly property color dim: Qt.darker(root.fg, 1.5)
   readonly property color urgent: Commons.Color.urgent !== undefined ? Commons.Color.urgent : Commons.Color.accent
   readonly property color accent: Commons.Color.accent
+  // Legibility guard: an undefined, invalid, or near-black accent (some
+  // themes treat accent as pure decoration) is invisible on the dark card —
+  // fall back to the foreground so counts and icons stay readable.
+  readonly property color readableAccent: {
+    var a = Commons.Color.accent
+    if (a === undefined || a === null) return root.fg
+    var lum = 0.2126 * a.r + 0.7152 * a.g + 0.0722 * a.b
+    return (isNaN(lum) || lum < 0.15) ? root.fg : a
+  }
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   readonly property var barIdentity: root.hostWidget || root
 
@@ -155,7 +164,7 @@ Panel {
             Text {
               textFormat: Text.PlainText
               text: model.source
-              color: root.accent
+              color: root.readableAccent
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
             }
@@ -357,8 +366,8 @@ Panel {
                     width: vaultCol.width
                     implicitHeight: Style.space(30)
                     radius: Style.cornerRadius
-                    color: root.serviceFilter === modelData.value ? Style.selectedFillFor(root.fg, root.accent) : Style.controlFill(false, vaultMouse.containsMouse, root.fg, root.accent)
-                    borderSpec: Border.controlSpec(root.serviceFilter === modelData.value ? "selected" : (vaultMouse.containsMouse ? "hover-cursor" : "normal"), root.fg, root.accent)
+                    color: root.serviceFilter === modelData.value ? Style.selectedFillFor(root.fg, root.readableAccent) : Style.controlFill(false, vaultMouse.containsMouse, root.fg, root.readableAccent)
+                    borderSpec: Border.controlSpec(root.serviceFilter === modelData.value ? "selected" : (vaultMouse.containsMouse ? "hover-cursor" : "normal"), root.fg, root.readableAccent)
 
                     MouseArea {
                       id: vaultMouse
@@ -406,7 +415,7 @@ Panel {
               Layout.fillWidth: true
               visible: root.isAdding
               fg: root.fg
-              accent: root.accent
+              accent: root.readableAccent
               onSaveRequested: function(service, account, secret) {
                 jobs.saveSecret(service, account, secret)
               }
@@ -419,7 +428,7 @@ Panel {
               status: jobs
               fg: root.fg
               dim: root.dim
-              accent: root.accent
+              accent: root.readableAccent
               urgent: root.urgent
               fontFamily: root.fontFamily
               onUnlockRequested: function(passphrase) { jobs.unlockAgent(passphrase) }
@@ -440,7 +449,7 @@ Panel {
                 options: root.serviceGroups
                 value: root.serviceFilter
                 foreground: root.fg
-                accent: root.accent
+                accent: root.readableAccent
                 fontFamily: root.fontFamily
                 onChanged: function(v) { root.serviceFilter = v }
               }
@@ -472,7 +481,7 @@ Panel {
               isAdding: root.isAdding
               fg: root.fg
               dim: root.dim
-              accent: root.accent
+              readableAccent: root.readableAccent
               urgent: root.urgent
               fontFamily: root.fontFamily
               onCopyRequested: function(service, account) { jobs.copySecret(service, account) }
@@ -489,7 +498,7 @@ Panel {
           visible: root.notice !== ""
           Layout.fillWidth: true
           text: root.notice
-          color: root.notice.toLowerCase().indexOf("fail") !== -1 ? root.urgent : root.accent
+          color: root.notice.toLowerCase().indexOf("fail") !== -1 ? root.urgent : root.readableAccent
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
           wrapMode: Text.WordWrap
