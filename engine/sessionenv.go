@@ -60,7 +60,7 @@ func recoverSessionEnv() sessionEnvState {
 	default:
 		dir := filepath.Join(loginRuntimeBase, fmt.Sprint(uid))
 		switch {
-		case ownedPath(dir, uid, true):
+		case ownedDir(dir, uid):
 			_ = os.Setenv("XDG_RUNTIME_DIR", dir)
 			st.runtimeDir = sessionEnvFallback
 		case pathExists(loginRuntimeBase):
@@ -77,6 +77,9 @@ func recoverSessionEnv() sessionEnvState {
 	switch {
 	case os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "":
 		st.bus = sessionEnvFromEnv
+	case sessionEnvGOOS != "linux":
+		// No login-session bus convention off Linux.
+		st.bus = sessionEnvNotApplicable
 	case os.Getenv("XDG_RUNTIME_DIR") == "":
 		st.bus = sessionEnvUnreachable
 	default:
@@ -110,12 +113,16 @@ var (
 	errBusUnreachable        = errors.New("no session bus is reachable from this shell (DBUS_SESSION_BUS_ADDRESS unset and no login-session bus)")
 )
 
+func newSessionUnreachable(cause error) error {
+	return newError("session_unreachable", sessionUnreachableHint, cause)
+}
+
 // lockedOrUnreachable is the error for a locked native store: when the login
 // session's runtime dir was not reachable, the store may well be unlocked
 // in the desktop session, so say that instead of `locked`.
 func lockedOrUnreachable() error {
 	if runtimeDirUnreachable() {
-		return newError("session_unreachable", sessionUnreachableHint, errRuntimeDirUnreachable)
+		return newSessionUnreachable(errRuntimeDirUnreachable)
 	}
 	return newError("locked", "omaseal agent unlock (or run omaseal get in a terminal)", errNativeLocked)
 }
@@ -125,7 +132,7 @@ func lockedOrUnreachable() error {
 // owner to unlock again would misdirect them.
 func unauthorizedOrUnreachable(err error) error {
 	if runtimeDirUnreachable() {
-		return newError("session_unreachable", sessionUnreachableHint, errRuntimeDirUnreachable)
+		return newSessionUnreachable(errRuntimeDirUnreachable)
 	}
 	return newError("agent_unauthorized", "omaseal agent unlock", err)
 }
@@ -135,11 +142,11 @@ func pathExists(p string) bool {
 	return err == nil
 }
 
-// ownedPath reports whether p is a real directory (no symlink) owned by uid
+// ownedDir reports whether p is a real directory (no symlink) owned by uid
 // and not writable by group or others.
-func ownedPath(p string, uid int, dir bool) bool {
+func ownedDir(p string, uid int) bool {
 	fi, err := os.Lstat(p)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || fi.IsDir() != dir {
+	if err != nil || !fi.IsDir() {
 		return false
 	}
 	if fi.Mode().Perm()&0o022 != 0 {

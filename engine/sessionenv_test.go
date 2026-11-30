@@ -138,8 +138,13 @@ func TestSessionEnvNoLogindIsNotApplicable(t *testing.T) {
 func TestSessionEnvNonLinuxIsNotApplicable(t *testing.T) {
 	withLoginBase(t)
 	sessionEnvGOOS = "darwin"
-	if st := recoverSessionEnv(); st.runtimeDir != sessionEnvNotApplicable {
-		t.Fatalf("darwin: %+v, want not applicable", st)
+	if st := recoverSessionEnv(); st.runtimeDir != sessionEnvNotApplicable || st.bus != sessionEnvNotApplicable {
+		t.Fatalf("darwin: %+v, want not applicable for both", st)
+	}
+	sessionEnv = recoverSessionEnv()
+	t.Cleanup(func() { sessionEnv = sessionEnvState{} })
+	if r := checkSessionEnv(); !r.ok {
+		t.Fatalf("doctor must not warn off Linux: %+v", r)
 	}
 }
 
