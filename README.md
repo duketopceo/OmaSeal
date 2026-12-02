@@ -490,10 +490,13 @@ mode) the agent session under one expiry, so agents stop hitting
 `locked` once you have unlocked.
 
 Only one passphrase prompt is open at a time. Another unlock that arrives
-meanwhile says it is waiting (on stderr, or in the log for the provider)
-and gives up after a minute with `unlock_pending`; answer or cancel the
-open prompt, then retry. A terminal prompt nobody answers times out after
-two minutes with `unlock_timeout` and stops blocking other unlocks.
+meanwhile says it is waiting (on stderr, or in the log for the provider).
+A request blocked behind another prompt gives up after a minute with
+`unlock_pending`, unless the store was unlocked meanwhile. Apps that join
+the provider's own open dialog share its result, so they wait until that
+dialog ends, up to five minutes. Answer or cancel the open prompt, then
+retry. A terminal prompt nobody answers times out after two minutes with
+`unlock_timeout` and stops blocking other unlocks.
 
 From an SSH or headless shell that lacks `XDG_RUNTIME_DIR` /
 `DBUS_SESSION_BUS_ADDRESS`, OmaSeal falls back to your own

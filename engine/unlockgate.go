@@ -53,11 +53,16 @@ func errUnlockPending() error {
 // was), unlock is skipped and nil returned. notice (may be nil) runs once if
 // the gate is held by someone else, so the caller can say it is waiting. A
 // ctx that ends while waiting returns ctx.Err(); a wait longer than
-// unlockGateMaxWait returns unlock_pending. Neither touches the holder's
-// prompt.
+// unlockGateMaxWait returns unlock_pending unless unlocked now reports true.
+// Neither touches the holder's prompt.
 func withUnlockGate(ctx context.Context, notice func(), unlocked func() bool, unlock func() error) error {
 	release, err := acquireUnlockGate(ctx, notice)
 	if err != nil {
+		// A path that skips the gate (the panel's --passphrase-stdin) may
+		// have unlocked the store while this caller waited.
+		if codeFromError(err) == "unlock_pending" && unlocked() {
+			return nil
+		}
 		return err
 	}
 	defer release()

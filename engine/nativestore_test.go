@@ -728,3 +728,24 @@ func TestEnsureIdentityAbandonedPromptReleasesGate(t *testing.T) {
 	}
 	release()
 }
+
+// A TTY prompt that times out after the store was unlocked out of band (the
+// panel) returns the live session instead of unlock_timeout.
+func TestEnsureIdentityPromptTimeoutAfterOutOfBandUnlock(t *testing.T) {
+	setupAgentEnv(t)
+	askPolicy(t, false)
+	s, dir := nativeTestStore(t)
+	initNative(t, s, "test-pass")
+	s.clearNativeSession()
+	stdinIsTTY = func() bool { return true } // restored by nativeTestStore's cleanup
+	s.prompt = func(string) (string, error) {
+		other := newNativeStoreAt(dir, s.runtimeDir)
+		if err := other.unlockIdentity("test-pass", unlockExpiryAt(time.Now())); err != nil {
+			t.Fatal(err)
+		}
+		return "", newError("unlock_timeout", "x", errors.New("timed out"))
+	}
+	if _, err := s.Get("svc", "acct"); codeFromError(err) == "unlock_timeout" || codeFromError(err) == "locked" {
+		t.Fatalf("Get = %v, want the out-of-band session used", err)
+	}
+}

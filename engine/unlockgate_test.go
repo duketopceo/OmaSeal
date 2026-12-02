@@ -246,3 +246,24 @@ func TestUnlockGateUncontendedNoNotice(t *testing.T) {
 		t.Fatal("notice fired without contention")
 	}
 }
+
+// A waiter that gives up finds the store was unlocked meanwhile by a path
+// that skips the gate (the panel's --passphrase-stdin): it succeeds instead
+// of reporting unlock_pending, and never prompts.
+func TestUnlockGateGiveUpRechecksUnlocked(t *testing.T) {
+	unlockGateTestDir(t)
+	shortGateWait(t, 40*time.Millisecond)
+	release, err := acquireUnlockGate(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var unlockedNow atomic.Bool
+	called := false
+	err = withUnlockGate(context.Background(), func() { unlockedNow.Store(true) }, // unlocked out of band while waiting
+		unlockedNow.Load,
+		func() error { called = true; return nil })
+	if err != nil || called {
+		t.Fatalf("err=%v called=%v, want nil and no prompt", err, called)
+	}
+}

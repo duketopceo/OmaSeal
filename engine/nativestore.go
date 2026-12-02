@@ -596,6 +596,9 @@ func (s *nativeStore) ensureIdentity() error {
 			func() error {
 				pass, err := s.prompt("OmaSeal passphrase")
 				if codeFromError(err) == "unlock_timeout" {
+					if s.loadSession() == nil {
+						return nil // unlocked out of band while the prompt sat open
+					}
 					return err // say why, rather than a bare locked
 				}
 				if err != nil || pass == "" {
