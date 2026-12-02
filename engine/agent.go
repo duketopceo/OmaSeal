@@ -508,6 +508,9 @@ var readPassphraseStdin = func() (string, error) {
 	return strings.TrimRight(s, "\r\n"), err
 }
 
+// readPassphraseTTY is a test seam around nativePassphrasePromptTTY.
+var readPassphraseTTY = nativePassphrasePromptTTY
+
 // unlockKeyringCollection unlocks the Secret Service login collection (the
 // store on backend: secretservice). keyringStore runs the unlock with its
 // prompt-scale timeout. A var so tests never dial a real bus.
@@ -516,16 +519,37 @@ var unlockKeyringCollection = func() error {
 	return err
 }
 
+func commitNativeAgentSession(ns *nativeStore, ask bool, expiry time.Time, channel string) error {
+	if ask {
+		if err := writeSessionExpiry(expiry); err != nil {
+			if cerr := ns.clearNativeSession(); cerr != nil {
+				return fmt.Errorf("%w (native session material remains: %v)", err, cerr)
+			}
+			return err
+		}
+		WriteLog("presence: passphrase-verified agent unlock (%s)", channel)
+		printAgentUnlocked(expiry)
+	} else {
+		WriteLog("presence: passphrase-verified store unlock (%s, mode open)", channel)
+		fmt.Println("Agent mode is open; no agent session is needed.")
+	}
+	fmt.Println("Native store unlocked for the same window.")
+	return nil
+}
+
 // UnlockAgent creates a time-bounded session after a user-presence
 // confirmation the calling process cannot answer itself (fingerprint, then
 // GUI confirm). With no presence mechanism it fails closed unless the policy
 // carries the deliberate allow_ungated opt-out.
 //
-// passphraseStdin is the panel/GUI path: the passphrase is read from stdin
-// and unlockIdentity verifies it cryptographically — a correct passphrase IS
-// presence proof stronger than a dialog click, so the presence chain is
-// skipped. Only meaningful on the native backend, and the agent session is
-// written only after the store verifies the passphrase.
+// passphraseStdin is the panel/GUI path, and interactive TTY on backend: native
+// is the CLI/SSH path: the passphrase is read from stdin or the masked TTY
+// prompt and unlockIdentity verifies it cryptographically — a correct
+// passphrase IS presence proof stronger than a dialog click, so the GUI/TouchID
+// presence chain is skipped. Only meaningful on the native backend, and the
+// agent session is written only after the store verifies the passphrase.
+// Non-TTY callers and non-native backends keep the requireUserPresence +
+// withUnlockGate flow.
 func UnlockAgent(passphraseStdin bool) error {
 	p, err := loadAgentPolicy()
 	if err != nil {
@@ -555,21 +579,30 @@ func UnlockAgent(passphraseStdin bool) error {
 			WriteLog("presence: passphrase unlock failed (stdin)")
 			return fmt.Errorf("native store unlock: %w", err)
 		}
-		if ask {
-			if err := writeSessionExpiry(expiry); err != nil {
-				if cerr := ns.clearNativeSession(); cerr != nil {
-					return fmt.Errorf("%w (native session material remains: %v)", err, cerr)
-				}
-				return err
+		return commitNativeAgentSession(ns, ask, expiry, "stdin")
+	}
+
+	if ns, ok := currentStore.(*nativeStore); ok && stdinIsTTY() {
+		const maxAttempts = 3
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			pass, err := readPassphraseTTY("OmaSeal store passphrase (decrypts secrets for this window)")
+			if err != nil {
+				return fmt.Errorf("read passphrase: %w", err)
 			}
-			WriteLog("presence: passphrase-verified agent unlock (stdin)")
-			printAgentUnlocked(expiry)
-		} else {
-			WriteLog("presence: passphrase-verified store unlock (stdin, mode open)")
-			fmt.Println("Agent mode is open; no agent session is needed.")
+			if pass == "" {
+				return errors.New("empty passphrase")
+			}
+			expiry := unlockExpiryAt(agentNow())
+			if err := ns.unlockIdentity(pass, expiry); err != nil {
+				if codeFromError(err) == "unlock_denied" && attempt < maxAttempts {
+					fmt.Fprintf(os.Stderr, "incorrect passphrase — %d attempt(s) left.\n", maxAttempts-attempt)
+					continue
+				}
+				WriteLog("presence: passphrase unlock failed (tty)")
+				return fmt.Errorf("native store unlock: %w", err)
+			}
+			return commitNativeAgentSession(ns, ask, expiry, "tty")
 		}
-		fmt.Println("Native store unlocked for the same window.")
-		return nil
 	}
 
 	// Ask mode arms agents, so it needs a presence proof the caller cannot
