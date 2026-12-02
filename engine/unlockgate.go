@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -36,6 +37,11 @@ var unlockGateMaxWait = 60 * time.Second
 
 // unlockPendingHelp is the help line for a waiter that gave up.
 const unlockPendingHelp = "answer or cancel the other OmaSeal unlock prompt, then retry"
+
+// cliGateNotice tells a terminal user why the command is not prompting yet.
+func cliGateNotice() {
+	fmt.Fprintf(os.Stderr, "waiting for another OmaSeal unlock prompt (another terminal or dialog); giving up after %s.\n", unlockGateMaxWait)
+}
 
 func errUnlockPending() error {
 	return newError("unlock_pending", unlockPendingHelp,

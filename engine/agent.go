@@ -583,26 +583,34 @@ func UnlockAgent(passphraseStdin bool) error {
 	}
 
 	if ns, ok := currentStore.(*nativeStore); ok && stdinIsTTY() {
-		const maxAttempts = 3
-		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			pass, err := readPassphraseTTY("OmaSeal store passphrase (decrypts secrets for this window)")
-			if err != nil {
-				return fmt.Errorf("read passphrase: %w", err)
-			}
-			if pass == "" {
-				return errors.New("empty passphrase")
-			}
-			expiry := unlockExpiryAt(agentNow())
-			if err := ns.unlockIdentity(pass, expiry); err != nil {
-				if codeFromError(err) == "unlock_denied" && attempt < maxAttempts {
-					fmt.Fprintf(os.Stderr, "incorrect passphrase — %d attempt(s) left.\n", maxAttempts-attempt)
-					continue
+		// The typed passphrase is this command's presence proof, so it is
+		// asked even when the store is already unlocked; the gate only keeps
+		// it from prompting while another prompt is open.
+		return withUnlockGate(context.Background(), cliGateNotice,
+			func() bool { return false },
+			func() error {
+				const maxAttempts = 3
+				for attempt := 1; attempt <= maxAttempts; attempt++ {
+					pass, err := readPassphraseTTY("OmaSeal store passphrase (decrypts secrets for this window)")
+					if err != nil {
+						return fmt.Errorf("read passphrase: %w", err)
+					}
+					if pass == "" {
+						return errors.New("empty passphrase")
+					}
+					expiry := unlockExpiryAt(agentNow())
+					if err := ns.unlockIdentity(pass, expiry); err != nil {
+						if codeFromError(err) == "unlock_denied" && attempt < maxAttempts {
+							fmt.Fprintf(os.Stderr, "incorrect passphrase — %d attempt(s) left.\n", maxAttempts-attempt)
+							continue
+						}
+						WriteLog("presence: passphrase unlock failed (tty)")
+						return fmt.Errorf("native store unlock: %w", err)
+					}
+					return commitNativeAgentSession(ns, ask, expiry, "tty")
 				}
-				WriteLog("presence: passphrase unlock failed (tty)")
-				return fmt.Errorf("native store unlock: %w", err)
-			}
-			return commitNativeAgentSession(ns, ask, expiry, "tty")
-		}
+				return nil
+			})
 	}
 
 	// Ask mode arms agents, so it needs a presence proof the caller cannot
@@ -629,7 +637,7 @@ func UnlockAgent(passphraseStdin bool) error {
 	// panel's Unlock button); only truly headless callers land here.
 	if ns, native := currentStore.(*nativeStore); native {
 		alreadyUnlocked := false
-		gerr := withUnlockGate(context.Background(), nil,
+		gerr := withUnlockGate(context.Background(), cliGateNotice,
 			func() bool {
 				alreadyUnlocked = ns.loadSession() == nil
 				return alreadyUnlocked
@@ -681,6 +689,11 @@ func UnlockAgent(passphraseStdin bool) error {
 				return nil
 			})
 		if gerr != nil {
+			if ask && codeFromError(gerr) == "unlock_pending" {
+				// As with a failed store prompt in ask mode, the agent session
+				// stays; the prompt that is still open will unlock the store.
+				fmt.Fprintln(os.Stderr, "warning: native store still locked (unlock_pending) — another unlock prompt is open; answer it to unlock the store.")
+			}
 			return gerr
 		}
 		if alreadyUnlocked {

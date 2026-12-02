@@ -225,7 +225,10 @@ func (d *svcDaemon) unlockViaPrompt(ctx context.Context, exe string) error {
 }
 
 func (d *svcDaemon) runUnlockFlight(fctx context.Context, f *svcUnlockFlight, exe string) {
-	err := withUnlockGate(fctx, nil,
+	err := withUnlockGate(fctx,
+		func() {
+			WriteLog("provider: unlock waiting for another unlock prompt (gives up after %s)", unlockGateMaxWait)
+		},
 		func() bool {
 			d.mu.Lock()
 			defer d.mu.Unlock()

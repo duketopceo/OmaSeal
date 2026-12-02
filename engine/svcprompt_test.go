@@ -477,3 +477,36 @@ func TestSvcPromptWritesNoUnlockEpochMarker(t *testing.T) {
 		t.Fatal("unlock-epoch marker written")
 	}
 }
+
+// A terminal sitting at the passphrase prompt (holding the gate) and a
+// provider request behind it: the provider logs that it is waiting, gives up
+// with unlock_pending after the bounded wait, and never opens its dialog.
+// Once the terminal lets go, the next request prompts normally.
+func TestSvcPromptStuckCLIPromptTimesOutProvider(t *testing.T) {
+	fp := &fakePrompt{}
+	d, _ := promptEnv(t, "ask", fp)
+	logs := captureLog(t)
+	shortGateWait(t, 50*time.Millisecond)
+
+	release, err := acquireUnlockGate(context.Background(), nil) // the stuck terminal
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := collect(t, runUnlockCalls(d, 1), 1)[0]
+	if codeFromError(e) != "unlock_pending" {
+		t.Fatalf("provider unlock = %v, want unlock_pending", e)
+	}
+	if fp.calls.Load() != 0 {
+		t.Fatal("provider prompted while another prompt held the gate")
+	}
+	if !strings.Contains(logs.String(), "waiting for another unlock prompt") {
+		t.Fatalf("no waiting notice in log: %q", logs.String())
+	}
+	release()
+	if e := collect(t, runUnlockCalls(d, 1), 1)[0]; e != nil {
+		t.Fatalf("unlock after release: %v", e)
+	}
+	if fp.calls.Load() != 1 || d.locked() {
+		t.Fatalf("after release: calls=%d locked=%v, want 1 and unlocked", fp.calls.Load(), d.locked())
+	}
+}
