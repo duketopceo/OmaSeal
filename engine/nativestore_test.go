@@ -558,7 +558,7 @@ func TestEnsureIdentityWaitsForGateThenSkipsPrompt(t *testing.T) {
 	s.prompt = func(string) (string, error) { prompts.Add(1); return "test-pass", nil }
 	contention := waitForGateContention(t)
 
-	release, err := acquireUnlockGate(context.Background())
+	release, err := acquireUnlockGate(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -601,7 +601,7 @@ func TestEnsureIdentityNoTTYDoesNotWaitOnGate(t *testing.T) {
 	s.prompt = func(string) (string, error) { prompts.Add(1); return "test-pass", nil }
 	stdinIsTTY = func() bool { return false } // restored by nativeTestStore's cleanup
 
-	release, err := acquireUnlockGate(context.Background())
+	release, err := acquireUnlockGate(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

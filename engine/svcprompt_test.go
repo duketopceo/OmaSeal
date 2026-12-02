@@ -358,7 +358,7 @@ func TestSvcPromptGateHeldElsewhereSeedsSession(t *testing.T) {
 	d, now := promptEnv(t, "ask", fp)
 
 	contention := waitForGateContention(t)
-	release, err := acquireUnlockGate(context.Background())
+	release, err := acquireUnlockGate(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

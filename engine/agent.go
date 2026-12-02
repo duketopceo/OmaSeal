@@ -629,7 +629,7 @@ func UnlockAgent(passphraseStdin bool) error {
 	// panel's Unlock button); only truly headless callers land here.
 	if ns, native := currentStore.(*nativeStore); native {
 		alreadyUnlocked := false
-		gerr := withUnlockGate(context.Background(),
+		gerr := withUnlockGate(context.Background(), nil,
 			func() bool {
 				alreadyUnlocked = ns.loadSession() == nil
 				return alreadyUnlocked

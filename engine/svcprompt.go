@@ -225,7 +225,7 @@ func (d *svcDaemon) unlockViaPrompt(ctx context.Context, exe string) error {
 }
 
 func (d *svcDaemon) runUnlockFlight(fctx context.Context, f *svcUnlockFlight, exe string) {
-	err := withUnlockGate(fctx,
+	err := withUnlockGate(fctx, nil,
 		func() bool {
 			d.mu.Lock()
 			defer d.mu.Unlock()

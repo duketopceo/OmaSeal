@@ -266,7 +266,7 @@ func TestAskModeUnlockLockedStorePromptsOnceUnderGate(t *testing.T) {
 // holds it.
 func TestPassphraseStdinIgnoresUnlockGate(t *testing.T) {
 	_, s := windowEnv(t, false)
-	release, err := acquireUnlockGate(context.Background())
+	release, err := acquireUnlockGate(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

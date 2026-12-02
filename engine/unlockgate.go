@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -28,12 +29,28 @@ var unlockGatePoll = 50 * time.Millisecond
 // has actually reached contention before releasing the holder.
 var unlockGateContended = func() {}
 
+// unlockGateMaxWait bounds how long a waiter queues behind another prompt
+// before giving up with unlock_pending, so a prompt left open in a forgotten
+// terminal cannot stall every other unlock. A package var so tests shorten it.
+var unlockGateMaxWait = 60 * time.Second
+
+// unlockPendingHelp is the help line for a waiter that gave up.
+const unlockPendingHelp = "answer or cancel the other OmaSeal unlock prompt, then retry"
+
+func errUnlockPending() error {
+	return newError("unlock_pending", unlockPendingHelp,
+		errors.New("another OmaSeal unlock prompt is still open"))
+}
+
 // withUnlockGate runs unlock under the per-user gate. If unlocked reports
 // true once the gate is held (someone else unlocked meanwhile, or already
-// was), unlock is skipped and nil returned. A ctx that ends while waiting
-// returns ctx.Err() without touching the holder's prompt.
-func withUnlockGate(ctx context.Context, unlocked func() bool, unlock func() error) error {
-	release, err := acquireUnlockGate(ctx)
+// was), unlock is skipped and nil returned. notice (may be nil) runs once if
+// the gate is held by someone else, so the caller can say it is waiting. A
+// ctx that ends while waiting returns ctx.Err(); a wait longer than
+// unlockGateMaxWait returns unlock_pending. Neither touches the holder's
+// prompt.
+func withUnlockGate(ctx context.Context, notice func(), unlocked func() bool, unlock func() error) error {
+	release, err := acquireUnlockGate(ctx, notice)
 	if err != nil {
 		return err
 	}
@@ -45,15 +62,17 @@ func withUnlockGate(ctx context.Context, unlocked func() bool, unlock func() err
 }
 
 // acquireUnlockGate takes the exclusive flock, polling with LOCK_NB so the
-// wait honors ctx. O_NOFOLLOW refuses a symlink planted at the lock path
-// (the runtime dir may be the /tmp fallback).
-func acquireUnlockGate(ctx context.Context) (func(), error) {
+// wait honors ctx and unlockGateMaxWait. O_NOFOLLOW refuses a symlink
+// planted at the lock path (the runtime dir may be the /tmp fallback).
+func acquireUnlockGate(ctx context.Context, notice func()) (func(), error) {
 	path := filepath.Join(agentRuntimeDir(), unlockGateFile)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
 	}
 	contended := false
+	giveUp := time.NewTimer(unlockGateMaxWait)
+	defer giveUp.Stop()
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
@@ -68,12 +87,18 @@ func acquireUnlockGate(ctx context.Context) (func(), error) {
 		}
 		if !contended {
 			contended = true
+			if notice != nil {
+				notice()
+			}
 			unlockGateContended()
 		}
 		select {
 		case <-ctx.Done():
 			f.Close()
 			return nil, ctx.Err()
+		case <-giveUp.C:
+			f.Close()
+			return nil, errUnlockPending()
 		case <-time.After(unlockGatePoll):
 		}
 	}

@@ -591,7 +591,7 @@ func (s *nativeStore) ensureIdentity() error {
 	// the MCP server and the daemon's store (no TTY) fail fast as before.
 	if s.prompt != nil && stdinIsTTY() {
 		declined := false
-		gerr := withUnlockGate(context.Background(),
+		gerr := withUnlockGate(context.Background(), nil,
 			func() bool { return s.loadSession() == nil },
 			func() error {
 				pass, err := s.prompt("OmaSeal passphrase")
