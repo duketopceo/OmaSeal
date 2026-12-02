@@ -870,10 +870,16 @@ func (s *nativeStore) initFresh() error {
 	}
 
 	pass, err := s.prompt("New OmaSeal passphrase (creates the native store)")
+	if codeFromError(err) == "unlock_timeout" {
+		return err
+	}
 	if err != nil || pass == "" {
 		return newError("store_uninitialized", "passphrase required", errors.New("init aborted"))
 	}
 	confirm, err := s.prompt("Confirm passphrase")
+	if codeFromError(err) == "unlock_timeout" {
+		return err
+	}
 	if err != nil || confirm != pass {
 		return newError("store_uninitialized", "passphrases did not match", errors.New("init aborted"))
 	}

@@ -749,3 +749,23 @@ func TestEnsureIdentityPromptTimeoutAfterOutOfBandUnlock(t *testing.T) {
 		t.Fatalf("Get = %v, want the out-of-band session used", err)
 	}
 }
+
+// A first-init prompt (or its confirmation) that times out reports
+// unlock_timeout, not "passphrase required" or a mismatch.
+func TestInitPromptTimeoutKeepsCode(t *testing.T) {
+	timeout := newError("unlock_timeout", "x", errors.New("timed out"))
+	for _, failAt := range []int{1, 2} {
+		s, _ := nativeTestStore(t)
+		calls := 0
+		s.prompt = func(string) (string, error) {
+			calls++
+			if calls == failAt {
+				return "", timeout
+			}
+			return "new-pass", nil
+		}
+		if err := s.Set("svc", "acct", "v"); codeFromError(err) != "unlock_timeout" {
+			t.Fatalf("prompt %d timed out: Set = %v (code %s), want unlock_timeout", failAt, err, codeFromError(err))
+		}
+	}
+}
