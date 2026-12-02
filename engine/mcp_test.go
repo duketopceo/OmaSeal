@@ -100,6 +100,8 @@ func TestMCPInstructionsCoverUnlockCodes(t *testing.T) {
 		"do not ask the user to unlock",
 		"XDG_RUNTIME_DIR",
 		"manifest_denied",
+		"unlock_pending",
+		"do not start another unlock",
 	} {
 		if !strings.Contains(mcpInstructions, want) {
 			t.Errorf("mcpInstructions missing %q", want)

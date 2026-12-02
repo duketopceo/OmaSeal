@@ -489,6 +489,12 @@ One unlock covers everything: typing the passphrase in the panel, at a
 mode) the agent session under one expiry, so agents stop hitting
 `locked` once you have unlocked.
 
+Only one passphrase prompt is open at a time. Another unlock that arrives
+meanwhile says it is waiting (on stderr, or in the log for the provider)
+and gives up after a minute with `unlock_pending`; answer or cancel the
+open prompt, then retry. A terminal prompt nobody answers times out after
+two minutes with `unlock_timeout` and stops blocking other unlocks.
+
 From an SSH or headless shell that lacks `XDG_RUNTIME_DIR` /
 `DBUS_SESSION_BUS_ADDRESS`, OmaSeal falls back to your own
 `/run/user/<uid>` and its bus socket, so it sees the session the desktop
