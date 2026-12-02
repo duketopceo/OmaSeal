@@ -595,6 +595,9 @@ func (s *nativeStore) ensureIdentity() error {
 			func() bool { return s.loadSession() == nil },
 			func() error {
 				pass, err := s.prompt("OmaSeal passphrase")
+				if codeFromError(err) == "unlock_timeout" {
+					return err // say why, rather than a bare locked
+				}
 				if err != nil || pass == "" {
 					declined = true
 					return nil
@@ -1160,18 +1163,65 @@ var nativePromptGUI = guiPromptDesc
 // implicit unlock-on-read never prompts non-TTY callers (agents, the panel's
 // background `omaseal list`, pipes) — they take the locked path instead of a
 // spontaneous dialog.
+//
+// The read is bounded by ttyPromptTimeout: a prompt nobody answers restores
+// the terminal and returns unlock_timeout, so a forgotten terminal releases
+// the unlock gate instead of holding it until the process dies. The
+// abandoned read goroutine stays blocked on stdin; callers exit soon after.
 func nativePassphrasePromptTTY(label string) (string, error) {
 	if !stdinIsTTY() {
 		return "", errors.New("no tty")
 	}
-	fmt.Fprintf(os.Stderr, "%s: ", label)
-	b, err := term.ReadPassword(int(os.Stdin.Fd()))
-	fmt.Fprintln(os.Stderr) // ReadPassword does not echo the newline
+	fd := int(os.Stdin.Fd())
+	restore, err := ttySaveState(fd)
 	if err != nil {
 		return "", err
 	}
-	return string(b), nil
+	fmt.Fprintf(os.Stderr, "%s: ", label)
+	type result struct {
+		b   []byte
+		err error
+	}
+	done := make(chan result, 1)
+	read := ttyReadPassword // captured: the abandoned goroutine may outlive this call
+	go func() {
+		b, err := read(fd)
+		done <- result{b, err}
+	}()
+	timer := time.NewTimer(ttyPromptTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		fmt.Fprintln(os.Stderr) // ReadPassword does not echo the newline
+		if r.err != nil {
+			return "", r.err
+		}
+		return string(r.b), nil
+	case <-timer.C:
+		restore()
+		fmt.Fprintln(os.Stderr)
+		fmt.Fprintf(os.Stderr, "passphrase prompt timed out after %s.\n", ttyPromptTimeout)
+		return "", newError("unlock_timeout", "re-run the command and answer the passphrase prompt",
+			errors.New("passphrase prompt timed out"))
+	}
 }
+
+// ttyPromptTimeout bounds an unanswered TTY passphrase prompt; a package var
+// so tests shorten it.
+var ttyPromptTimeout = 2 * time.Minute
+
+// ttyReadPassword and ttySaveState are the raw terminal seams: tests stub
+// them so no test touches a real terminal.
+var (
+	ttyReadPassword = term.ReadPassword
+	ttySaveState    = func(fd int) (func(), error) {
+		st, err := term.GetState(fd)
+		if err != nil {
+			return nil, err
+		}
+		return func() { _ = term.Restore(fd, st) }, nil
+	}
+)
 
 // nativePassphrasePrompt serves explicit user-driven unlock: the TTY when one
 // exists, else a masked GUI prompt (pinentry or zenity) in a graphical

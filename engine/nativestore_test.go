@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -649,4 +650,81 @@ func TestAtomicWriteSharedFileConcurrentWriters(t *testing.T) {
 	if len(ents) != 1 {
 		t.Fatalf("leftover files: %d entries", len(ents))
 	}
+}
+
+// stubTTYRead replaces the raw terminal read and state save/restore, and
+// shortens the TTY prompt bound. It returns a counter of restores.
+func stubTTYRead(t *testing.T, read func(int) ([]byte, error), timeout time.Duration) *atomic.Int32 {
+	t.Helper()
+	var restores atomic.Int32
+	oldRead, oldSave, oldTimeout := ttyReadPassword, ttySaveState, ttyPromptTimeout
+	ttyReadPassword = read
+	ttySaveState = func(int) (func(), error) { return func() { restores.Add(1) }, nil }
+	ttyPromptTimeout = timeout
+	t.Cleanup(func() { ttyReadPassword, ttySaveState, ttyPromptTimeout = oldRead, oldSave, oldTimeout })
+	return &restores
+}
+
+// An unanswered TTY prompt gives up with unlock_timeout and restores the
+// terminal instead of holding the caller forever.
+func TestPassphrasePromptTTYTimesOut(t *testing.T) {
+	oldTTY := stdinIsTTY
+	stdinIsTTY = func() bool { return true }
+	t.Cleanup(func() { stdinIsTTY = oldTTY })
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	restores := stubTTYRead(t, func(int) ([]byte, error) { <-block; return nil, io.EOF }, 30*time.Millisecond)
+	start := time.Now()
+	_, err := nativePassphrasePromptTTY("OmaSeal passphrase")
+	if codeFromError(err) != "unlock_timeout" {
+		t.Fatalf("err = %v, want unlock_timeout", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("prompt took %v, want about the bound", time.Since(start))
+	}
+	if n := restores.Load(); n != 1 {
+		t.Fatalf("terminal restored %d times, want 1", n)
+	}
+}
+
+// An answered prompt returns the passphrase; a read error (EOF) returns at once.
+func TestPassphrasePromptTTYAnswerAndEOF(t *testing.T) {
+	oldTTY := stdinIsTTY
+	stdinIsTTY = func() bool { return true }
+	t.Cleanup(func() { stdinIsTTY = oldTTY })
+	stubTTYRead(t, func(int) ([]byte, error) { return []byte("pw"), nil }, time.Minute)
+	if pass, err := nativePassphrasePromptTTY("x"); err != nil || pass != "pw" {
+		t.Fatalf("got %q, %v", pass, err)
+	}
+	stubTTYRead(t, func(int) ([]byte, error) { return nil, io.EOF }, time.Minute)
+	if _, err := nativePassphrasePromptTTY("x"); !errors.Is(err, io.EOF) {
+		t.Fatalf("err = %v, want EOF", err)
+	}
+}
+
+// A terminal left at the passphrase prompt releases the unlock gate when the
+// prompt times out, and the reader is told why.
+func TestEnsureIdentityAbandonedPromptReleasesGate(t *testing.T) {
+	setupAgentEnv(t)
+	askPolicy(t, false)
+	s, _ := nativeTestStore(t)
+	initNative(t, s, "test-pass")
+	s.clearNativeSession()
+	stdinIsTTY = func() bool { return true } // restored by nativeTestStore's cleanup
+	s.prompt = nativePassphrasePromptTTY
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	stubTTYRead(t, func(int) ([]byte, error) { <-block; return nil, io.EOF }, 30*time.Millisecond)
+
+	_, err := s.Get("svc", "acct")
+	if codeFromError(err) != "unlock_timeout" {
+		t.Fatalf("Get = %v, want unlock_timeout", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	release, err := acquireUnlockGate(ctx, nil)
+	if err != nil {
+		t.Fatalf("gate still held after the prompt was abandoned: %v", err)
+	}
+	release()
 }
