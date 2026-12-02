@@ -517,3 +517,97 @@ func TestUnlockAgentPassphraseStdinNotNative(t *testing.T) {
 		t.Fatalf("err = %v, want a native-backend requirement", err)
 	}
 }
+
+func TestUnlockAgent_NativeTTYUsesPassphraseWithoutPresenceChain(t *testing.T) {
+	setupAgentEnv(t)
+	askPolicy(t, false)
+
+	ns, dir := nativeTestStore(t)
+	initNative(t, ns, "ssh-cli-pass")
+	oldStore := currentStore
+	currentStore = newNativeStoreAt(dir, t.TempDir())
+	t.Cleanup(func() { currentStore = oldStore })
+
+	stubPresence(t, true, errors.New("fprintd must not run"), errors.New("gui prompt must not run"))
+	oldMac := macosPresenceFunc
+	macosPresenceFunc = func(context.Context, string) error {
+		t.Fatal("macosPresenceFunc must not run on native TTY unlock")
+		return nil
+	}
+	t.Cleanup(func() { macosPresenceFunc = oldMac })
+
+	oldTTY, oldPrompt := stdinIsTTY, readPassphraseTTY
+	stdinIsTTY = func() bool { return true }
+	readPassphraseTTY = func(string) (string, error) { return "ssh-cli-pass", nil }
+	t.Cleanup(func() { stdinIsTTY, readPassphraseTTY = oldTTY, oldPrompt })
+
+	if err := UnlockAgent(false); err != nil {
+		t.Fatalf("native TTY unlock: %v", err)
+	}
+	p, _ := loadAgentPolicy()
+	if !agentSessionActive(p) {
+		t.Fatal("expected an active agent session")
+	}
+	if _, err := currentStore.Get("svc", "acct"); err != nil {
+		t.Fatalf("native store should be readable post-unlock: %v", err)
+	}
+}
+
+func TestUnlockAgent_NativeTTYWrongPassphraseFailsClosed(t *testing.T) {
+	setupAgentEnv(t)
+	askPolicy(t, false)
+
+	ns, dir := nativeTestStore(t)
+	initNative(t, ns, "right-pass")
+	oldStore := currentStore
+	currentStore = newNativeStoreAt(dir, t.TempDir())
+	t.Cleanup(func() { currentStore = oldStore })
+
+	oldTTY, oldPrompt := stdinIsTTY, readPassphraseTTY
+	stdinIsTTY = func() bool { return true }
+	attempts := 0
+	readPassphraseTTY = func(string) (string, error) {
+		attempts++
+		return "wrong-pass", nil
+	}
+	t.Cleanup(func() { stdinIsTTY, readPassphraseTTY = oldTTY, oldPrompt })
+
+	err := UnlockAgent(false)
+	if err == nil || !strings.Contains(err.Error(), "native store unlock") {
+		t.Fatalf("err = %v, want native store unlock error", err)
+	}
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	p, _ := loadAgentPolicy()
+	if agentSessionActive(p) {
+		t.Fatal("failed TTY passphrase unlock must not write an agent session")
+	}
+	if _, err := os.Stat(agentSessionPath()); !os.IsNotExist(err) {
+		t.Fatalf("agent session file must not exist: %v", err)
+	}
+}
+
+func TestUnlockAgent_NativeTTYEmptyPassphraseFailsClosed(t *testing.T) {
+	setupAgentEnv(t)
+	askPolicy(t, false)
+
+	ns, dir := nativeTestStore(t)
+	initNative(t, ns, "right-pass")
+	oldStore := currentStore
+	currentStore = newNativeStoreAt(dir, t.TempDir())
+	t.Cleanup(func() { currentStore = oldStore })
+
+	oldTTY, oldPrompt := stdinIsTTY, readPassphraseTTY
+	stdinIsTTY = func() bool { return true }
+	readPassphraseTTY = func(string) (string, error) { return "", nil }
+	t.Cleanup(func() { stdinIsTTY, readPassphraseTTY = oldTTY, oldPrompt })
+
+	if err := UnlockAgent(false); err == nil {
+		t.Fatal("empty passphrase must fail closed")
+	}
+	p, _ := loadAgentPolicy()
+	if agentSessionActive(p) {
+		t.Fatal("empty TTY passphrase unlock must not write an agent session")
+	}
+}
