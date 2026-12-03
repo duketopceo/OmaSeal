@@ -62,10 +62,10 @@ func TestUnlockGateWaiterSharesSuccess(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	wg.Add(1)
-	go func() { defer wg.Done(); errs[0] = withUnlockGate(context.Background(), isUnlocked.Load, unlock) }()
+	go func() { defer wg.Done(); errs[0] = withUnlockGate(context.Background(), nil, isUnlocked.Load, unlock) }()
 	<-entered
 	wg.Add(1)
-	go func() { defer wg.Done(); errs[1] = withUnlockGate(context.Background(), isUnlocked.Load, unlock) }()
+	go func() { defer wg.Done(); errs[1] = withUnlockGate(context.Background(), nil, isUnlocked.Load, unlock) }()
 	awaitContention(t, contention)
 	close(release)
 	wg.Wait()
@@ -102,10 +102,10 @@ func TestUnlockGateWaiterPromptsAfterFailure(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make([]error, 2)
 	wg.Add(1)
-	go func() { defer wg.Done(); errs[0] = withUnlockGate(context.Background(), never, unlock) }()
+	go func() { defer wg.Done(); errs[0] = withUnlockGate(context.Background(), nil, never, unlock) }()
 	<-entered
 	wg.Add(1)
-	go func() { defer wg.Done(); errs[1] = withUnlockGate(context.Background(), never, unlock) }()
+	go func() { defer wg.Done(); errs[1] = withUnlockGate(context.Background(), nil, never, unlock) }()
 	awaitContention(t, contention)
 	close(release)
 	wg.Wait()
@@ -125,7 +125,7 @@ func TestUnlockGateWaiterCancel(t *testing.T) {
 	holderDone := make(chan error, 1)
 	never := func() bool { return false }
 	go func() {
-		holderDone <- withUnlockGate(context.Background(), never, func() error {
+		holderDone <- withUnlockGate(context.Background(), nil, never, func() error {
 			close(entered)
 			<-release
 			return nil
@@ -135,7 +135,7 @@ func TestUnlockGateWaiterCancel(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	called := false
-	err := withUnlockGate(ctx, never, func() error { called = true; return nil })
+	err := withUnlockGate(ctx, nil, never, func() error { called = true; return nil })
 	if !errors.Is(err, context.DeadlineExceeded) || called {
 		t.Fatalf("waiter err=%v called=%v", err, called)
 	}
@@ -148,7 +148,7 @@ func TestUnlockGateWaiterCancel(t *testing.T) {
 func TestUnlockGateAlreadyUnlockedSkipsPrompt(t *testing.T) {
 	unlockGateTestDir(t)
 	called := false
-	err := withUnlockGate(context.Background(), func() bool { return true }, func() error { called = true; return nil })
+	err := withUnlockGate(context.Background(), nil, func() bool { return true }, func() error { called = true; return nil })
 	if err != nil || called {
 		t.Fatalf("err=%v called=%v", err, called)
 	}
@@ -162,11 +162,108 @@ func TestUnlockGateRefusesSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	called := false
-	err := withUnlockGate(context.Background(), func() bool { return false }, func() error { called = true; return nil })
+	err := withUnlockGate(context.Background(), nil, func() bool { return false }, func() error { called = true; return nil })
 	if err == nil || called {
 		t.Fatalf("err=%v called=%v, want refusal", err, called)
 	}
 	if _, serr := os.Lstat(target); !os.IsNotExist(serr) {
 		t.Fatalf("symlink target was created")
+	}
+}
+
+// shortGateWait bounds a waiter's gate wait for a test.
+func shortGateWait(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := unlockGateMaxWait
+	unlockGateMaxWait = d
+	t.Cleanup(func() { unlockGateMaxWait = old })
+}
+
+// A waiter behind a prompt nobody answers is told once and gives up with
+// unlock_pending after the bounded wait, without prompting.
+func TestUnlockGateWaiterGivesUpWithNotice(t *testing.T) {
+	unlockGateTestDir(t)
+	shortGateWait(t, 40*time.Millisecond)
+	release, err := acquireUnlockGate(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var notices atomic.Int32
+	called := false
+	start := time.Now()
+	err = withUnlockGate(context.Background(), func() { notices.Add(1) },
+		func() bool { return false },
+		func() error { called = true; return nil })
+	if code := codeFromError(err); code != "unlock_pending" {
+		t.Fatalf("err=%v code=%s, want unlock_pending", err, code)
+	}
+	if called {
+		t.Fatal("waiter prompted after giving up")
+	}
+	if n := notices.Load(); n != 1 {
+		t.Fatalf("notices = %d, want 1", n)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("waiter took %v, want about the bounded wait", time.Since(start))
+	}
+}
+
+// A waiter that gets the gate within the bound proceeds as before, and was
+// told once that it waited.
+func TestUnlockGateWaiterNoticeThenProceeds(t *testing.T) {
+	unlockGateTestDir(t)
+	contended := waitForGateContention(t)
+	release, err := acquireUnlockGate(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notices atomic.Int32
+	done := make(chan error, 1)
+	go func() {
+		done <- withUnlockGate(context.Background(), func() { notices.Add(1) },
+			func() bool { return false }, func() error { return nil })
+	}()
+	awaitContention(t, contended)
+	release()
+	if err := <-done; err != nil {
+		t.Fatalf("waiter err = %v", err)
+	}
+	if n := notices.Load(); n != 1 {
+		t.Fatalf("notices = %d, want 1", n)
+	}
+}
+
+// An uncontended acquire never announces a wait.
+func TestUnlockGateUncontendedNoNotice(t *testing.T) {
+	unlockGateTestDir(t)
+	noticed := false
+	if err := withUnlockGate(context.Background(), func() { noticed = true },
+		func() bool { return false }, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if noticed {
+		t.Fatal("notice fired without contention")
+	}
+}
+
+// A waiter that gives up finds the store was unlocked meanwhile by a path
+// that skips the gate (the panel's --passphrase-stdin): it succeeds instead
+// of reporting unlock_pending, and never prompts.
+func TestUnlockGateGiveUpRechecksUnlocked(t *testing.T) {
+	unlockGateTestDir(t)
+	shortGateWait(t, 40*time.Millisecond)
+	release, err := acquireUnlockGate(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var unlockedNow atomic.Bool
+	called := false
+	err = withUnlockGate(context.Background(), func() { unlockedNow.Store(true) }, // unlocked out of band while waiting
+		unlockedNow.Load,
+		func() error { called = true; return nil })
+	if err != nil || called {
+		t.Fatalf("err=%v called=%v, want nil and no prompt", err, called)
 	}
 }

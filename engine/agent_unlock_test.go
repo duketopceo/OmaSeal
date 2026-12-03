@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -266,7 +268,7 @@ func TestAskModeUnlockLockedStorePromptsOnceUnderGate(t *testing.T) {
 // holds it.
 func TestPassphraseStdinIgnoresUnlockGate(t *testing.T) {
 	_, s := windowEnv(t, false)
-	release, err := acquireUnlockGate(context.Background())
+	release, err := acquireUnlockGate(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,5 +305,80 @@ func TestAskModeUnlockRefreshesWindowExpiredDuringPrompt(t *testing.T) {
 	}
 	if native <= clk.t.Unix() {
 		t.Fatalf("native session seeded already expired: %d <= now %d", native, clk.t.Unix())
+	}
+}
+
+// captureStderr runs fn with os.Stderr redirected and returns what it wrote.
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	done := make(chan string)
+	go func() { b, _ := io.ReadAll(r); done <- string(b) }()
+	func() {
+		defer func() { os.Stderr = old; w.Close() }()
+		fn()
+	}()
+	return <-done
+}
+
+// `agent unlock` on a TTY waits its turn behind another open prompt, says so,
+// and gives up with unlock_pending without reading a passphrase.
+func TestUnlockAgentTTYWaitsOnGate(t *testing.T) {
+	windowEnv(t, false)
+	shortGateWait(t, 50*time.Millisecond)
+	read := 0
+	oldPrompt := readPassphraseTTY
+	readPassphraseTTY = func(string) (string, error) { read++; return "win-pass", nil }
+	t.Cleanup(func() { readPassphraseTTY = oldPrompt })
+
+	release, err := acquireUnlockGate(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var uerr error
+	out := captureStderr(t, func() { uerr = UnlockAgent(false) })
+	if codeFromError(uerr) != "unlock_pending" {
+		t.Fatalf("UnlockAgent = %v, want unlock_pending", uerr)
+	}
+	if read != 0 {
+		t.Fatalf("read the passphrase %d times while another prompt was open", read)
+	}
+	if !strings.Contains(out, "waiting for another OmaSeal unlock prompt") {
+		t.Fatalf("no waiting notice on stderr: %q", out)
+	}
+}
+
+// The panel/GUI path in ask mode has already armed the agent session when it
+// reaches the gate; giving up keeps that session (as a failed store prompt
+// does), warns, and returns unlock_pending.
+func TestAskModeGUIUnlockGateTimeoutKeepsSession(t *testing.T) {
+	windowEnv(t, false)
+	prompts := countGUIPrompts(t)
+	shortGateWait(t, 50*time.Millisecond)
+
+	release, err := acquireUnlockGate(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	var uerr error
+	out := captureStderr(t, func() { uerr = UnlockAgent(false) })
+	if codeFromError(uerr) != "unlock_pending" {
+		t.Fatalf("UnlockAgent = %v, want unlock_pending", uerr)
+	}
+	if *prompts != 0 {
+		t.Fatalf("prompted %d times while another prompt was open", *prompts)
+	}
+	if _, ok := readSessionExpiry(); !ok {
+		t.Fatal("ask-mode agent session was dropped on unlock_pending")
+	}
+	if !strings.Contains(out, "unlock_pending") {
+		t.Fatalf("no unlock_pending warning on stderr: %q", out)
 	}
 }

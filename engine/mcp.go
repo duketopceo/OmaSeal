@@ -126,6 +126,7 @@ const mcpInstructions = `OmaSeal is the system keyring on this Omarchy machine �
 	`for session_unreachable, the store may already be unlocked but this shell cannot reach the user's login session ` +
 	`(XDG_RUNTIME_DIR unset, e.g. over SSH) — do not ask the user to unlock; ask them to run the agent from the desktop session ` +
 	`or export XDG_RUNTIME_DIR=/run/user/$(id -u); ` +
+	`for unlock_pending, another OmaSeal unlock prompt is already open — ask the user to answer it, then retry; do not start another unlock; ` +
 	`for manifest_denied, do not retry — suggest the user review the rule with "omaseal manifest check <service> <account>"; ` +
 	`for not_found, suggest "omaseal set <service> <account>" or omaseal_set.`
 

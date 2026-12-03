@@ -119,6 +119,9 @@ Simplification found: the engine carries two stores (Secret Service and native) 
 - [x] One unlock prompt, one shared unlock (#104, `v0.7.2`) — concurrent
   unlock requests at login share one passphrase prompt across the provider
   and CLI, and a provider unlock now opens the store and agent session too
+- [x] Bounded unlock waits (`v0.7.3`) — a passphrase prompt left open in a
+  forgotten terminal times out (`unlock_timeout`), and other unlocks waiting
+  behind it say so and give up after a minute with `unlock_pending`
 
 ## v0.5.0 — Native store, provider, macOS replica (release cut)
 
