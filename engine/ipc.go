@@ -27,6 +27,16 @@ type ipcResponse struct {
 	Error  string           `json:"error,omitempty"`
 	Code   string           `json:"code,omitempty"`
 	Help   string           `json:"help,omitempty"`
+	// Verdict fields — populated by `test` only; metadata, never key
+	// material or provider response bodies (same shape as TestResult).
+	Verdict      string     `json:"verdict,omitempty"`
+	Provider     string     `json:"provider,omitempty"`
+	ReasonClass  string     `json:"reason_class,omitempty"`
+	RetryAfterMS int64      `json:"retry_after_ms,omitempty"`
+	TestedAt     *time.Time `json:"tested_at,omitempty"`
+	KeyExpiry    *time.Time `json:"key_expiry,omitempty"`
+	Cached       bool       `json:"cached,omitempty"`
+	Flagged      bool       `json:"flagged,omitempty"`
 }
 
 // stdinIsTTY is the terminal-detection seam — tests stub it to drive both
@@ -194,9 +204,45 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 		WriteLog("access %s/%s caller=ipc", service, account)
 		resp.Secret = secret
 
+	case "test":
+		var req ipcRequest
+		if err := json.Unmarshal([]byte(jsonArgs), &req); err != nil {
+			return badJSON(err, "omaseal ipc test '{\"service\":\"...\",\"account\":\"...\"}'")
+		}
+		service, account, err := refAwareCredentials(req.Service, req.Account, false)
+		if err != nil {
+			return fail(err, helpFromError(err))
+		}
+		// KTD4: test is a new capability class (egress, not another read),
+		// so the trusted channel still honors global mode lock and
+		// manifest DENY — a verdict leaks key existence and validity.
+		// ASK is waived: the store lock is the gate a per-secret session
+		// prompt would duplicate.
+		if p, perr := loadAgentPolicy(); perr == nil && p.Mode == "lock" {
+			lerr := newError("agent_locked", "omaseal ipc test",
+				fmt.Errorf("agent access is locked"))
+			return fail(lerr, helpFromError(lerr))
+		}
+		if err := checkManifestPolicyForTest(service, account); err != nil {
+			return fail(err, helpFromError(err))
+		}
+		res, err := TestSecret(service, account, "ipc")
+		if err != nil {
+			return fail(err, helpFromError(err))
+		}
+		resp.OK = "ok"
+		resp.Verdict = res.Verdict
+		resp.Provider = res.Provider
+		resp.ReasonClass = res.ReasonClass
+		resp.RetryAfterMS = res.RetryAfterMS
+		resp.TestedAt = &res.TestedAt
+		resp.KeyExpiry = res.KeyExpiry
+		resp.Cached = res.Cached
+		resp.Flagged = res.Flagged
+
 	default:
 		return failMsg("unknown method: "+method, "unknown_method",
-			"omaseal ipc ping|get|set|del|list|stats|resolve")
+			"omaseal ipc ping|get|set|del|list|stats|resolve|test")
 	}
 
 	return resp, 0

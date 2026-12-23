@@ -1,9 +1,14 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,7 +91,7 @@ func TestIPCUnknownMethod(t *testing.T) {
 }
 
 func TestIPCInvalidJSON(t *testing.T) {
-	for _, m := range []string{"get", "set", "del", "resolve"} {
+	for _, m := range []string{"get", "set", "del", "resolve", "test"} {
 		resp, code := ipcDispatch(m, `{not json`, nil)
 		if code != 1 || resp.Code != "invalid_json" {
 			t.Fatalf("%s: code=%d resp=%+v", m, code, resp)
@@ -223,6 +228,210 @@ func TestIPCIsManifestIndependent(t *testing.T) {
 	resp, code := ipcDispatch("get", `{"service":"svc","account":"acct"}`, nil)
 	if code != 0 || resp.Secret != "v" {
 		t.Fatalf("IPC must ignore manifest DENY (trusted-plugin channel): %+v", resp)
+	}
+}
+
+// --- ipc test verb (U5) ------------------------------------------------------
+//
+// IPC `test` runs the same verdict-only engine path as the CLI/MCP but over
+// the trusted channel. Per KTD4 it is one tier stricter than other IPC
+// reads: manifest DENY refuses (a verdict leaks key existence/validity),
+// while ASK is waived — the store lock is the gate.
+
+func TestIPCTestVerdictFields(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	srv, hits, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	resp, code := ipcDispatch("test", `{"service":"svc","account":"acct"}`, nil)
+	if code != 0 || resp.OK != "ok" {
+		t.Fatalf("test: code=%d resp=%+v", code, resp)
+	}
+	if resp.Verdict != "valid" || resp.Provider != "openrouter" {
+		t.Fatalf("verdict fields: %+v", resp)
+	}
+	if resp.TestedAt == nil {
+		t.Fatal("TestedAt unset")
+	}
+	if resp.Secret != "" {
+		t.Fatal("test must never return secret material")
+	}
+	if atomic.LoadInt64(hits) != 1 {
+		t.Fatalf("egress hits=%d", atomic.LoadInt64(hits))
+	}
+
+	// A repeat inside the freshness TTL serves the persisted verdict cached.
+	resp, code = ipcDispatch("test", `{"service":"svc","account":"acct"}`, nil)
+	if code != 0 || !resp.Cached || resp.Verdict != "valid" {
+		t.Fatalf("cached verdict: code=%d resp=%+v", code, resp)
+	}
+	if atomic.LoadInt64(hits) != 1 {
+		t.Fatalf("cached test re-egressed: hits=%d", atomic.LoadInt64(hits))
+	}
+}
+
+func TestIPCTestErrorNoSecretLeak(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	const key = "sk-or-v1-ipcsecret"
+	if err := ms.set("svc", "acct", key); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+	// Force a store-level failure — errors carry Error/Code, never the key.
+	old := storeGet
+	storeGet = func(_, _ string) (string, error) { return "", errNativeLocked }
+	t.Cleanup(func() { storeGet = old })
+
+	resp, code := ipcDispatch("test", `{"service":"svc","account":"acct"}`, nil)
+	if code != 1 || resp.Code != "locked" {
+		t.Fatalf("locked store: code=%d resp=%+v", code, resp)
+	}
+	if resp.Secret != "" || resp.Verdict != "" {
+		t.Fatalf("failed test must not carry verdict/secret fields: %+v", resp)
+	}
+	if strings.Contains(resp.Error, key) || strings.Contains(resp.Help, key) {
+		t.Fatal("secret value leaked into error fields")
+	}
+}
+
+// An SSH/headless shell with no reachable runtime dir must report
+// session_unreachable — a misleading `locked` sends the user to unlock a
+// store that is already unlocked in the desktop session.
+func TestIPCTestSessionUnreachableNotLocked(t *testing.T) {
+	mockKeyring(t)
+	resetTestPace(t)
+	old := storeGet
+	storeGet = func(_, _ string) (string, error) { return "", errNativeLocked }
+	t.Cleanup(func() { storeGet = old })
+	oldEnv := sessionEnv
+	sessionEnv = sessionEnvState{runtimeDir: sessionEnvUnreachable}
+	t.Cleanup(func() { sessionEnv = oldEnv })
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	resp, code := ipcDispatch("test", `{"service":"svc","account":"acct"}`, nil)
+	if code != 1 || resp.Code != "session_unreachable" {
+		t.Fatalf("unreachable session must not report locked: code=%d resp=%+v", code, resp)
+	}
+}
+
+func TestIPCTestProviderUnsupported(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	n := countEgress(t)
+	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "madeup"})
+
+	resp, code := ipcDispatch("test", `{"service":"svc","account":"acct"}`, nil)
+	if code != 0 || resp.Verdict != "could_not_test" || resp.ReasonClass != "provider_unsupported" {
+		t.Fatalf("unknown provider: code=%d resp=%+v", code, resp)
+	}
+	if atomic.LoadInt64(n) != 0 {
+		t.Fatalf("provider_unsupported egressed %d times", atomic.LoadInt64(n))
+	}
+}
+
+// KTD4: test is a new capability class — IPC honors manifest DENY even
+// though the channel is otherwise manifest-independent (egress, not a read).
+func TestIPCTestManifestDenyRefuses(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	n := countEgress(t)
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	writeManifest(t, cfgDir, "DENY bank/*\n")
+	if err := ms.set("bank", "root", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "bank", "root", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	resp, code := ipcDispatch("test", `{"service":"bank","account":"root"}`, nil)
+	if code != 1 || resp.Code != "manifest_denied" {
+		t.Fatalf("DENY item must refuse manifest_denied: code=%d resp=%+v", code, resp)
+	}
+	if atomic.LoadInt64(n) != 0 {
+		t.Fatalf("denied test egressed %d times", atomic.LoadInt64(n))
+	}
+}
+
+// KTD4: global mode lock refuses test on every path, including the
+// otherwise-ungated IPC channel — egress must not bypass agent lock.
+func TestIPCTestAgentModeLockRefuses(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	n := countEgress(t)
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	writeAgentPolicy(t, cfgDir, "lock", false)
+	if err := ms.set("gh", "a", "ghp_x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "gh", "a", ItemLabels{Type: "api-key", Provider: "github"})
+
+	resp, code := ipcDispatch("test", `{"service":"gh","account":"a"}`, nil)
+	if code != 1 || resp.Code != "agent_locked" {
+		t.Fatalf("mode lock must refuse agent_locked: code=%d resp=%+v", code, resp)
+	}
+	if atomic.LoadInt64(n) != 0 {
+		t.Fatalf("locked test egressed %d times", atomic.LoadInt64(n))
+	}
+}
+
+// KTD4 waiver: an unlisted item falls back to ASK, but a single test
+// proceeds — the store lock already gates the key read.
+func TestIPCTestFallbackAskProceeds(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	writeManifest(t, cfgDir, "DENY bank/*\n")
+	srv, hits, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("api", "key", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "api", "key", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	resp, code := ipcDispatch("test", `{"service":"api","account":"key"}`, nil)
+	if code != 0 || resp.Verdict != "valid" {
+		t.Fatalf("ASK-fallback test should proceed: code=%d resp=%+v", code, resp)
+	}
+	if atomic.LoadInt64(hits) != 1 {
+		t.Fatalf("egress hits=%d", atomic.LoadInt64(hits))
+	}
+}
+
+// A provider body that echoes the Authorization header must never reach the
+// IPC response — verdict fields carry reason enums, not provider text.
+func TestIPCTestProviderBodyNeverLeaks(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	const key = "sk-or-v1-reflected"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(500)
+		fmt.Fprintf(w, `{"error":"upstream failed for %s"}`, r.Header.Get("Authorization"))
+	}))
+	t.Cleanup(srv.Close)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("svc", "acct", key); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	resp, code := ipcDispatch("test", `{"service":"svc","account":"acct"}`, nil)
+	if code != 0 || resp.Verdict != "could_not_test" {
+		t.Fatalf("code=%d resp=%+v", code, resp)
+	}
+	b, _ := json.Marshal(resp)
+	if strings.Contains(string(b), "reflected") {
+		t.Fatalf("provider body echo leaked into ipc response: %s", b)
 	}
 }
 
