@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
@@ -270,6 +271,233 @@ func TestChainedLinesParse(t *testing.T) {
 		if m != nil && strings.Contains(m[3], "chain=") {
 			t.Fatalf("chain field leaked into message: %q", m[3])
 		}
+	}
+}
+
+// --- list enrichment: labels + test verdicts ---------------------------------
+
+func TestEnrichItemsWithLabels(t *testing.T) {
+	stubSidecars(t)
+	if err := updateLabels(func(m map[string]ItemLabels) {
+		m[statKey("svc", "acct")] = ItemLabels{Type: "api-key", Provider: "openrouter"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	items := EnrichItemsWithLabels([]Item{
+		{Service: "svc", Account: "acct"},
+		{Service: "other", Account: "acct"},
+	})
+	if items[0].Type != "api-key" || items[0].Provider != "openrouter" {
+		t.Fatalf("labeled item not enriched: %+v", items[0])
+	}
+	if items[1].Type != "" || items[1].Provider != "" {
+		t.Fatalf("unlabeled item gained fields: %+v", items[1])
+	}
+}
+
+func TestEnrichItemsWithTestResults(t *testing.T) {
+	stubSidecars(t)
+	// No manifest on disk → no per-secret policy → nothing suppressed.
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	expiry := time.Now().UTC().Add(72 * time.Hour)
+	testedAt := time.Now().UTC().Add(-time.Hour)
+	if err := saveTestResult("svc", "acct", TestResult{
+		Verdict:   verdictValid,
+		Provider:  "openrouter",
+		TestedAt:  testedAt,
+		KeyExpiry: &expiry,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	items := EnrichItemsWithTestResults([]Item{
+		{Service: "svc", Account: "acct"},
+		{Service: "untested", Account: "a"},
+	})
+	got := items[0]
+	if got.LastTestVerdict != verdictValid || got.LastTestProvider != "openrouter" {
+		t.Fatalf("verdict not enriched: %+v", got)
+	}
+	if got.LastTestAt == nil || !got.LastTestAt.Equal(testedAt) {
+		t.Fatalf("last_test_at mismatch: %v", got.LastTestAt)
+	}
+	if got.LastTestKeyExpiry == nil || !got.LastTestKeyExpiry.Equal(expiry) {
+		t.Fatalf("key expiry mismatch: %v", got.LastTestKeyExpiry)
+	}
+	if items[1].LastTestVerdict != "" || items[1].LastTestAt != nil || items[1].LastTestKeyExpiry != nil {
+		t.Fatalf("untested item gained verdict fields: %+v", items[1])
+	}
+}
+
+// KTD4b: the single-test ASK waiver covers the live verdict, not permanent
+// list-surface disclosure — last_test_* is suppressed for ASK-policy items
+// until an agent session is active.
+func TestEnrichItemsWithTestResultsAskSuppression(t *testing.T) {
+	cfg, _ := mcpFixture(t)
+	writeAgentPolicy(t, cfg, "ask", false)
+	writeManifest(t, cfg, "ASK ask/*\nALLOW allow/*\n")
+	stubSidecars(t)
+	seed := func() {
+		for _, svc := range []string{"ask", "allow", "other"} {
+			if err := saveTestResult(svc, "key", TestResult{
+				Verdict:  verdictValid,
+				Provider: "groq",
+				TestedAt: time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	seed()
+	fresh := func() []Item {
+		return []Item{
+			{Service: "ask", Account: "key"},
+			{Service: "allow", Account: "key"},
+			{Service: "other", Account: "key"}, // unlisted → manifest fallback ASK
+		}
+	}
+
+	items := EnrichItemsWithTestResults(fresh())
+	if items[0].LastTestVerdict != "" {
+		t.Fatalf("ASK item verdict disclosed without session: %+v", items[0])
+	}
+	if items[1].LastTestVerdict != verdictValid {
+		t.Fatalf("ALLOW item verdict suppressed: %+v", items[1])
+	}
+	if items[2].LastTestVerdict != "" {
+		t.Fatalf("fallback-ASK item verdict disclosed without session: %+v", items[2])
+	}
+
+	// A live agent session lifts the ASK suppression.
+	writeSessionExpiryAt(t, time.Now().UTC().Add(10*time.Minute))
+	items = EnrichItemsWithTestResults(fresh())
+	for i, it := range items {
+		if it.LastTestVerdict != verdictValid {
+			t.Fatalf("item %d verdict suppressed under live session: %+v", i, it)
+		}
+	}
+}
+
+// DENY rows are excluded by omaseal_list's manifestDenies filter — a DENY
+// item's cached verdict must never reach the agent-facing payload.
+func TestMCPListHidesDeniedTestVerdicts(t *testing.T) {
+	cfg, _ := mcpFixture(t)
+	writeAgentPolicy(t, cfg, "open", false)
+	writeManifest(t, cfg, "DENY bank/*\nALLOW api/*\n")
+	stubSidecars(t)
+	if err := saveTestResult("bank", "root", TestResult{
+		Verdict:     verdictInvalid,
+		ReasonClass: reasonAuthRejected,
+		Provider:    "github",
+		TestedAt:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTestResult("api", "key", TestResult{
+		Verdict:  verdictValid,
+		Provider: "openrouter",
+		TestedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old := currentStore
+	currentStore = &cliFakeStore{list: []Item{
+		{Service: "bank", Account: "root"},
+		{Service: "api", Account: "key"},
+	}}
+	t.Cleanup(func() { currentStore = old })
+
+	isErr, txt := mcpIsError(t, mcpCall("omaseal_list", map[string]any{}))
+	if isErr {
+		t.Fatalf("list should succeed: %q", txt)
+	}
+	if strings.Contains(txt, "bank") || strings.Contains(txt, reasonAuthRejected) {
+		t.Fatalf("DENY item's last_test_* leaked into omaseal_list: %q", txt)
+	}
+	if !strings.Contains(txt, `"last_test_verdict":"valid"`) {
+		t.Fatalf("allowed item's verdict missing from omaseal_list: %q", txt)
+	}
+}
+
+// IPC list is a listItems consumer — it gains labels and verdicts through
+// the same shared pipeline, no per-caller wiring.
+func TestIPCListCarriesLabelsAndVerdicts(t *testing.T) {
+	_, _ = mcpFixture(t) // temp XDG dirs; no manifest → no suppression
+	stubSidecars(t)
+	if err := updateLabels(func(m map[string]ItemLabels) {
+		m[statKey("svc", "acct")] = ItemLabels{Type: "api-key", Provider: "github"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTestResult("svc", "acct", TestResult{
+		Verdict:  verdictValid,
+		Provider: "github",
+		TestedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old := currentStore
+	currentStore = &cliFakeStore{list: []Item{{Service: "svc", Account: "acct"}}}
+	t.Cleanup(func() { currentStore = old })
+
+	resp, code := ipcDispatch("list", `{}`, nil)
+	if code != 0 || len(resp.Items) != 1 {
+		t.Fatalf("list: code=%d items=%v", code, resp.Items)
+	}
+	it := resp.Items[0]
+	if it.Type != "api-key" || it.Provider != "github" {
+		t.Fatalf("IPC item missing labels: %+v", it)
+	}
+	if it.LastTestVerdict != verdictValid || it.LastTestAt == nil || it.LastTestProvider != "github" {
+		t.Fatalf("IPC item missing verdict: %+v", it)
+	}
+}
+
+// CLI `ls --json` marshals the same enriched Items.
+func TestListJSONCarriesLabelsAndVerdicts(t *testing.T) {
+	stubSidecars(t)
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
+	if err := updateLabels(func(m map[string]ItemLabels) {
+		m[statKey("gh", "token")] = ItemLabels{Type: "api-key", Provider: "github"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTestResult("gh", "token", TestResult{
+		Verdict:  verdictInvalid,
+		Provider: "github",
+		TestedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fs := &cliFakeStore{list: []Item{
+		{Service: "gh", Account: "token", Label: "GitHub"},
+		{Service: "plain", Account: "x", Label: "no metadata"},
+	}}
+	got := viaCobra(t, fs, map[string]func(){"list": handleList}, "ls", "--json")
+	var items []Item
+	if err := json.Unmarshal([]byte(got), &items); err != nil || len(items) != 2 {
+		t.Fatalf("ls --json: err=%v items=%d\n%s", err, len(items), got)
+	}
+	var gh, plain *Item
+	for i := range items {
+		switch items[i].Service {
+		case "gh":
+			gh = &items[i]
+		case "plain":
+			plain = &items[i]
+		}
+	}
+	if gh == nil || plain == nil {
+		t.Fatalf("missing items in ls --json: %s", got)
+	}
+	if gh.Type != "api-key" || gh.Provider != "github" {
+		t.Fatalf("labels missing from ls --json item: %+v", gh)
+	}
+	if gh.LastTestVerdict != verdictInvalid || gh.LastTestAt == nil || gh.LastTestProvider != "github" {
+		t.Fatalf("verdict missing from ls --json item: %+v", gh)
+	}
+	if plain.Type != "" || plain.LastTestVerdict != "" || plain.LastTestAt != nil {
+		t.Fatalf("unlabeled item gained fields: %+v", plain)
 	}
 }
 

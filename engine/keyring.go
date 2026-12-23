@@ -50,6 +50,21 @@ type Item struct {
 	// surfaces alert on these — the value itself is still served.
 	RotationFlagged bool   `json:"rotation_flagged,omitempty"`
 	RotationReason  string `json:"rotation_reason,omitempty"`
+	// Type and Provider carry the labels.json sidecar identity: the item
+	// type (e.g. "api-key") and the pinned provider name that steers
+	// `omaseal test`. Populated by list enrichment; empty for unlabeled
+	// items.
+	Type     string `json:"type,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	// LastTest* carry the cached verdict from tests.json: verdict, reason
+	// class, test time, the provider the verdict was issued against, and
+	// the provider-reported key expiry when known. Suppressed for
+	// ASK-policy items while no agent session is active (KTD4b).
+	LastTestVerdict   string     `json:"last_test_verdict,omitempty"`
+	LastTestReason    string     `json:"last_test_reason,omitempty"`
+	LastTestAt        *time.Time `json:"last_test_at,omitempty"`
+	LastTestProvider  string     `json:"last_test_provider,omitempty"`
+	LastTestKeyExpiry *time.Time `json:"last_test_key_expiry,omitempty"`
 }
 
 // keyringError wraps keyring failures with actionable context.
