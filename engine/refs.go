@@ -117,10 +117,12 @@ func argCredentialsLoose(args []string) (service, account string, err error) {
 }
 
 func parseCredentialArgs(args []string, strict bool) (service, account string, err error) {
-	// A bare "--" ends flag parsing upstream; drop the marker so
-	// dash-prefixed names still count as positional credentials.
+	// A mid-args "--" ends flag parsing upstream; drop the marker so
+	// dash-prefixed names still count as positional credentials. A
+	// *trailing* "--" terminates nothing — it is a literal account name
+	// (`--` is a valid component), so it stays positional.
 	for i, a := range args {
-		if a == "--" {
+		if a == "--" && i < len(args)-1 {
 			args = append(args[:i:i], args[i+1:]...)
 			break
 		}

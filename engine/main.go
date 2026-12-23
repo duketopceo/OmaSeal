@@ -946,10 +946,6 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 	if len(cands) < workers {
 		workers = len(cands)
 	}
-	// Labels and flags come from one snapshot for the whole run — verdicts
-	// are re-read per item below so a value write mid-run (which clears
-	// tests.json) can never be served a verdict for the old credential.
-	meta := loadTestMeta()
 	work := make(chan Item)
 	var firstErr error
 	var errOnce sync.Once
@@ -973,15 +969,15 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 					continue
 				}
 				if manifestDenies(m, it.Service, it.Account) {
+					// Policy changed mid-run: report partial work as
+					// interrupted, not a clean sweep.
+					interrupted.Store(true)
 					continue
 				}
-				itemMeta := meta
-				if fresh, ferr := loadTestResults(); ferr == nil {
-					cp := *meta
-					cp.results = fresh
-					itemMeta = &cp
-				}
-				res, err := testSecretMeta(it.Service, it.Account, caller, itemMeta)
+				// Fresh meta per item: a label edit or value write
+				// mid-run clears/replaces sidecar state, and the
+				// start-of-run snapshot would test or serve stale data.
+				res, err := testSecretMeta(it.Service, it.Account, caller, loadTestMeta())
 				if err != nil {
 					// Mid-run lock / unreachable session: stop scheduling,
 					// let in-flight work finish, report interrupted (KTD5).

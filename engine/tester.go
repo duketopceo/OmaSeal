@@ -452,15 +452,15 @@ func parseRetryAfter(h http.Header) time.Duration {
 		return 0
 	}
 	if secs, err := strconv.Atoi(raw); err == nil {
-		if secs < 0 {
+		if secs <= 0 {
 			return 0
 		}
-		// Clamp before converting — secs*second overflows Duration long
+		// Bound before multiplying — secs*second overflows Duration long
 		// before the caller's cap check could run.
-		if d := time.Duration(secs) * time.Second; d > 0 {
-			return d
+		if secs > int(maxRetryAfterMS/1000) {
+			return time.Duration(maxRetryAfterMS) * time.Millisecond
 		}
-		return time.Duration(maxRetryAfterMS) * time.Millisecond
+		return time.Duration(secs) * time.Second
 	}
 	if t, err := http.ParseTime(raw); err == nil {
 		return time.Until(t)
@@ -602,6 +602,11 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 	}
 
 	paceProvider(provider)
+	// Last-moment policy check: a DENY added while pacing must still stop
+	// the send — the caller's earlier gate is already stale by now.
+	if err := checkManifestPolicyForTest(service, account); err != nil {
+		return res, err
+	}
 	req, err := v.build(v, key, labels, account)
 	if err != nil {
 		res.Verdict = verdictCouldNotTest

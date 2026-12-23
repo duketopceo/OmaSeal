@@ -86,6 +86,11 @@ func loadSidecar[T any](path string, out *map[string]T, repair bool) error {
 		}
 		WriteLog("sidecar: corrupt %s moved aside to .bak", filepath.Base(path))
 	}
+	// Literal `null` decodes to a nil map without error — normalize so
+	// writer mutators never insert into nil.
+	if *out == nil {
+		*out = map[string]T{}
+	}
 	return nil
 }
 

@@ -340,6 +340,9 @@ Item {
       cmd = cmd.concat(["--type", "api-key"])
       if (provider === "cloudflare-global") {
         cmd = cmd.concat(["--provider", "cloudflare", "--cf-auth", "global"])
+      } else if (provider === "cloudflare") {
+        // Reset a leftover global-key label — token form is the default.
+        cmd = cmd.concat(["--provider", "cloudflare", "--cf-auth", "token"])
       } else {
         cmd = cmd.concat(["--provider", provider])
       }
