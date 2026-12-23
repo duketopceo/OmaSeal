@@ -1036,9 +1036,20 @@ func writeManifestHome(t *testing.T, home, content string) {
 
 // seedNativeStoreHome initialises a real native store inside a binary test
 // HOME — files only, no daemon — and leaves a live session in the runtime
-// dir so spawned omaseal processes unlock reads without a TTY.
+// dir so spawned omaseal processes unlock reads without a TTY. The HOME also
+// gets backend=native in its config: the spawned process defaults to
+// secretservice on Linux (CI), which would ignore the seeded store and hang
+// connecting to a session bus that does not exist.
 func seedNativeStoreHome(t *testing.T, home string, items map[string]string) {
 	t.Helper()
+	cfgDir := filepath.Join(home, "c", "omaseal")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"),
+		[]byte(`{"backend":"native"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	s := newNativeStoreAt(filepath.Join(home, "s", "omaseal", "native"),
 		filepath.Join(home, "rt", "omaseal"))
 	s.prompt = func(string) (string, error) { return "test-passphrase", nil }
