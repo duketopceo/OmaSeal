@@ -668,6 +668,72 @@ func TestTestSecretRetryAfterCapped(t *testing.T) {
 	if res.RetryAfterMS > maxRetryAfterMS {
 		t.Fatalf("retry_after_ms=%d exceeds cap %d", res.RetryAfterMS, maxRetryAfterMS)
 	}
+	// The shared pacing clock takes the same cap — an uncapped Retry-After
+	// must not poison the provider's next-allowed slot for days.
+	if next := paceClocks["openrouter"]; next.After(time.Now().Add(time.Duration(maxRetryAfterMS)*time.Millisecond + time.Second)) {
+		t.Fatalf("pace clock %v exceeds Retry-After cap", next)
+	}
+}
+
+// A stored new value must invalidate the cached verdict — otherwise `test`
+// serves a stale 'valid' for a credential that no longer exists.
+func TestSetInvalidatesCachedVerdict(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	srv, hits, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	if _, err := TestSecret("svc", "acct", "cli"); err != nil {
+		t.Fatal(err)
+	}
+	if atomic.LoadInt64(hits) != 1 {
+		t.Fatalf("first hits=%d", atomic.LoadInt64(hits))
+	}
+
+	resp, code := ipcDispatch("set", `{"service":"svc","account":"acct"}`, strings.NewReader("sk-or-v1-y\n"))
+	if code != 0 {
+		t.Fatalf("set: code=%d resp=%+v", code, resp)
+	}
+	if TestResultFor("svc", "acct") != nil {
+		t.Fatal("set left a cached verdict for the rotated key")
+	}
+
+	res, err := TestSecret("svc", "acct", "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Cached {
+		t.Fatal("post-set test served a cached verdict")
+	}
+	if atomic.LoadInt64(hits) != 2 {
+		t.Fatalf("post-set test did not egress: hits=%d", atomic.LoadInt64(hits))
+	}
+}
+
+// A provider label change repoints `test` at a different endpoint — the
+// old verdict must not survive it.
+func TestProviderRelabelInvalidatesVerdict(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	srv, _, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+	if _, err := TestSecret("svc", "acct", "cli"); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyLabelFlags("svc", "acct", labelFlags{provSet: true, provVal: "groq"}); err != nil {
+		t.Fatal(err)
+	}
+	if TestResultFor("svc", "acct") != nil {
+		t.Fatal("provider relabel left a cached verdict")
+	}
 }
 
 // --- lock / session errors ----------------------------------------------------

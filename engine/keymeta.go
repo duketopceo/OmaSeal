@@ -179,6 +179,14 @@ func saveTestResult(service, account string, r TestResult) error {
 	})
 }
 
+// clearTestResult drops one item's tests.json entry — a new value or a
+// changed provider label makes any cached verdict stale.
+func clearTestResult(service, account string) error {
+	return updateTestResults(func(m map[string]TestResult) {
+		delete(m, statKey(service, account))
+	})
+}
+
 // TestResultFor returns the persisted verdict for one item, or nil.
 func TestResultFor(service, account string) *TestResult {
 	results, err := loadTestResults()

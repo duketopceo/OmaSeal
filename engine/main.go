@@ -248,6 +248,11 @@ func handleSet() {
 		WriteLog("set %s/%s: flag clear failed: %v", service, account, err)
 		fmt.Fprintf(os.Stderr, "warning: value stored but rotation flag still set: %v\n", err)
 	}
+	// A new value invalidates any cached verdict — `test` must re-egress
+	// rather than serve a verdict for a credential that no longer exists.
+	if err := clearTestResult(service, account); err != nil {
+		WriteLog("set %s/%s: test clear failed: %v", service, account, err)
+	}
 	// Label passthrough (KTD8): --type/--provider/--cf-* write the item's
 	// labels.json entry after the value lands, so a stored key is testable
 	// in one invocation. Best-effort like the flag clear — the save stands.
@@ -519,7 +524,7 @@ func labelsWriteForbidden() error {
 // fields not passed keep their stored values. A provider implies type=api-key
 // when no type is stored yet: provider is only meaningful for testable keys.
 func applyLabelFlags(service, account string, lf labelFlags) error {
-	return updateLabels(func(m map[string]ItemLabels) {
+	if err := updateLabels(func(m map[string]ItemLabels) {
 		l := m[statKey(service, account)]
 		if lf.typeSet {
 			l.Type = lf.typeVal
@@ -539,7 +544,17 @@ func applyLabelFlags(service, account string, lf labelFlags) error {
 			}
 		}
 		m[statKey(service, account)] = l
-	})
+	}); err != nil {
+		return err
+	}
+	// A changed provider points `test` at a different endpoint — drop any
+	// verdict earned under the old one.
+	if lf.provSet {
+		if err := clearTestResult(service, account); err != nil {
+			WriteLog("label %s/%s: test clear failed: %v", service, account, err)
+		}
+	}
+	return nil
 }
 
 // labelLine renders an item's label record for `label` print mode and
@@ -700,6 +715,7 @@ func runLabelSuggest(apply bool, w io.Writer) int {
 			unreadable++
 			continue
 		}
+		WriteLog("access %s/%s caller=cli op=label_suggest", it.Service, it.Account)
 		for _, name := range names {
 			if providerRegistry[name].matchesPrefix(val) {
 				props = append(props, proposal{it.Service, it.Account, name})
@@ -1030,19 +1046,12 @@ func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int
 		counts[res.Verdict]++
 		if jsonOut {
 			b, _ := json.Marshal(testProgress{
-				Type:         "progress",
-				Service:      it.Service,
-				Account:      it.Account,
-				N:            completed,
-				Of:           total,
-				Verdict:      res.Verdict,
-				Provider:     res.Provider,
-				ReasonClass:  res.ReasonClass,
-				RetryAfterMS: res.RetryAfterMS,
-				TestedAt:     res.TestedAt,
-				KeyExpiry:    res.KeyExpiry,
-				Flagged:      res.Flagged,
-				Cached:       res.Cached,
+				Type:       "progress",
+				Service:    it.Service,
+				Account:    it.Account,
+				N:          completed,
+				Of:         total,
+				TestResult: res,
 			})
 			fmt.Fprintln(w, string(b))
 		} else {
@@ -1085,12 +1094,10 @@ func handleTest() {
 	args, jsonOut := takeFlag(args, "--json")
 	rest, prov, provSet := takeFlagValue(args, "--provider")
 	rest, limitStr, limitSet := takeFlagValue(rest, "--limit")
-	for _, a := range rest {
-		if strings.HasPrefix(a, "-") {
-			fmt.Fprintln(os.Stderr, "error: unknown flag:", a)
-			usage()
-			os.Exit(2)
-		}
+	if bad := unknownFlag(rest); bad != "" {
+		fmt.Fprintln(os.Stderr, "error: unknown flag:", bad)
+		usage()
+		os.Exit(2)
 	}
 	if all {
 		if len(rest) != 0 {
@@ -1147,9 +1154,7 @@ func clearItemMeta(service, account string) {
 	}); err != nil {
 		WriteLog("del %s/%s: labels clear failed: %v", service, account, err)
 	}
-	if err := updateTestResults(func(m map[string]TestResult) {
-		delete(m, statKey(service, account))
-	}); err != nil {
+	if err := clearTestResult(service, account); err != nil {
 		WriteLog("del %s/%s: tests clear failed: %v", service, account, err)
 	}
 }

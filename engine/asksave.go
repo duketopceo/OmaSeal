@@ -92,6 +92,10 @@ func askSave(ctx context.Context, service, account, desc string) error {
 	if err := UnflagRotation(service, account); err != nil {
 		WriteLog("ask-save %s/%s: flag clear failed: %v", service, account, err)
 	}
+	// Same invalidation as `set` — the new value voids any cached verdict.
+	if err := clearTestResult(service, account); err != nil {
+		WriteLog("ask-save %s/%s: test clear failed: %v", service, account, err)
+	}
 	return nil
 }
 

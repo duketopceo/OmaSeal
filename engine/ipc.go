@@ -141,6 +141,9 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 		if err := storeSet(service, account, secret); err != nil {
 			return fail(err, helpFromError(err))
 		}
+		if err := clearTestResult(service, account); err != nil {
+			WriteLog("ipc set %s/%s: test clear failed: %v", service, account, err)
+		}
 		resp.OK = "ok"
 
 	case "del", "delete":
@@ -155,6 +158,7 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 		if err := storeDelete(service, account); err != nil {
 			return fail(err, helpFromError(err))
 		}
+		clearItemMeta(service, account)
 		resp.OK = "ok"
 
 	case "list":
@@ -211,8 +215,15 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 		// so the trusted channel still honors global mode lock and
 		// manifest DENY — a verdict leaks key existence and validity.
 		// ASK is waived: the store lock is the gate a per-secret session
-		// prompt would duplicate.
-		if p, perr := loadAgentPolicy(); perr == nil && p.Mode == "lock" {
+		// prompt would duplicate. The policy read fails closed like the
+		// MCP gates — an unreadable policy cannot prove mode isn't lock.
+		p, perr := loadAgentPolicy()
+		if perr != nil {
+			lerr := newError("agent_policy_read", "omaseal doctor",
+				fmt.Errorf("cannot load agent policy: %w", perr))
+			return fail(lerr, helpFromError(lerr))
+		}
+		if p.Mode == "lock" {
 			lerr := newError("agent_locked", "omaseal ipc test",
 				fmt.Errorf("agent access is locked"))
 			return fail(lerr, helpFromError(lerr))

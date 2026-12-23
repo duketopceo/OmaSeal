@@ -384,6 +384,84 @@ func TestIPCTestAgentModeLockRefuses(t *testing.T) {
 	}
 }
 
+// An unreadable agent policy must fail closed — the IPC gate cannot prove
+// mode isn't lock, matching the MCP agent_policy_read behavior.
+func TestIPCTestPolicyReadFailsClosed(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	n := countEgress(t)
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	omDir := filepath.Join(cfgDir, "omaseal")
+	if err := os.MkdirAll(omDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(omDir, "agent.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.set("gh", "a", "ghp_x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "gh", "a", ItemLabels{Type: "api-key", Provider: "github"})
+
+	resp, code := ipcDispatch("test", `{"service":"gh","account":"a"}`, nil)
+	if code != 1 || resp.Code != "agent_policy_read" {
+		t.Fatalf("unreadable policy must fail closed: code=%d resp=%+v", code, resp)
+	}
+	if atomic.LoadInt64(n) != 0 {
+		t.Fatalf("policy-read failure egressed %d times", atomic.LoadInt64(n))
+	}
+}
+
+// Agent-side deletes must drop the labels/tests sidecars the same way
+// `omaseal rm` does — otherwise tombstones reattach to a reused name.
+func TestIPCDelClearsItemMeta(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	srv, _, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+	if _, err := TestSecret("svc", "acct", "cli"); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, code := ipcDispatch("del", `{"service":"svc","account":"acct"}`, nil)
+	if code != 0 {
+		t.Fatalf("del: code=%d resp=%+v", code, resp)
+	}
+	if LabelFor("svc", "acct") != nil || TestResultFor("svc", "acct") != nil {
+		t.Fatal("ipc del left labels/tests tombstones")
+	}
+}
+
+func TestMCPDeleteClearsItemMeta(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	writeAgentPolicy(t, cfgDir, "open", false)
+	srv, _, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+	if _, err := TestSecret("svc", "acct", "cli"); err != nil {
+		t.Fatal(err)
+	}
+
+	isErr, _ := mcpIsError(t, mcpCall("omaseal_delete", map[string]any{"service": "svc", "account": "acct"}))
+	if isErr {
+		t.Fatal("omaseal_delete failed")
+	}
+	if LabelFor("svc", "acct") != nil || TestResultFor("svc", "acct") != nil {
+		t.Fatal("omaseal_delete left labels/tests tombstones")
+	}
+}
+
 // KTD4 waiver: an unlisted item falls back to ASK, but a single test
 // proceeds — the store lock already gates the key read.
 func TestIPCTestFallbackAskProceeds(t *testing.T) {

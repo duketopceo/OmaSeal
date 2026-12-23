@@ -513,6 +513,10 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 			WriteLog("mcp set %s/%s: flag clear failed: %v", service, account, err)
 			r.Content = append(r.Content, map[string]any{"type": "text", "text": fmt.Sprintf("warning: value stored but rotation flag still set: %v", err)})
 		}
+		// The new value invalidates any cached verdict, same as `set`.
+		if err := clearTestResult(service, account); err != nil {
+			WriteLog("mcp set %s/%s: test clear failed: %v", service, account, err)
+		}
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": "ok"})
 
 	case "omaseal_ask_save":
@@ -557,6 +561,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err := storeDelete(service, account); err != nil {
 			return toolErrorResp(req, err)
 		}
+		clearItemMeta(service, account)
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": "ok"})
 
 	case "omaseal_list":

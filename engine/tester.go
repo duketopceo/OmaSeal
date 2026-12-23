@@ -614,11 +614,11 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 	res.ReasonClass = reason
 	res.KeyExpiry = expiry
 	if backoff > 0 {
+		if max := time.Duration(maxRetryAfterMS) * time.Millisecond; backoff > max {
+			backoff = max
+		}
 		noteProviderBackoff(provider, backoff)
 		res.RetryAfterMS = backoff.Milliseconds()
-		if res.RetryAfterMS > maxRetryAfterMS {
-			res.RetryAfterMS = maxRetryAfterMS
-		}
 	}
 	persistTestResult(service, account, res)
 	return res, nil
