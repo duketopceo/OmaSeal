@@ -604,7 +604,9 @@ func TestIPCListSuppressesDenyVerdicts(t *testing.T) {
 	cfgDir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", cfgDir)
 	stubSidecars(t)
-	writeManifest(t, cfgDir, "DENY bank/*\n")
+	// ALLOW keeps api/key out of the KTD4b ASK-suppression path so its
+	// verdict survives list enrichment without an agent session.
+	writeManifest(t, cfgDir, "DENY bank/*\nALLOW api/*\n")
 	if err := saveTestResult("bank", "root", TestResult{
 		Verdict:  verdictValid,
 		Provider: "openrouter",
