@@ -1,0 +1,567 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/zalando/go-keyring"
+)
+
+// tester.go — `omaseal test` core: a verdict-only health check that reads a
+// stored key in-process and validates it against a pinned provider endpoint.
+// The secret flows store → Authorization header → provider and nowhere
+// else; every result field is metadata.
+//
+// KTD2: this file introduces the engine's first outbound HTTP. The client
+// posture is hardened — no ambient proxy env, no redirect follows, TLS
+// verification at defaults — and the registry is a pinned built-in map so a
+// caller can never steer a key at an arbitrary URL.
+
+// TestResult is the verdict-only result of testing one stored key against
+// its provider. It carries no key material and no provider response body.
+type TestResult struct {
+	// Verdict is valid | invalid | could_not_test.
+	Verdict string `json:"verdict"`
+	// ReasonClass is the machine-readable failure/verdict class.
+	ReasonClass string `json:"reason_class,omitempty"`
+	Provider    string `json:"provider,omitempty"`
+	// RetryAfterMS is the provider's retry hint, capped at maxRetryAfterMS.
+	RetryAfterMS int64      `json:"retry_after_ms,omitempty"`
+	TestedAt     time.Time  `json:"tested_at"`
+	KeyExpiry    *time.Time `json:"key_expiry,omitempty"`
+	// Flagged marks [ROTATE]-flagged items — they still test.
+	Flagged bool `json:"flagged,omitempty"`
+	// Cached marks a verdict served from tests.json inside the freshness TTL.
+	Cached bool `json:"cached,omitempty"`
+}
+
+// Verdicts — only provider auth rejection means invalid; everything else is
+// could_not_test so a flaky endpoint cannot mass-flag good keys.
+const (
+	verdictValid        = "valid"
+	verdictInvalid      = "invalid"
+	verdictCouldNotTest = "could_not_test"
+)
+
+// Reason classes — a fixed enum; provider text never formats into these.
+const (
+	reasonAuthRejected        = "auth_rejected"
+	reasonDisabled            = "disabled"
+	reasonExpired             = "expired"
+	reasonNetworkUnreachable  = "network_unreachable"
+	reasonRateLimited         = "rate_limited"
+	reasonProviderError       = "provider_error"
+	reasonProviderUnsupported = "provider_unsupported"
+	reasonFormatMismatch      = "format_mismatch"
+	reasonItemMissing         = "item_missing"
+	reasonTimeout             = "timeout"
+)
+
+// testFreshnessTTL is how long a persisted verdict is trusted before a
+// re-test egresses again (KTD4b) — looping single tests is bounded by
+// pacing, and repeat calls inside the TTL reuse the stored verdict.
+const testFreshnessTTL = 5 * time.Minute
+
+// maxRetryAfterMS caps provider-supplied Retry-After hints so a hostile or
+// buggy endpoint cannot write absurd retry hints into tests.json.
+const maxRetryAfterMS = int64(5 * 60 * 1000)
+
+// providerMinInterval is the per-provider pacing floor shared by single and
+// bulk test paths (KTD4a) — a looped omaseal_test cannot outpace test-all.
+const providerMinInterval = time.Second
+
+// providerBodyLimit caps error-body reads. Bodies are parsed into typed
+// structs only and never stored verbatim — they can echo request headers,
+// including the key.
+const providerBodyLimit = 1024
+
+// githubExpiryBugWindow is how close to now a reported token expiry must be
+// to ignore it — github-authentication-token-expiration returns ~now for
+// fine-grained PATs (known provider bug).
+const githubExpiryBugWindow = 5 * time.Minute
+
+// providerValidator is one pinned registry entry: endpoint, auth shape,
+// key-prefix allowlist, and verdict predicate.
+type providerValidator struct {
+	name     string
+	endpoint string // pinned check URL — never caller-supplied
+	// endpointGlobal is Cloudflare's global-key form URL; unused elsewhere.
+	endpointGlobal string
+	// prefixes is the key-prefix allowlist checked BEFORE any egress — a
+	// mislabeled provider must not steer a live key into another provider's
+	// auth-failure logs.
+	prefixes []string
+	// prefixExempt reports whether the item's labels exempt the value from
+	// the allowlist (cf_auth=global: real global keys are unprefixed hex;
+	// the label routes the auth form, never the value prefix).
+	prefixExempt func(*ItemLabels) bool
+	// build constructs the authenticated request for the item.
+	build func(v *providerValidator, key string, lbl *ItemLabels, account string) (*http.Request, error)
+	// classify maps a provider response to verdict/reason; an empty verdict
+	// falls through to the generic status-class table.
+	classify func(resp *http.Response, body []byte, lbl *ItemLabels) (verdict, reason string, keyExpiry *time.Time)
+}
+
+// providerRegistry is the pinned provider table (KTD3). Validators key off
+// the provider label only — never free-text URLs.
+var providerRegistry = map[string]*providerValidator{
+	"openrouter": {
+		name:     "openrouter",
+		endpoint: "https://openrouter.ai/api/v1/key",
+		prefixes: []string{"sk-or-"},
+		build:    bearerRequest,
+		classify: classifyOpenRouter,
+	},
+	"groq": {
+		name:     "groq",
+		endpoint: "https://api.groq.com/openai/v1/models",
+		prefixes: []string{"gsk_"},
+		build:    bearerRequest,
+		classify: classifyGroq,
+	},
+	"github": {
+		name:     "github",
+		endpoint: "https://api.github.com/rate_limit",
+		prefixes: []string{"ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_"},
+		build:    githubRequest,
+		classify: classifyGitHub,
+	},
+	"cloudflare": {
+		name:           "cloudflare",
+		endpoint:       "https://api.cloudflare.com/client/v4/user/tokens/verify",
+		endpointGlobal: "https://api.cloudflare.com/client/v4/user",
+		prefixes:       []string{"cfk_", "cfat_", "cfut_"},
+		prefixExempt:   func(l *ItemLabels) bool { return cfAuthForm(l) == "global" },
+		build:          cloudflareRequest,
+		classify:       classifyCloudflare,
+	},
+}
+
+// cfAuthForm routes the Cloudflare auth form on the explicit cf_auth label:
+// "global" → X-Auth-Email/X-Auth-Key against /user; anything else → the
+// Bearer verify endpoint. The value prefix NEVER steers this.
+func cfAuthForm(l *ItemLabels) string {
+	if l.Attr("cf_auth") == "global" {
+		return "global"
+	}
+	return "token"
+}
+
+// testRequestTimeout mirrors keyringOpTimeout's discipline — a no-prompt
+// network round-trip gets the short deadline, not the human-scale one.
+// It is a var so tests can shrink the timeout.
+var testRequestTimeout = keyringOpTimeout
+
+// newTestHTTPClient builds the only egress client in the engine, per KTD2:
+// Proxy is nil so ambient HTTPS_PROXY/HTTP_PROXY can never carry an
+// Authorization-bearing request through a hostile middlebox — OMASEAL_PROXY
+// is the only opt-in. Every redirect is refused (a same-host 3xx would
+// still forward the bearer); TLS verification stays at defaults.
+var newTestHTTPClient = func() *http.Client {
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+	if raw := os.Getenv("OMASEAL_PROXY"); raw != "" {
+		if u, err := url.Parse(raw); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			tr.Proxy = http.ProxyURL(u)
+		} else {
+			// Never log the URL itself — proxy URLs can carry credentials.
+			WriteLog("test: OMASEAL_PROXY ignored — not a valid http(s) URL")
+		}
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   testRequestTimeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse // refuse: surface the 3xx itself
+		},
+	}
+}
+
+// --- per-provider pacing clock (KTD4a) -------------------------------------
+//
+// paceClocks lives inside the tester and is shared by every caller: a looped
+// single test cannot outpace bulk. Each provider gets a minimum interval
+// plus 429 backoff honoring capped Retry-After.
+var (
+	paceMu     sync.Mutex
+	paceClocks = map[string]time.Time{} // provider → earliest allowed request
+)
+
+// paceProvider blocks until the provider's pacing slot opens, reserving the
+// following slot under the lock so concurrent callers serialize.
+func paceProvider(provider string) {
+	paceMu.Lock()
+	wait := time.Duration(0)
+	if next, ok := paceClocks[provider]; ok && next.After(time.Now()) {
+		wait = time.Until(next)
+	}
+	paceClocks[provider] = time.Now().Add(wait).Add(providerMinInterval)
+	paceMu.Unlock()
+	if wait > 0 {
+		time.Sleep(wait)
+	}
+}
+
+// noteProviderBackoff extends a provider's pacing clock after a 429, honoring
+// the capped Retry-After.
+func noteProviderBackoff(provider string, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	paceMu.Lock()
+	if next := time.Now().Add(d); next.After(paceClocks[provider]) {
+		paceClocks[provider] = next
+	}
+	paceMu.Unlock()
+}
+
+// --- request builders -------------------------------------------------------
+
+func bearerRequest(v *providerValidator, key string, _ *ItemLabels, _ string) (*http.Request, error) {
+	req, err := http.NewRequest(http.MethodGet, v.endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("User-Agent", "omaseal")
+	return req, nil
+}
+
+func githubRequest(v *providerValidator, key string, lbl *ItemLabels, account string) (*http.Request, error) {
+	req, err := bearerRequest(v, key, lbl, account)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	return req, nil
+}
+
+func cloudflareRequest(v *providerValidator, key string, lbl *ItemLabels, account string) (*http.Request, error) {
+	if cfAuthForm(lbl) != "global" {
+		return bearerRequest(v, key, lbl, account)
+	}
+	// Global-key form: X-Auth-Email + X-Auth-Key against /client/v4/user.
+	// Email comes from the cf_email label, falling back to the item's
+	// account field — sanitized before it enters a header.
+	req, err := http.NewRequest(http.MethodGet, v.endpointGlobal, nil)
+	if err != nil {
+		return nil, err
+	}
+	email := lbl.Attr("cf_email")
+	if email == "" {
+		email = account
+	}
+	req.Header.Set("X-Auth-Email", sanitizeField(email))
+	req.Header.Set("X-Auth-Key", key)
+	req.Header.Set("User-Agent", "omaseal")
+	return req, nil
+}
+
+// --- verdict classification ---------------------------------------------------
+
+func classifyOpenRouter(resp *http.Response, _ []byte, _ *ItemLabels) (string, string, *time.Time) {
+	switch resp.StatusCode {
+	case 200:
+		return verdictValid, "", nil
+	case 401:
+		return verdictInvalid, reasonAuthRejected, nil
+	}
+	return "", "", nil
+}
+
+func classifyGroq(resp *http.Response, _ []byte, _ *ItemLabels) (string, string, *time.Time) {
+	switch resp.StatusCode {
+	case 200:
+		return verdictValid, "", nil
+	case 401:
+		// 401 carries error.code=invalid_api_key — an auth rejection.
+		return verdictInvalid, reasonAuthRejected, nil
+	case 403:
+		// geo-block / org restriction — not an auth verdict.
+		return verdictCouldNotTest, reasonProviderError, nil
+	}
+	return "", "", nil
+}
+
+func classifyGitHub(resp *http.Response, _ []byte, _ *ItemLabels) (string, string, *time.Time) {
+	switch resp.StatusCode {
+	case 200:
+		return verdictValid, "", githubKeyExpiry(resp.Header)
+	case 401:
+		return verdictInvalid, reasonAuthRejected, nil
+	case 403, 429:
+		if resp.Header.Get("x-ratelimit-remaining") == "0" || resp.Header.Get("Retry-After") != "" {
+			return verdictCouldNotTest, reasonRateLimited, nil
+		}
+		return verdictCouldNotTest, reasonProviderError, nil
+	}
+	return "", "", nil
+}
+
+// githubKeyExpiry parses github-authentication-token-expiration into
+// KeyExpiry, distrusting values ≈ now (known provider bug for fine-grained
+// PATs, which echo the request time instead of a real expiry).
+func githubKeyExpiry(h http.Header) *time.Time {
+	raw := h.Get("github-authentication-token-expiration")
+	if raw == "" {
+		return nil
+	}
+	var t time.Time
+	var err error
+	for _, layout := range []string{"2006-01-02 15:04:05 MST", "2006-01-02 15:04:05 -0700", time.RFC3339} {
+		if t, err = time.Parse(layout, raw); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return nil
+	}
+	if t.Before(time.Now().Add(githubExpiryBugWindow)) {
+		return nil
+	}
+	return &t
+}
+
+func classifyCloudflare(resp *http.Response, body []byte, lbl *ItemLabels) (string, string, *time.Time) {
+	var payload struct {
+		Success bool `json:"success"`
+		Result  struct {
+			Status string `json:"status"`
+		} `json:"result"`
+	}
+	if cfAuthForm(lbl) == "global" {
+		// /client/v4/user: 200 means key+email authenticated.
+		if resp.StatusCode == 200 {
+			if json.Unmarshal(body, &payload) == nil && payload.Success {
+				return verdictValid, "", nil
+			}
+			return verdictCouldNotTest, reasonProviderError, nil
+		}
+		if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 {
+			return verdictInvalid, reasonAuthRejected, nil
+		}
+		return "", "", nil
+	}
+	// /user/tokens/verify: the token's own health endpoint — a 200 body
+	// carries the verdict inside success/result.status.
+	switch resp.StatusCode {
+	case 200:
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return verdictCouldNotTest, reasonProviderError, nil
+		}
+		// A disabled/expired token reports its status inside a
+		// success:false envelope — check the status before the envelope.
+		switch payload.Result.Status {
+		case "disabled":
+			return verdictInvalid, reasonDisabled, nil
+		case "expired":
+			return verdictInvalid, reasonExpired, nil
+		}
+		if !payload.Success {
+			return verdictInvalid, reasonAuthRejected, nil
+		}
+		if payload.Result.Status == "active" {
+			return verdictValid, "", nil
+		}
+		return verdictCouldNotTest, reasonProviderError, nil
+	case 400, 401, 403:
+		return verdictInvalid, reasonAuthRejected, nil
+	}
+	return "", "", nil
+}
+
+// classifyResponse layers the generic status classes under the provider
+// predicate: redirects are refused posture (could_not_test), 429 is always
+// rate_limited with a capped Retry-After, 5xx is provider_error, and any
+// status the provider does not claim degrades to provider_error.
+func classifyResponse(v *providerValidator, resp *http.Response, body []byte, lbl *ItemLabels) (verdict, reason string, expiry *time.Time, backoff time.Duration) {
+	switch {
+	case resp.StatusCode == 429:
+		return verdictCouldNotTest, reasonRateLimited, nil, parseRetryAfter(resp.Header)
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return verdictCouldNotTest, reasonProviderError, nil, 0
+	case resp.StatusCode >= 500:
+		return verdictCouldNotTest, reasonProviderError, nil, 0
+	}
+	verdict, reason, expiry = v.classify(resp, body, lbl)
+	if verdict == "" {
+		verdict, reason = verdictCouldNotTest, reasonProviderError
+	}
+	if reason == reasonRateLimited {
+		backoff = parseRetryAfter(resp.Header)
+	}
+	return verdict, reason, expiry, backoff
+}
+
+// parseRetryAfter reads Retry-After as seconds or an HTTP-date. The caller
+// applies the maxRetryAfterMS cap.
+func parseRetryAfter(h http.Header) time.Duration {
+	raw := strings.TrimSpace(h.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs < 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		return time.Until(t)
+	}
+	return 0
+}
+
+// classifyTransportError maps a failed request into network_unreachable or
+// timeout — never an auth verdict.
+func classifyTransportError(err error) (string, string) {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return verdictCouldNotTest, reasonTimeout
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return verdictCouldNotTest, reasonTimeout
+	}
+	return verdictCouldNotTest, reasonNetworkUnreachable
+}
+
+// persistTestResult writes the verdict to tests.json — Cached/Flagged are
+// live-call state and are stripped before persisting.
+func persistTestResult(service, account string, res TestResult) {
+	keep := res
+	keep.Cached = false
+	keep.Flagged = false
+	if err := saveTestResult(service, account, keep); err != nil {
+		WriteLog("test %s/%s: verdict persist failed: %v", service, account, err)
+	}
+}
+
+// TestSecret validates the stored key for service/account against the
+// provider named by its labels.json entry. It returns a verdict-only
+// TestResult — never key material, never provider bodies.
+//
+// Dispatch order: labels lookup (absent/unknown → provider_unsupported, no
+// egress) → tests.json freshness check (cached verdict, no egress) →
+// storeGet (not-found → item_missing) → prefix allowlist (format_mismatch,
+// no egress) → shared per-provider pacing → egress → classify → persist.
+// Lock errors map to code=locked / session_unreachable via
+// lockedOrUnreachable. The caller tag lands on the op=test audit line.
+func TestSecret(service, account, caller string) (res TestResult, err error) {
+	switch caller {
+	case "cli", "ipc", "mcp":
+	default:
+		caller = "cli"
+	}
+	// Audit the internal read as verification, not disclosure (KTD7) — only
+	// when a verdict is produced; refused attempts log no fake access.
+	defer func() {
+		if err == nil {
+			WriteLog("access %s/%s caller=%s op=test", service, account, caller)
+		}
+	}()
+
+	res.TestedAt = time.Now().UTC()
+	res.Flagged = RotationFlagFor(service, account) != nil
+
+	labels := LabelFor(service, account)
+	provider := ""
+	if labels != nil {
+		provider = labels.Provider
+	}
+	res.Provider = provider
+	v, ok := providerRegistry[provider]
+	if !ok {
+		res.Verdict = verdictCouldNotTest
+		res.ReasonClass = reasonProviderUnsupported
+		return res, nil
+	}
+
+	// Freshness check: a verdict inside the TTL is served cached — no egress.
+	if prev := TestResultFor(service, account); prev != nil && time.Since(prev.TestedAt) < testFreshnessTTL {
+		out := *prev
+		out.Cached = true
+		out.Flagged = res.Flagged
+		return out, nil
+	}
+
+	key, serr := storeGet(service, account)
+	if serr != nil {
+		if errors.Is(serr, keyring.ErrNotFound) || codeFromError(serr) == "not_found" {
+			res.Verdict = verdictCouldNotTest
+			res.ReasonClass = reasonItemMissing
+			persistTestResult(service, account, res)
+			return res, nil
+		}
+		if errors.Is(serr, errNativeLocked) {
+			return res, lockedOrUnreachable()
+		}
+		return res, serr
+	}
+
+	// Key-prefix allowlist BEFORE any egress.
+	if len(v.prefixes) > 0 && !(v.prefixExempt != nil && v.prefixExempt(labels)) {
+		matched := false
+		for _, p := range v.prefixes {
+			if strings.HasPrefix(key, p) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			res.Verdict = verdictCouldNotTest
+			res.ReasonClass = reasonFormatMismatch
+			persistTestResult(service, account, res)
+			return res, nil
+		}
+	}
+
+	paceProvider(provider)
+	req, err := v.build(v, key, labels, account)
+	if err != nil {
+		res.Verdict = verdictCouldNotTest
+		res.ReasonClass = reasonProviderError
+		return res, nil
+	}
+	resp, err := newTestHTTPClient().Do(req)
+	if err != nil {
+		res.Verdict, res.ReasonClass = classifyTransportError(err)
+		persistTestResult(service, account, res)
+		return res, nil
+	}
+	// Bodies are parsed into typed structs only — never stored verbatim;
+	// they can echo request headers including the key.
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, providerBodyLimit))
+	resp.Body.Close()
+
+	verdict, reason, expiry, backoff := classifyResponse(v, resp, body, labels)
+	res.Verdict = verdict
+	res.ReasonClass = reason
+	res.KeyExpiry = expiry
+	if backoff > 0 {
+		noteProviderBackoff(provider, backoff)
+		res.RetryAfterMS = backoff.Milliseconds()
+		if res.RetryAfterMS > maxRetryAfterMS {
+			res.RetryAfterMS = maxRetryAfterMS
+		}
+	}
+	persistTestResult(service, account, res)
+	return res, nil
+}
