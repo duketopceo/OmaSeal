@@ -869,6 +869,88 @@ func emitTestAllSummary(w io.Writer, s testAllSummary) {
 	fmt.Fprintln(w, string(b))
 }
 
+// enumerateTestable filters enriched items down to testable api-key rows:
+// labels.json type=api-key plus a registry-known provider, optionally
+// narrowed to providerFilter, with manifest-DENY items excluded entirely —
+// a bulk sweep must not even count a denied item's existence (R11). Output
+// is sorted by statKey for a deterministic run order. Shared by the CLI
+// bulk run and omaseal_test_all so the DENY exclusion is identical.
+func enumerateTestable(items []Item, m *Manifest, providerFilter string) []Item {
+	var cands []Item
+	for _, it := range items {
+		if it.Type != "api-key" {
+			continue
+		}
+		if _, ok := providerRegistry[it.Provider]; !ok {
+			continue
+		}
+		if providerFilter != "" && it.Provider != providerFilter {
+			continue
+		}
+		if manifestDenies(m, it.Service, it.Account) {
+			continue
+		}
+		cands = append(cands, it)
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		return statKey(cands[i].Service, cands[i].Account) < statKey(cands[j].Service, cands[j].Account)
+	})
+	return cands
+}
+
+// runTestBatch executes TestSecret over cands under the bounded semaphore
+// (testBulkConcurrency caps parallelism; the tester's shared paceProvider
+// clock does the real spacing). Per-item verdicts persist inside TestSecret
+// as they complete and are reported through onResult. A per-item error —
+// e.g. the unlock window lapsing mid-run — stops scheduling, arms
+// *interrupted, and lets in-flight workers finish (KTD5); the first error
+// is returned so callers can surface its code when nothing completed.
+// *interrupted may also be armed by the caller (e.g. SIGINT) to halt a run.
+func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResult func(Item, TestResult)) error {
+	type outcome struct {
+		it  Item
+		res TestResult
+	}
+	resCh := make(chan outcome, len(cands))
+	var wg sync.WaitGroup
+	// Channel-semaphore pool (keyring.go precedent): ~4 concurrent tests.
+	sem := make(chan struct{}, testBulkConcurrency)
+	var firstErr error
+	var errOnce sync.Once
+	for _, it := range cands {
+		wg.Add(1)
+		go func(it Item) {
+			defer wg.Done()
+			if interrupted.Load() {
+				return
+			}
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if interrupted.Load() {
+				return
+			}
+			res, err := TestSecret(it.Service, it.Account, caller)
+			if err != nil {
+				// Mid-run lock / unreachable session: stop scheduling, let
+				// in-flight work finish, report interrupted (KTD5).
+				WriteLog("test-all %s/%s caller=%s: %v", it.Service, it.Account, caller, err)
+				errOnce.Do(func() { firstErr = err })
+				interrupted.Store(true)
+				return
+			}
+			resCh <- outcome{it, res}
+		}(it)
+	}
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+	for out := range resCh {
+		onResult(out.it, out.res)
+	}
+	return firstErr
+}
+
 // runTestAll enumerates labeled, testable items (type=api-key + a known
 // provider), drops manifest-DENY items entirely, and tests the rest through
 // a bounded worker pool — per-item verdicts persist as they complete
@@ -895,25 +977,7 @@ func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int
 	if err != nil {
 		return fail(err)
 	}
-	var cands []Item
-	for _, it := range items {
-		if it.Type != "api-key" {
-			continue
-		}
-		if _, ok := providerRegistry[it.Provider]; !ok {
-			continue
-		}
-		if providerFilter != "" && it.Provider != providerFilter {
-			continue
-		}
-		if manifestDenies(m, it.Service, it.Account) {
-			continue
-		}
-		cands = append(cands, it)
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		return statKey(cands[i].Service, cands[i].Account) < statKey(cands[j].Service, cands[j].Account)
-	})
+	cands := enumerateTestable(items, m, providerFilter)
 	if limit > 0 && len(cands) > limit {
 		cands = cands[:limit]
 	}
@@ -931,16 +995,7 @@ func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int
 		return 0
 	}
 
-	type outcome struct {
-		it  Item
-		res TestResult
-	}
-	resCh := make(chan outcome, total)
 	var interrupted atomic.Bool
-	var wg sync.WaitGroup
-	// Channel-semaphore pool (keyring.go precedent): ~4 concurrent tests;
-	// paceProvider inside the tester spaces the actual egress.
-	sem := make(chan struct{}, testBulkConcurrency)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sig)
@@ -948,60 +1003,33 @@ func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int
 		<-sig
 		interrupted.Store(true)
 	}()
-	for _, it := range cands {
-		wg.Add(1)
-		go func(it Item) {
-			defer wg.Done()
-			if interrupted.Load() {
-				return
-			}
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if interrupted.Load() {
-				return
-			}
-			res, err := TestSecret(it.Service, it.Account, "cli")
-			if err != nil {
-				// Mid-run lock / unreachable session: stop scheduling, let
-				// in-flight work finish, report interrupted (KTD5).
-				WriteLog("test --all %s/%s: %v", it.Service, it.Account, err)
-				interrupted.Store(true)
-				return
-			}
-			resCh <- outcome{it, res}
-		}(it)
-	}
-	go func() {
-		wg.Wait()
-		close(resCh)
-	}()
 
 	counts := map[string]int{}
 	completed := 0
-	for out := range resCh {
+	runTestBatch(cands, "cli", &interrupted, func(it Item, res TestResult) {
 		completed++
-		counts[out.res.Verdict]++
+		counts[res.Verdict]++
 		if jsonOut {
 			b, _ := json.Marshal(testProgress{
 				Type:         "progress",
-				Service:      out.it.Service,
-				Account:      out.it.Account,
+				Service:      it.Service,
+				Account:      it.Account,
 				N:            completed,
 				Of:           total,
-				Verdict:      out.res.Verdict,
-				Provider:     out.res.Provider,
-				ReasonClass:  out.res.ReasonClass,
-				RetryAfterMS: out.res.RetryAfterMS,
-				TestedAt:     out.res.TestedAt,
-				KeyExpiry:    out.res.KeyExpiry,
-				Flagged:      out.res.Flagged,
-				Cached:       out.res.Cached,
+				Verdict:      res.Verdict,
+				Provider:     res.Provider,
+				ReasonClass:  res.ReasonClass,
+				RetryAfterMS: res.RetryAfterMS,
+				TestedAt:     res.TestedAt,
+				KeyExpiry:    res.KeyExpiry,
+				Flagged:      res.Flagged,
+				Cached:       res.Cached,
 			})
 			fmt.Fprintln(w, string(b))
 		} else {
-			fmt.Fprintf(w, "%d/%d %s\n", completed, total, formatVerdictLine(out.it.Service, out.it.Account, out.res))
+			fmt.Fprintf(w, "%d/%d %s\n", completed, total, formatVerdictLine(it.Service, it.Account, res))
 		}
-	}
+	})
 	wasInterrupted := interrupted.Load()
 	if jsonOut {
 		emitTestAllSummary(w, testAllSummary{
