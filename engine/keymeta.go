@@ -60,9 +60,11 @@ var (
 	testsFile  = func() (string, error) { return sidecarPath("tests.json") }
 )
 
-// loadSidecar reads a statKey-keyed JSON map. A missing file is an empty
-// map; a corrupt file is renamed to .bak and also returns empty.
-func loadSidecar[T any](path string, out *map[string]T) error {
+// loadSidecar reads a JSON-map sidecar. Corrupt input yields the empty map:
+// the documented policy is "treat corrupt as empty". Repair (the .bak move)
+// runs only under repair=true — callers holding the writer flock — so a
+// reader can never move aside a file a concurrent writer just repaired.
+func loadSidecar[T any](path string, out *map[string]T, repair bool) error {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -71,6 +73,10 @@ func loadSidecar[T any](path string, out *map[string]T) error {
 		return err
 	}
 	if err := json.Unmarshal(b, out); err != nil {
+		if !repair {
+			WriteLog("sidecar: corrupt %s ignored (reader)", filepath.Base(path))
+			return nil
+		}
 		bak := path + ".bak"
 		if rerr := os.Rename(path, bak); rerr != nil {
 			return fmt.Errorf("sidecar %s corrupt and .bak move failed: %w", path, rerr)
@@ -111,7 +117,7 @@ func updateSidecar[T any](filePath func() (string, error), mut func(map[string]T
 	}
 	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
 	m := map[string]T{}
-	if err := loadSidecar(path, &m); err != nil {
+	if err := loadSidecar(path, &m, true); err != nil {
 		return err
 	}
 	mut(m)
@@ -130,7 +136,7 @@ func loadLabels() (map[string]ItemLabels, error) {
 		return nil, err
 	}
 	m := map[string]ItemLabels{}
-	if err := loadSidecar(path, &m); err != nil {
+	if err := loadSidecar(path, &m, false); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -161,7 +167,7 @@ func loadTestResults() (map[string]TestResult, error) {
 		return nil, err
 	}
 	m := map[string]TestResult{}
-	if err := loadSidecar(path, &m); err != nil {
+	if err := loadSidecar(path, &m, false); err != nil {
 		return nil, err
 	}
 	return m, nil
@@ -185,6 +191,16 @@ func clearTestResult(service, account string) error {
 	return updateTestResults(func(m map[string]TestResult) {
 		delete(m, statKey(service, account))
 	})
+}
+
+// clearItemTestFields strips the cached-verdict fields from an Item — for
+// list surfaces that may show the name but not the verdict.
+func clearItemTestFields(it *Item) {
+	it.LastTestVerdict = ""
+	it.LastTestReason = ""
+	it.LastTestAt = nil
+	it.LastTestProvider = ""
+	it.LastTestKeyExpiry = nil
 }
 
 // TestResultFor returns the persisted verdict for one item, or nil.

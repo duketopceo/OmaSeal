@@ -954,6 +954,20 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 				if interrupted.Load() {
 					continue
 				}
+				// Policy is revalidated per item: DENY added after
+				// enumeration must stop not-yet-started work, and an
+				// unreadable manifest cannot prove the item is allowed.
+				m, merr := LoadManifest()
+				if merr != nil {
+					lerr := newError("manifest_error", "omaseal doctor",
+						fmt.Errorf("cannot load manifest: %w", merr))
+					errOnce.Do(func() { firstErr = lerr })
+					interrupted.Store(true)
+					continue
+				}
+				if manifestDenies(m, it.Service, it.Account) {
+					continue
+				}
 				res, err := testSecretMeta(it.Service, it.Account, caller, meta)
 				if err != nil {
 					// Mid-run lock / unreachable session: stop scheduling,

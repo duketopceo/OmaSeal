@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -160,8 +161,10 @@ func TestUpdateLabelsConcurrentWriters(t *testing.T) {
 	}
 }
 
-// A corrupt sidecar is moved aside to .bak and read as empty — a bad file
-// must not break listing or later writes.
+// A corrupt sidecar reads as empty — a bad file must not break listing or
+// later writes. Readers (repair=false) leave the file untouched so a
+// concurrent writer holding the flock is never raced; the repair move to
+// .bak runs only inside updateSidecar under the writer flock.
 func TestCorruptSidecarMovedAside(t *testing.T) {
 	labelsP, testsP := stubSidecars(t)
 	if err := os.WriteFile(labelsP, []byte("{not json"), 0o600); err != nil {
@@ -174,18 +177,37 @@ func TestCorruptSidecarMovedAside(t *testing.T) {
 	if err != nil || len(labels) != 0 {
 		t.Fatalf("corrupt labels.json: labels=%v err=%v", labels, err)
 	}
-	if _, err := os.Stat(labelsP + ".bak"); err != nil {
-		t.Fatalf("corrupt labels.json not moved to .bak: %v", err)
+	if _, err := os.Stat(labelsP + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reader must not repair: .bak stat err=%v", err)
 	}
 	results, err := loadTestResults()
 	if err != nil || len(results) != 0 {
 		t.Fatalf("corrupt tests.json: results=%v err=%v", results, err)
 	}
-	if _, err := os.Stat(testsP + ".bak"); err != nil {
-		t.Fatalf("corrupt tests.json not moved to .bak: %v", err)
+	if _, err := os.Stat(testsP + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("reader must not repair: .bak stat err=%v", err)
 	}
-	// List still works through enrichment — no fields, no error.
-	items := EnrichItemsWithLabels([]Item{{Service: "svc", Account: "acct"}})
+	// The writer path repairs under the flock: first write moves the
+	// corrupt file aside and stores fresh data.
+	if err := updateLabels(func(m map[string]ItemLabels) {
+		m[statKey("svc", "acct")] = ItemLabels{Type: "api-key"}
+	}); err != nil {
+		t.Fatalf("writer repair: %v", err)
+	}
+	if _, err := os.Stat(labelsP + ".bak"); err != nil {
+		t.Fatalf("writer did not move corrupt labels.json to .bak: %v", err)
+	}
+	if err := updateTestResults(func(m map[string]TestResult) {
+		m[statKey("svc", "acct")] = TestResult{Verdict: verdictValid}
+	}); err != nil {
+		t.Fatalf("writer repair: %v", err)
+	}
+	if _, err := os.Stat(testsP + ".bak"); err != nil {
+		t.Fatalf("writer did not move corrupt tests.json to .bak: %v", err)
+	}
+	// List still works through enrichment for unlabeled items — no fields,
+	// no error.
+	items := EnrichItemsWithLabels([]Item{{Service: "other", Account: "acct"}})
 	items = EnrichItemsWithTestResults(items)
 	if items[0].Type != "" || items[0].LastTestVerdict != "" {
 		t.Fatalf("corrupt sidecar leaked fields: %+v", items[0])

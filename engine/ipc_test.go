@@ -546,3 +546,105 @@ func (slowReader) Read([]byte) (int, error) {
 	time.Sleep(time.Hour)
 	return 0, nil
 }
+
+// The DENY recheck runs per item inside runTestBatch, not just at
+// enumeration: a candidate list snapshotted before a DENY was added must
+// not egress on the now-denied item. The denied row is skipped silently —
+// the sweep reports only what it tested.
+func TestRunTestBatchRechecksManifestDeny(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	stubSidecars(t)
+	writeManifest(t, cfgDir, "DENY bank/*\n")
+	n := countEgress(t)
+	srv, _, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	// countEgress wraps the client but the counting transport isn't the
+	// server's — hit the counter only for denials via a second server.
+	if err := ms.set("bank", "root", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ms.set("api", "key", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "bank", "root", ItemLabels{Type: "api-key", Provider: "openrouter"})
+	labelItem(t, "api", "key", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	cands := []Item{
+		{Service: "bank", Account: "root", Type: "api-key", Provider: "openrouter"},
+		{Service: "api", Account: "key", Type: "api-key", Provider: "openrouter"},
+	}
+	var interrupted atomic.Bool
+	var seen []string
+	err := runTestBatch(cands, "test", &interrupted, func(it Item, r TestResult) {
+		seen = append(seen, it.Service+"/"+it.Account)
+	})
+	if err != nil {
+		t.Fatalf("runTestBatch: %v", err)
+	}
+	if len(seen) != 1 || seen[0] != "api/key" {
+		t.Fatalf("denied candidate produced a result: %v", seen)
+	}
+	if atomic.LoadInt64(n) != 1 {
+		t.Fatalf("expected exactly 1 egress (allowed item only), got %d", atomic.LoadInt64(n))
+	}
+	if r := TestResultFor("bank", "root"); r != nil {
+		t.Fatalf("denied item persisted a verdict: %+v", r)
+	}
+}
+
+// IPC list keeps DENY rows — names are trusted-channel metadata — but must
+// strip last_test_* for denied items, matching what `ipc test` refuses to
+// compute and `omaseal_list` withholds. A persisted verdict would leak
+// existence/validity past the DENY gate.
+func TestIPCListSuppressesDenyVerdicts(t *testing.T) {
+	mockKeyring(t)
+	cfgDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	stubSidecars(t)
+	writeManifest(t, cfgDir, "DENY bank/*\n")
+	if err := saveTestResult("bank", "root", TestResult{
+		Verdict:  verdictValid,
+		Provider: "openrouter",
+		TestedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveTestResult("api", "key", TestResult{
+		Verdict:  verdictValid,
+		Provider: "openrouter",
+		TestedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	old := currentStore
+	currentStore = &cliFakeStore{list: []Item{
+		{Service: "bank", Account: "root"},
+		{Service: "api", Account: "key"},
+	}}
+	t.Cleanup(func() { currentStore = old })
+
+	resp, code := ipcDispatch("list", `{}`, nil)
+	if code != 0 || len(resp.Items) != 2 {
+		t.Fatalf("list: code=%d items=%v", code, resp.Items)
+	}
+	var bank, api *Item
+	for i := range resp.Items {
+		if resp.Items[i].Service == "bank" {
+			bank = &resp.Items[i]
+		} else {
+			api = &resp.Items[i]
+		}
+	}
+	if bank == nil || api == nil {
+		t.Fatalf("rows missing: %v", resp.Items)
+	}
+	if bank.LastTestVerdict != "" || bank.LastTestAt != nil || bank.LastTestProvider != "" {
+		t.Fatalf("DENY item leaked verdict fields: %+v", bank)
+	}
+	if api.LastTestVerdict != verdictValid || api.LastTestAt == nil {
+		t.Fatalf("allowed item lost its verdict: %+v", api)
+	}
+}

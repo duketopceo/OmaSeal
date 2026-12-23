@@ -177,6 +177,22 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 		if err != nil {
 			return fail(err, helpFromError(err))
 		}
+		// Names are trusted-channel metadata, but a persisted verdict
+		// leaks existence/validity — the same thing the DENY gate on
+		// `test` withholds — so DENY items keep the row minus last_test_*.
+		// An unreadable manifest cannot prove any item is allowed: fail
+		// closed and strip the fields for all rows.
+		if m, merr := LoadManifest(); merr != nil {
+			for i := range items {
+				clearItemTestFields(&items[i])
+			}
+		} else if m != nil {
+			for i := range items {
+				if manifestDenies(m, items[i].Service, items[i].Account) {
+					clearItemTestFields(&items[i])
+				}
+			}
+		}
 		resp.Items = items
 
 	case "stats", "analytics":
