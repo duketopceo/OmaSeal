@@ -13,8 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/zalando/go-keyring"
 )
 
 // tester.go — `omaseal test` core: a verdict-only health check that reads a
@@ -93,7 +91,6 @@ const githubExpiryBugWindow = 5 * time.Minute
 // providerValidator is one pinned registry entry: endpoint, auth shape,
 // key-prefix allowlist, and verdict predicate.
 type providerValidator struct {
-	name     string
 	endpoint string // pinned check URL — never caller-supplied
 	// endpointGlobal is Cloudflare's global-key form URL; unused elsewhere.
 	endpointGlobal string
@@ -116,45 +113,46 @@ type providerValidator struct {
 // the provider label only — never free-text URLs.
 var providerRegistry = map[string]*providerValidator{
 	"openrouter": {
-		name:     "openrouter",
 		endpoint: "https://openrouter.ai/api/v1/key",
 		prefixes: []string{"sk-or-"},
 		build:    bearerRequest,
 		classify: classifyOpenRouter,
 	},
 	"groq": {
-		name:     "groq",
 		endpoint: "https://api.groq.com/openai/v1/models",
 		prefixes: []string{"gsk_"},
 		build:    bearerRequest,
 		classify: classifyGroq,
 	},
 	"github": {
-		name:     "github",
 		endpoint: "https://api.github.com/rate_limit",
 		prefixes: []string{"ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_"},
 		build:    githubRequest,
 		classify: classifyGitHub,
 	},
 	"cloudflare": {
-		name:           "cloudflare",
 		endpoint:       "https://api.cloudflare.com/client/v4/user/tokens/verify",
 		endpointGlobal: "https://api.cloudflare.com/client/v4/user",
 		prefixes:       []string{"cfk_", "cfat_", "cfut_"},
-		prefixExempt:   func(l *ItemLabels) bool { return cfAuthForm(l) == "global" },
+		prefixExempt:   func(l *ItemLabels) bool { return cfAuthForm(l) == cfAuthGlobal },
 		build:          cloudflareRequest,
 		classify:       classifyCloudflare,
 	},
 }
 
 // cfAuthForm routes the Cloudflare auth form on the explicit cf_auth label:
-// "global" → X-Auth-Email/X-Auth-Key against /user; anything else → the
-// Bearer verify endpoint. The value prefix NEVER steers this.
+// cf_auth=global → X-Auth-Email/X-Auth-Key against /user; anything else →
+// the Bearer verify endpoint. The value prefix NEVER steers this.
+const (
+	cfAuthGlobal = "global"
+	cfAuthToken  = "token"
+)
+
 func cfAuthForm(l *ItemLabels) string {
-	if l.Attr("cf_auth") == "global" {
-		return "global"
+	if l.Attr("cf_auth") == cfAuthGlobal {
+		return cfAuthGlobal
 	}
-	return "token"
+	return cfAuthToken
 }
 
 // testRequestTimeout mirrors keyringOpTimeout's discipline — a no-prompt
@@ -192,6 +190,36 @@ var newTestHTTPClient = func() *http.Client {
 			return http.ErrUseLastResponse // refuse: surface the 3xx itself
 		},
 	}
+}
+
+// testHTTPClient returns the shared client — one Transport per process so a
+// bulk sweep reuses connections to the same provider host. resetTestClient
+// drops it; tests that swap newTestHTTPClient must reset first.
+var (
+	testClientOnce sync.Once
+	testClient     *http.Client
+)
+
+func testHTTPClient() *http.Client {
+	testClientOnce.Do(func() { testClient = newTestHTTPClient() })
+	return testClient
+}
+
+func resetTestClient() {
+	testClientOnce = sync.Once{}
+	testClient = nil
+}
+
+// matchesPrefix reports whether the stored value falls inside this
+// provider's key-prefix allowlist — shared by the pre-egress check in
+// TestSecret and the label --suggest proposer.
+func (v *providerValidator) matchesPrefix(key string) bool {
+	for _, p := range v.prefixes {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- per-provider pacing clock (KTD4a) -------------------------------------
@@ -255,7 +283,7 @@ func githubRequest(v *providerValidator, key string, lbl *ItemLabels, account st
 }
 
 func cloudflareRequest(v *providerValidator, key string, lbl *ItemLabels, account string) (*http.Request, error) {
-	if cfAuthForm(lbl) != "global" {
+	if cfAuthForm(lbl) != cfAuthGlobal {
 		return bearerRequest(v, key, lbl, account)
 	}
 	// Global-key form: X-Auth-Email + X-Auth-Key against /client/v4/user.
@@ -347,7 +375,7 @@ func classifyCloudflare(resp *http.Response, body []byte, lbl *ItemLabels) (stri
 			Status string `json:"status"`
 		} `json:"result"`
 	}
-	if cfAuthForm(lbl) == "global" {
+	if cfAuthForm(lbl) == cfAuthGlobal {
 		// /client/v4/user: 200 means key+email authenticated.
 		if resp.StatusCode == 200 {
 			if json.Unmarshal(body, &payload) == nil && payload.Success {
@@ -454,6 +482,22 @@ func persistTestResult(service, account string, res TestResult) {
 	}
 }
 
+// testMeta preloads the three sidecar maps for a bulk run — without it
+// every TestSecret call re-reads labels.json, tests.json, and flags.json.
+// Errors degrade to empty maps exactly like the per-item lookups do.
+type testMeta struct {
+	labels  map[string]ItemLabels
+	results map[string]TestResult
+	flags   map[string]RotationFlag
+}
+
+func loadTestMeta() *testMeta {
+	labels, _ := loadLabels()
+	results, _ := loadTestResults()
+	flags, _ := loadFlags()
+	return &testMeta{labels: labels, results: results, flags: flags}
+}
+
 // TestSecret validates the stored key for service/account against the
 // provider named by its labels.json entry. It returns a verdict-only
 // TestResult — never key material, never provider bodies.
@@ -465,6 +509,10 @@ func persistTestResult(service, account string, res TestResult) {
 // Lock errors map to code=locked / session_unreachable via
 // lockedOrUnreachable. The caller tag lands on the op=test audit line.
 func TestSecret(service, account, caller string) (res TestResult, err error) {
+	return testSecretMeta(service, account, caller, nil)
+}
+
+func testSecretMeta(service, account, caller string, meta *testMeta) (res TestResult, err error) {
 	switch caller {
 	case "cli", "ipc", "mcp":
 	default:
@@ -479,9 +527,17 @@ func TestSecret(service, account, caller string) (res TestResult, err error) {
 	}()
 
 	res.TestedAt = time.Now().UTC()
-	res.Flagged = RotationFlagFor(service, account) != nil
-
-	labels := LabelFor(service, account)
+	var labels *ItemLabels
+	if meta != nil {
+		_, res.Flagged = meta.flags[statKey(service, account)]
+		if l, ok := meta.labels[statKey(service, account)]; ok {
+			l := l
+			labels = &l
+		}
+	} else {
+		res.Flagged = RotationFlagFor(service, account) != nil
+		labels = LabelFor(service, account)
+	}
 	provider := ""
 	if labels != nil {
 		provider = labels.Provider
@@ -495,7 +551,16 @@ func TestSecret(service, account, caller string) (res TestResult, err error) {
 	}
 
 	// Freshness check: a verdict inside the TTL is served cached — no egress.
-	if prev := TestResultFor(service, account); prev != nil && time.Since(prev.TestedAt) < testFreshnessTTL {
+	var prev *TestResult
+	if meta != nil {
+		if r, ok := meta.results[statKey(service, account)]; ok {
+			r := r
+			prev = &r
+		}
+	} else {
+		prev = TestResultFor(service, account)
+	}
+	if prev != nil && time.Since(prev.TestedAt) < testFreshnessTTL {
 		out := *prev
 		out.Cached = true
 		out.Flagged = res.Flagged
@@ -504,7 +569,7 @@ func TestSecret(service, account, caller string) (res TestResult, err error) {
 
 	key, serr := storeGet(service, account)
 	if serr != nil {
-		if errors.Is(serr, keyring.ErrNotFound) || codeFromError(serr) == "not_found" {
+		if isNotFound(serr) {
 			res.Verdict = verdictCouldNotTest
 			res.ReasonClass = reasonItemMissing
 			persistTestResult(service, account, res)
@@ -518,14 +583,7 @@ func TestSecret(service, account, caller string) (res TestResult, err error) {
 
 	// Key-prefix allowlist BEFORE any egress.
 	if len(v.prefixes) > 0 && !(v.prefixExempt != nil && v.prefixExempt(labels)) {
-		matched := false
-		for _, p := range v.prefixes {
-			if strings.HasPrefix(key, p) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
+		if !v.matchesPrefix(key) {
 			res.Verdict = verdictCouldNotTest
 			res.ReasonClass = reasonFormatMismatch
 			persistTestResult(service, account, res)
@@ -540,7 +598,7 @@ func TestSecret(service, account, caller string) (res TestResult, err error) {
 		res.ReasonClass = reasonProviderError
 		return res, nil
 	}
-	resp, err := newTestHTTPClient().Do(req)
+	resp, err := testHTTPClient().Do(req)
 	if err != nil {
 		res.Verdict, res.ReasonClass = classifyTransportError(err)
 		persistTestResult(service, account, res)

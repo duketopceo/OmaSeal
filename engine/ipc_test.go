@@ -255,7 +255,7 @@ func TestIPCTestVerdictFields(t *testing.T) {
 	if resp.Verdict != "valid" || resp.Provider != "openrouter" {
 		t.Fatalf("verdict fields: %+v", resp)
 	}
-	if resp.TestedAt == nil {
+	if resp.TestResult == nil || resp.TestedAt.IsZero() {
 		t.Fatal("TestedAt unset")
 	}
 	if resp.Secret != "" {
@@ -292,7 +292,7 @@ func TestIPCTestErrorNoSecretLeak(t *testing.T) {
 	if code != 1 || resp.Code != "locked" {
 		t.Fatalf("locked store: code=%d resp=%+v", code, resp)
 	}
-	if resp.Secret != "" || resp.Verdict != "" {
+	if resp.Secret != "" || resp.TestResult != nil {
 		t.Fatalf("failed test must not carry verdict/secret fields: %+v", resp)
 	}
 	if strings.Contains(resp.Error, key) || strings.Contains(resp.Help, key) {

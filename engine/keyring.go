@@ -397,7 +397,7 @@ func (ssStore) List(service string) ([]Item, error) {
 
 	// Concurrent fetch scrambles collection order; restore a stable one.
 	sort.Slice(items, func(i, j int) bool {
-		return statKey(items[i].Service, items[i].Account) < statKey(items[j].Service, items[j].Account)
+		return statKeyLess(items[i], items[j])
 	})
 	return items, nil
 }

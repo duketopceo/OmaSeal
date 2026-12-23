@@ -28,15 +28,9 @@ type ipcResponse struct {
 	Code   string           `json:"code,omitempty"`
 	Help   string           `json:"help,omitempty"`
 	// Verdict fields — populated by `test` only; metadata, never key
-	// material or provider response bodies (same shape as TestResult).
-	Verdict      string     `json:"verdict,omitempty"`
-	Provider     string     `json:"provider,omitempty"`
-	ReasonClass  string     `json:"reason_class,omitempty"`
-	RetryAfterMS int64      `json:"retry_after_ms,omitempty"`
-	TestedAt     *time.Time `json:"tested_at,omitempty"`
-	KeyExpiry    *time.Time `json:"key_expiry,omitempty"`
-	Cached       bool       `json:"cached,omitempty"`
-	Flagged      bool       `json:"flagged,omitempty"`
+	// material or provider response bodies. Flattened TestResult; nil on
+	// other verbs so nothing test-shaped serializes.
+	*TestResult `json:",omitempty"`
 }
 
 // stdinIsTTY is the terminal-detection seam — tests stub it to drive both
@@ -231,14 +225,7 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 			return fail(err, helpFromError(err))
 		}
 		resp.OK = "ok"
-		resp.Verdict = res.Verdict
-		resp.Provider = res.Provider
-		resp.ReasonClass = res.ReasonClass
-		resp.RetryAfterMS = res.RetryAfterMS
-		resp.TestedAt = &res.TestedAt
-		resp.KeyExpiry = res.KeyExpiry
-		resp.Cached = res.Cached
-		resp.Flagged = res.Flagged
+		resp.TestResult = &res
 
 	default:
 		return failMsg("unknown method: "+method, "unknown_method",

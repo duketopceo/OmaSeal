@@ -35,26 +35,29 @@ func (l *ItemLabels) Attr(name string) string {
 	return l.Attrs[name]
 }
 
-func labelsPath() (string, error) {
-	dir, err := ensureLogDir()
-	if err != nil {
-		return "", err
+// setProvider writes the provider label and defaults the type to api-key
+// when unset — a provider is only meaningful for testable keys. Shared by
+// every label write path (label, set --provider, --suggest --apply).
+func (l *ItemLabels) setProvider(p string) {
+	l.Provider = p
+	if l.Type == "" {
+		l.Type = "api-key"
 	}
-	return filepath.Join(dir, "labels.json"), nil
 }
 
-func testsPath() (string, error) {
+// sidecarPath resolves a metadata sidecar beside flags.json.
+func sidecarPath(name string) (string, error) {
 	dir, err := ensureLogDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "tests.json"), nil
+	return filepath.Join(dir, name), nil
 }
 
 // Sidecar file seams for tests.
 var (
-	labelsFile = labelsPath
-	testsFile  = testsPath
+	labelsFile = func() (string, error) { return sidecarPath("labels.json") }
+	testsFile  = func() (string, error) { return sidecarPath("tests.json") }
 )
 
 // loadSidecar reads a statKey-keyed JSON map. A missing file is an empty
@@ -133,15 +136,6 @@ func loadLabels() (map[string]ItemLabels, error) {
 	return m, nil
 }
 
-// saveLabels replaces labels.json — prefer updateLabels for RMW writes.
-func saveLabels(labels map[string]ItemLabels) error {
-	path, err := labelsFile()
-	if err != nil {
-		return err
-	}
-	return saveSidecar(path, labels)
-}
-
 // updateLabels runs a flock'd load-modify-save on labels.json.
 func updateLabels(mut func(map[string]ItemLabels)) error {
 	return updateSidecar(labelsFile, mut)
@@ -171,15 +165,6 @@ func loadTestResults() (map[string]TestResult, error) {
 		return nil, err
 	}
 	return m, nil
-}
-
-// saveTestResults replaces tests.json — prefer updateTestResults for RMW.
-func saveTestResults(results map[string]TestResult) error {
-	path, err := testsFile()
-	if err != nil {
-		return err
-	}
-	return saveSidecar(path, results)
 }
 
 // updateTestResults runs a flock'd load-modify-save on tests.json.

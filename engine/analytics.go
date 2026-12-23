@@ -371,6 +371,11 @@ func askVerdictSuppressor() func(Item) bool {
 	}
 }
 
+// statKeyLess is the name-order tiebreaker shared by every item sort.
+func statKeyLess(a, b Item) bool {
+	return statKey(a.Service, a.Account) < statKey(b.Service, b.Account)
+}
+
 // SortItemsByUsage sorts secret items descending by their access count.
 // The QML panel mirrors this comparator for its "used" sort mode — keep
 // the two orderings in sync.

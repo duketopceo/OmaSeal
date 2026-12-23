@@ -32,6 +32,11 @@ Item {
   property var secretsModel: ListModel {}
   property var logModel: ListModel {}
 
+  // Lookup indexes — applyTestResult runs once per item during test-all,
+  // so a linear scan per call would be O(n²) over a ~1000-key run.
+  property var allByKey: ({})    // secretKey -> allSecrets record
+  property var rowByKey: ({})    // secretKey -> secretsModel row index
+
   function secretKey(service, account) {
     return service + "\u0001" + account
   }
@@ -64,6 +69,11 @@ Item {
     try {
       var d = JSON.parse(raw)
       model.allSecrets = d
+      var idx = {}
+      for (var i = 0; i < d.length; i++) {
+        idx[model.secretKey(d[i].service || "", d[i].account || "")] = d[i]
+      }
+      model.allByKey = idx
       model.rebuildModel()
     } catch (e) {
       model.noticeSet("Failed to parse secret list")
@@ -80,27 +90,22 @@ Item {
     var provider = res.provider || ""
     var reason = res.reason_class || ""
     var expiry = res.key_expiry || ""
-    for (var i = 0; i < model.allSecrets.length; i++) {
-      var it = model.allSecrets[i]
-      if ((it.service || "") === service && (it.account || "") === account) {
-        it.last_test_verdict = verdict
-        it.last_test_at = testedAt
-        it.last_test_provider = provider
-        it.last_test_reason = reason
-        it.last_test_key_expiry = expiry
-        break
-      }
+    var key = model.secretKey(service, account)
+    var it = model.allByKey[key]
+    if (it) {
+      it.last_test_verdict = verdict
+      it.last_test_at = testedAt
+      it.last_test_provider = provider
+      it.last_test_reason = reason
+      it.last_test_key_expiry = expiry
     }
-    for (var r = 0; r < secretsModel.count; r++) {
-      var row = secretsModel.get(r)
-      if (row.service === service && row.account === account) {
-        secretsModel.setProperty(r, "lastTestVerdict", verdict)
-        secretsModel.setProperty(r, "lastTestAt", testedAt)
-        secretsModel.setProperty(r, "lastTestProvider", provider)
-        secretsModel.setProperty(r, "lastTestReason", reason)
-        secretsModel.setProperty(r, "lastTestKeyExpiry", expiry)
-        break
-      }
+    var r = model.rowByKey[key]
+    if (r !== undefined) {
+      secretsModel.setProperty(r, "lastTestVerdict", verdict)
+      secretsModel.setProperty(r, "lastTestAt", testedAt)
+      secretsModel.setProperty(r, "lastTestProvider", provider)
+      secretsModel.setProperty(r, "lastTestReason", reason)
+      secretsModel.setProperty(r, "lastTestKeyExpiry", expiry)
     }
   }
 
@@ -208,6 +213,7 @@ Item {
     }
 
     var newIdx = -1
+    var rowIdx = {}
     secretsModel.clear()
     for (var r = 0; r < shown.length; r++) {
       var row = {
@@ -226,10 +232,13 @@ Item {
         lastTestKeyExpiry: shown[r].last_test_key_expiry || ""
       }
       secretsModel.append(row)
-      if (selKey !== "" && model.secretKey(row.service, row.account) === selKey) {
+      var rowKey = model.secretKey(row.service, row.account)
+      rowIdx[rowKey] = secretsModel.count - 1
+      if (selKey !== "" && rowKey === selKey) {
         newIdx = secretsModel.count - 1
       }
     }
+    model.rowByKey = rowIdx
     if (newIdx >= 0) {
       model.selectedIndex = newIdx
     } else if (model.selectedIndex >= secretsModel.count) {

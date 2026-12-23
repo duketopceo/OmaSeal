@@ -456,6 +456,25 @@ func providerNames() []string {
 	return names
 }
 
+// validateProviderName rejects a value outside the pinned registry —
+// callers print the error with their own prefix.
+func validateProviderName(name string) error {
+	if _, ok := providerRegistry[name]; !ok {
+		return fmt.Errorf("unknown provider %q — known providers: %s", name, strings.Join(providerNames(), ", "))
+	}
+	return nil
+}
+
+// unknownFlag returns the first flag-shaped leftover argument, or "".
+func unknownFlag(args []string) string {
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			return a
+		}
+	}
+	return ""
+}
+
 // parseLabelFlags pulls the label flags out of args. takeFlagValue treats a
 // bare trailing --flag as present-but-empty, which here means "needs a value"
 // rather than "clear the field".
@@ -468,16 +487,16 @@ func parseLabelFlags(args []string) (rest []string, lf labelFlags, err error) {
 		if lf.provVal == "" {
 			return nil, lf, fmt.Errorf("--provider needs a value — known providers: %s", strings.Join(providerNames(), ", "))
 		}
-		if _, known := providerRegistry[lf.provVal]; !known {
-			return nil, lf, fmt.Errorf("unknown provider %q — known providers: %s", lf.provVal, strings.Join(providerNames(), ", "))
+		if err := validateProviderName(lf.provVal); err != nil {
+			return nil, lf, err
 		}
 	}
 	if rest, lf.mailVal, lf.mailSet = takeFlagValue(rest, "--cf-email"); lf.mailSet && lf.mailVal == "" {
 		return nil, lf, errors.New("--cf-email needs a value")
 	}
 	if rest, lf.cfVal, lf.cfSet = takeFlagValue(rest, "--cf-auth"); lf.cfSet {
-		if lf.cfVal != "global" && lf.cfVal != "token" {
-			return nil, lf, fmt.Errorf("--cf-auth must be global or token, got %q", lf.cfVal)
+		if lf.cfVal != cfAuthGlobal && lf.cfVal != cfAuthToken {
+			return nil, lf, fmt.Errorf("--cf-auth must be %s or %s, got %q", cfAuthGlobal, cfAuthToken, lf.cfVal)
 		}
 	}
 	return rest, lf, nil
@@ -506,10 +525,7 @@ func applyLabelFlags(service, account string, lf labelFlags) error {
 			l.Type = lf.typeVal
 		}
 		if lf.provSet {
-			l.Provider = lf.provVal
-			if l.Type == "" {
-				l.Type = "api-key"
-			}
+			l.setProvider(lf.provVal)
 		}
 		if lf.mailSet || lf.cfSet {
 			if l.Attrs == nil {
@@ -572,12 +588,10 @@ func handleLabel() {
 		usage()
 		os.Exit(2)
 	}
-	for _, a := range rest {
-		if strings.HasPrefix(a, "-") {
-			fmt.Fprintln(os.Stderr, "error: unknown flag:", a)
-			usage()
-			os.Exit(2)
-		}
+	if bad := unknownFlag(rest); bad != "" {
+		fmt.Fprintln(os.Stderr, "error: unknown flag:", bad)
+		usage()
+		os.Exit(2)
 	}
 	switch {
 	case suggest:
@@ -671,6 +685,7 @@ func runLabelSuggest(apply bool, w io.Writer) int {
 	type proposal struct{ svc, acct, provider string }
 	var props []proposal
 	labeled, denied, unreadable := 0, 0, 0
+	names := providerNames()
 	for _, it := range items {
 		if it.Provider != "" {
 			labeled++
@@ -685,16 +700,9 @@ func runLabelSuggest(apply bool, w io.Writer) int {
 			unreadable++
 			continue
 		}
-		for _, name := range providerNames() {
-			matched := false
-			for _, p := range providerRegistry[name].prefixes {
-				if strings.HasPrefix(val, p) {
-					props = append(props, proposal{it.Service, it.Account, name})
-					matched = true
-					break
-				}
-			}
-			if matched {
+		for _, name := range names {
+			if providerRegistry[name].matchesPrefix(val) {
+				props = append(props, proposal{it.Service, it.Account, name})
 				break
 			}
 		}
@@ -707,10 +715,7 @@ func runLabelSuggest(apply bool, w io.Writer) int {
 			for _, p := range props {
 				k := statKey(p.svc, p.acct)
 				l := m[k]
-				if l.Type == "" {
-					l.Type = "api-key"
-				}
-				l.Provider = p.provider
+				l.setProvider(p.provider)
 				m[k] = l
 			}
 		}); err != nil {
@@ -746,22 +751,27 @@ func testExitCode(verdict string) int {
 	}
 }
 
+// testVerdictLine is the R14 verdict object plus the refusal fields a
+// caller needs to distinguish locked from unreachable.
+type testVerdictLine struct {
+	TestResult
+	Code  string `json:"code,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
 // testVerdictJSON emits exactly the R14 verdict object as one JSON line
 // ({verdict, provider, reason_class, retry_after_ms, tested_at, cached} plus
 // flagged/key_expiry when present) — the contract the panel's row action
 // parses. On a refusal or store error the line gains code/error so the
 // caller can still distinguish locked from unreachable.
 func testVerdictJSON(w io.Writer, res TestResult, err error) {
-	out := map[string]any{}
-	if b, merr := json.Marshal(res); merr == nil {
-		_ = json.Unmarshal(b, &out)
-	}
+	out := testVerdictLine{TestResult: res}
 	if err != nil {
-		if _, ok := out["verdict"]; !ok || out["verdict"] == "" {
-			out["verdict"] = verdictCouldNotTest
+		if out.Verdict == "" {
+			out.Verdict = verdictCouldNotTest
 		}
-		out["code"] = codeFromError(err)
-		out["error"] = err.Error()
+		out.Code = codeFromError(err)
+		out.Error = err.Error()
 	}
 	b, _ := json.Marshal(out)
 	fmt.Fprintln(w, string(b))
@@ -837,21 +847,15 @@ func runTestOne(w io.Writer, service, account string, jsonOut bool) int {
 // parallelism only.
 const testBulkConcurrency = 4
 
-// testProgress is one NDJSON progress line on `test --all --json`.
+// testProgress is one NDJSON progress line on `test --all --json`: the
+// counters plus the flattened verdict object.
 type testProgress struct {
-	Type         string     `json:"type"` // "progress"
-	Service      string     `json:"service"`
-	Account      string     `json:"account"`
-	N            int        `json:"n"`
-	Of           int        `json:"of"`
-	Verdict      string     `json:"verdict"`
-	Provider     string     `json:"provider,omitempty"`
-	ReasonClass  string     `json:"reason_class,omitempty"`
-	RetryAfterMS int64      `json:"retry_after_ms,omitempty"`
-	TestedAt     time.Time  `json:"tested_at"`
-	KeyExpiry    *time.Time `json:"key_expiry,omitempty"`
-	Flagged      bool       `json:"flagged,omitempty"`
-	Cached       bool       `json:"cached,omitempty"`
+	Type    string `json:"type"` // "progress"
+	Service string `json:"service"`
+	Account string `json:"account"`
+	N       int    `json:"n"`
+	Of      int    `json:"of"`
+	TestResult
 }
 
 // testAllSummary is the final NDJSON line on `test --all --json`
@@ -893,7 +897,7 @@ func enumerateTestable(items []Item, m *Manifest, providerFilter string) []Item 
 		cands = append(cands, it)
 	}
 	sort.Slice(cands, func(i, j int) bool {
-		return statKey(cands[i].Service, cands[i].Account) < statKey(cands[j].Service, cands[j].Account)
+		return statKeyLess(cands[i], cands[j])
 	})
 	return cands
 }
@@ -907,40 +911,55 @@ func enumerateTestable(items []Item, m *Manifest, providerFilter string) []Item 
 // is returned so callers can surface its code when nothing completed.
 // *interrupted may also be armed by the caller (e.g. SIGINT) to halt a run.
 func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResult func(Item, TestResult)) error {
+	if len(cands) == 0 {
+		return nil
+	}
 	type outcome struct {
 		it  Item
 		res TestResult
 	}
 	resCh := make(chan outcome, len(cands))
 	var wg sync.WaitGroup
-	// Channel-semaphore pool (keyring.go precedent): ~4 concurrent tests.
-	sem := make(chan struct{}, testBulkConcurrency)
+	workers := testBulkConcurrency
+	if len(cands) < workers {
+		workers = len(cands)
+	}
+	// One sidecar snapshot for the whole run — per-item TestSecret calls
+	// would re-read all three files for every key.
+	meta := loadTestMeta()
+	work := make(chan Item)
 	var firstErr error
 	var errOnce sync.Once
-	for _, it := range cands {
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		go func(it Item) {
+		go func() {
 			defer wg.Done()
-			if interrupted.Load() {
-				return
+			for it := range work {
+				if interrupted.Load() {
+					continue
+				}
+				res, err := testSecretMeta(it.Service, it.Account, caller, meta)
+				if err != nil {
+					// Mid-run lock / unreachable session: stop scheduling,
+					// let in-flight work finish, report interrupted (KTD5).
+					WriteLog("test-all %s/%s caller=%s: %v", it.Service, it.Account, caller, err)
+					errOnce.Do(func() { firstErr = err })
+					interrupted.Store(true)
+					continue
+				}
+				resCh <- outcome{it, res}
 			}
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if interrupted.Load() {
-				return
-			}
-			res, err := TestSecret(it.Service, it.Account, caller)
-			if err != nil {
-				// Mid-run lock / unreachable session: stop scheduling, let
-				// in-flight work finish, report interrupted (KTD5).
-				WriteLog("test-all %s/%s caller=%s: %v", it.Service, it.Account, caller, err)
-				errOnce.Do(func() { firstErr = err })
-				interrupted.Store(true)
-				return
-			}
-			resCh <- outcome{it, res}
-		}(it)
+		}()
 	}
+	go func() {
+		defer close(work)
+		for _, it := range cands {
+			if interrupted.Load() {
+				return
+			}
+			work <- it
+		}
+	}()
 	go func() {
 		wg.Wait()
 		close(resCh)
@@ -1292,7 +1311,11 @@ func itemLabelText(it Item) string {
 		parts = append(parts, "["+b+"]")
 	}
 	if it.LastTestVerdict != "" && it.LastTestAt != nil {
-		parts = append(parts, "["+verdictBadge(it.LastTestVerdict)+relAge(time.Since(*it.LastTestAt))+"]")
+		sep := ""
+		if !ui.Fancy(os.Stdout) {
+			sep = " " // glyphs abut the age; words need a space
+		}
+		parts = append(parts, "["+verdictBadge(it.LastTestVerdict)+sep+relAge(time.Since(*it.LastTestAt))+"]")
 	}
 	return strings.Join(parts, " ")
 }
@@ -1313,11 +1336,11 @@ func verdictBadge(verdict string) string {
 	}
 	switch verdict {
 	case verdictValid:
-		return "ok "
+		return "ok"
 	case verdictInvalid:
-		return "bad "
+		return "bad"
 	default:
-		return "? "
+		return "?"
 	}
 }
 

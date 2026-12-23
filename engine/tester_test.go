@@ -76,7 +76,8 @@ func countEgress(t *testing.T) *int64 {
 		})
 		return c
 	}
-	t.Cleanup(func() { newTestHTTPClient = old })
+	resetTestClient() // the swap must reach the memoized client
+	t.Cleanup(func() { newTestHTTPClient = old; resetTestClient() })
 	return &n
 }
 
@@ -295,7 +296,8 @@ func TestTestSecretTimeout(t *testing.T) {
 	resetTestPace(t)
 	old := testRequestTimeout
 	testRequestTimeout = 100 * time.Millisecond
-	t.Cleanup(func() { testRequestTimeout = old })
+	resetTestClient() // the memoized client bakes the timeout at build
+	t.Cleanup(func() { testRequestTimeout = old; resetTestClient() })
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(2 * time.Second)
