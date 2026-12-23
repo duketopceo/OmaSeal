@@ -241,6 +241,7 @@ func TestIPCIsManifestIndependent(t *testing.T) {
 func TestIPCTestVerdictFields(t *testing.T) {
 	ms := mockKeyring(t)
 	resetTestPace(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	srv, hits, _ := apiKeyServer(t, 200, `{"data":{}}`)
 	pointProvider(t, "openrouter", srv.URL)
 	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
@@ -278,6 +279,7 @@ func TestIPCTestVerdictFields(t *testing.T) {
 func TestIPCTestErrorNoSecretLeak(t *testing.T) {
 	ms := mockKeyring(t)
 	resetTestPace(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	const key = "sk-or-v1-ipcsecret"
 	if err := ms.set("svc", "acct", key); err != nil {
 		t.Fatal(err)
@@ -306,6 +308,7 @@ func TestIPCTestErrorNoSecretLeak(t *testing.T) {
 func TestIPCTestSessionUnreachableNotLocked(t *testing.T) {
 	mockKeyring(t)
 	resetTestPace(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	old := storeGet
 	storeGet = func(_, _ string) (string, error) { return "", errNativeLocked }
 	t.Cleanup(func() { storeGet = old })
@@ -323,6 +326,7 @@ func TestIPCTestSessionUnreachableNotLocked(t *testing.T) {
 func TestIPCTestProviderUnsupported(t *testing.T) {
 	ms := mockKeyring(t)
 	resetTestPace(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	n := countEgress(t)
 	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
 		t.Fatal(err)
@@ -491,6 +495,7 @@ func TestIPCTestFallbackAskProceeds(t *testing.T) {
 func TestIPCTestProviderBodyNeverLeaks(t *testing.T) {
 	ms := mockKeyring(t)
 	resetTestPace(t)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	const key = "sk-or-v1-reflected"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(500)

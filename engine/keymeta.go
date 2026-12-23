@@ -73,6 +73,9 @@ func loadSidecar[T any](path string, out *map[string]T, repair bool) error {
 		return err
 	}
 	if err := json.Unmarshal(b, out); err != nil {
+		// Unmarshal can populate the map before failing — discard the
+		// partial decode so callers see the documented empty map.
+		*out = map[string]T{}
 		if !repair {
 			WriteLog("sidecar: corrupt %s ignored (reader)", filepath.Base(path))
 			return nil
@@ -191,16 +194,6 @@ func clearTestResult(service, account string) error {
 	return updateTestResults(func(m map[string]TestResult) {
 		delete(m, statKey(service, account))
 	})
-}
-
-// clearItemTestFields strips the cached-verdict fields from an Item — for
-// list surfaces that may show the name but not the verdict.
-func clearItemTestFields(it *Item) {
-	it.LastTestVerdict = ""
-	it.LastTestReason = ""
-	it.LastTestAt = nil
-	it.LastTestProvider = ""
-	it.LastTestKeyExpiry = nil
 }
 
 // TestResultFor returns the persisted verdict for one item, or nil.

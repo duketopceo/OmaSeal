@@ -251,7 +251,10 @@ One note on `omaseal test`: it is the only OmaSeal feature that makes
 outbound network requests, and only when you run it. The labeled key is read
 in-process and sent once to that provider's pinned check endpoint (e.g.
 `openrouter.ai`, `api.github.com`); nothing else is transmitted and only the
-verdict is stored. The destination hostname is still TLS-visible as SNI, so
+verdict is stored. Cloudflare global-key tests are the one exception: they
+also send `X-Auth-Email`, taken from the `cf_email` label or the item's
+account field — account metadata leaves the machine in that header. The
+destination hostname is still TLS-visible as SNI, so
 your network can see *that* a provider was contacted — never the key itself.
 Ambient `HTTP_PROXY`/`HTTPS_PROXY` are ignored on purpose so a hostile
 middlebox cannot sit under an Authorization-bearing request; to route tests

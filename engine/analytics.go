@@ -362,12 +362,13 @@ func askVerdictSuppressor() func(Item) bool {
 		return func(Item) bool { return false }
 	}
 	p, _ := loadAgentPolicy()
-	if agentSessionActive(p) {
-		return func(Item) bool { return false }
-	}
+	sessionActive := agentSessionActive(p)
 	return func(it Item) bool {
 		pol, _ := m.CheckPolicy(it.Service, it.Account)
-		return pol == PolicyAsk
+		if pol == PolicyDeny {
+			return true
+		}
+		return pol == PolicyAsk && !sessionActive
 	}
 }
 

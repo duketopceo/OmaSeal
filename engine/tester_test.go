@@ -585,6 +585,9 @@ func TestTestSecretIgnoresEnvProxy(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
 	t.Setenv("https_proxy", "http://127.0.0.1:1")
+	// A developer's exported OMASEAL_PROXY is a valid opt-in — it must not
+	// break the default-transport assertion.
+	t.Setenv("OMASEAL_PROXY", "")
 	c := newTestHTTPClient()
 	tr, ok := c.Transport.(*http.Transport)
 	if !ok {

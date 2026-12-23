@@ -16,6 +16,17 @@ Source: `ce-code-review` run `20261223-114743-61743e01` on `feat/api-key-testing
 - P2 `engine/tester.go:563` — locked store returns cached verdict instead of `code=locked` → https://github.com/duketopceo/OmaSeal/issues/118
 - P2 `PanelJobs.qml:575` — bulk-test progress stomps shared notice, hiding delete-confirm/copy feedback → https://github.com/duketopceo/OmaSeal/issues/119
 
+### Filed — CodeRabbit review round (PR #120, 22 inline comments)
+
+Bounded items were applied in-tree (sidecar reader/writer repair split, per-item manifest revalidation in runTestBatch, DENY verdict suppression in askVerdictSuppressor, partial-decode discard, cf-auth label invalidation, `--` flag terminator, paceProvider backoff re-check, Retry-After overflow clamp, MCP set invalidation warning, panel global-key option, test isolation, README X-Auth-Email disclosure). The design-level findings below remain:
+
+- P2 `engine/keymeta.go` — `statKey` collides for names containing `/` → https://github.com/duketopceo/OmaSeal/issues/121
+- P2 `engine/tester.go` — verdict not bound to the credential version that produced it → https://github.com/duketopceo/OmaSeal/issues/122
+- P3 `engine/tester.go` — Cloudflare `success:false` envelope maps to `invalid` without auth-rejection evidence → https://github.com/duketopceo/OmaSeal/issues/123
+- P3 `PanelModel.qml` — stale list snapshot can overwrite newer test verdicts → https://github.com/duketopceo/OmaSeal/issues/124
+
+Duplicates of already-filed residuals (no new ticket): access-stats op=test classification → #111; access lines for non-reads → #117; cached verdict vs store lock → #118.
+
 ### Report-only (settled-conflict / advisory — not eligible for the apply path)
 
 - P1 `engine/tester.go:236` — pacing clock and freshness cache are process-local; concurrent `test --all` runs multiply per-provider egress. Stamped `settled_conflict` against **KTD4** (process-local pacing was a settled plan decision). Report-only; revisit if multi-writer pacing ever lands.

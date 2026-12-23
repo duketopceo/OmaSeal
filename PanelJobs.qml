@@ -337,7 +337,12 @@ Item {
     if (provider && provider !== "") {
       // The label rides the same `set` invocation so a stored key joins
       // bulk test enumeration immediately (KTD8 passthrough).
-      cmd = cmd.concat(["--type", "api-key", "--provider", provider])
+      cmd = cmd.concat(["--type", "api-key"])
+      if (provider === "cloudflare-global") {
+        cmd = cmd.concat(["--provider", "cloudflare", "--cf-auth", "global"])
+      } else {
+        cmd = cmd.concat(["--provider", provider])
+      }
     }
     proc.command = cmd
     proc.exited.connect(function(exitCode) {
@@ -474,7 +479,9 @@ Item {
   function spawnTest(service, account) {
     jobs.testTarget = {service: service, account: account}
     jobs.noticeSet("Testing " + service + "/" + account + "...")
-    testProc.command = ["omaseal", "test", service, account, "--json"]
+    // "--" keeps dash-prefixed names out of option parsing — a stored
+    // item literally named "--all" must not trigger bulk mode.
+    testProc.command = ["omaseal", "test", "--json", "--", service, account]
     jobs.testBegan = false
     testProc.running = true
   }

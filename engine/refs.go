@@ -117,6 +117,14 @@ func argCredentialsLoose(args []string) (service, account string, err error) {
 }
 
 func parseCredentialArgs(args []string, strict bool) (service, account string, err error) {
+	// A bare "--" ends flag parsing upstream; drop the marker so
+	// dash-prefixed names still count as positional credentials.
+	for i, a := range args {
+		if a == "--" {
+			args = append(args[:i:i], args[i+1:]...)
+			break
+		}
+	}
 	if len(args) == 1 && isOmaSealFamily(args[0]) {
 		service, account, err = parseRef(args[0], strict)
 		if err != nil {

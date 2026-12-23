@@ -516,6 +516,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		// The new value invalidates any cached verdict, same as `set`.
 		if err := clearTestResult(service, account); err != nil {
 			WriteLog("mcp set %s/%s: test clear failed: %v", service, account, err)
+			r.Content = append(r.Content, map[string]any{"type": "text", "text": fmt.Sprintf("warning: value stored but cached verdict may be stale: %v", err)})
 		}
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": "ok"})
 

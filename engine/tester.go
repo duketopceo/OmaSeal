@@ -235,15 +235,20 @@ var (
 // paceProvider blocks until the provider's pacing slot opens, reserving the
 // following slot under the lock so concurrent callers serialize.
 func paceProvider(provider string) {
-	paceMu.Lock()
-	wait := time.Duration(0)
-	if next, ok := paceClocks[provider]; ok && next.After(time.Now()) {
-		wait = time.Until(next)
-	}
-	paceClocks[provider] = time.Now().Add(wait).Add(providerMinInterval)
-	paceMu.Unlock()
-	if wait > 0 {
+	for {
+		paceMu.Lock()
+		next := paceClocks[provider]
+		if !next.After(time.Now()) {
+			// Claim the frontier slot: only the claim advances the clock.
+			paceClocks[provider] = time.Now().Add(providerMinInterval)
+			paceMu.Unlock()
+			return
+		}
+		wait := time.Until(next)
+		paceMu.Unlock()
 		time.Sleep(wait)
+		// A Retry-After landing while we slept pushes the clock further
+		// out — loop and re-wait instead of sending on the stale slot.
 	}
 }
 
@@ -450,7 +455,12 @@ func parseRetryAfter(h http.Header) time.Duration {
 		if secs < 0 {
 			return 0
 		}
-		return time.Duration(secs) * time.Second
+		// Clamp before converting — secs*second overflows Duration long
+		// before the caller's cap check could run.
+		if d := time.Duration(secs) * time.Second; d > 0 {
+			return d
+		}
+		return time.Duration(maxRetryAfterMS) * time.Millisecond
 	}
 	if t, err := http.ParseTime(raw); err == nil {
 		return time.Until(t)

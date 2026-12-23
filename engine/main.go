@@ -473,6 +473,9 @@ func validateProviderName(name string) error {
 // unknownFlag returns the first flag-shaped leftover argument, or "".
 func unknownFlag(args []string) string {
 	for _, a := range args {
+		if a == "--" {
+			break // everything after the terminator is positional
+		}
 		if strings.HasPrefix(a, "-") {
 			return a
 		}
@@ -547,9 +550,9 @@ func applyLabelFlags(service, account string, lf labelFlags) error {
 	}); err != nil {
 		return err
 	}
-	// A changed provider points `test` at a different endpoint — drop any
-	// verdict earned under the old one.
-	if lf.provSet {
+	// A changed provider or auth attribute points `test` at different
+	// request semantics — drop any verdict earned under the old form.
+	if lf.provSet || lf.cfSet || lf.mailSet {
 		if err := clearTestResult(service, account); err != nil {
 			WriteLog("label %s/%s: test clear failed: %v", service, account, err)
 		}
@@ -828,6 +831,9 @@ func formatVerdictLine(service, account string, res TestResult) string {
 func runTestOne(w io.Writer, service, account string, jsonOut bool) int {
 	m, err := loadManifestClosed()
 	if err != nil {
+		if jsonOut {
+			testVerdictJSON(w, TestResult{Verdict: verdictCouldNotTest, TestedAt: time.Now().UTC()}, err)
+		}
 		printError("testing: ", err)
 		return 2
 	}
@@ -940,8 +946,9 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 	if len(cands) < workers {
 		workers = len(cands)
 	}
-	// One sidecar snapshot for the whole run — per-item TestSecret calls
-	// would re-read all three files for every key.
+	// Labels and flags come from one snapshot for the whole run — verdicts
+	// are re-read per item below so a value write mid-run (which clears
+	// tests.json) can never be served a verdict for the old credential.
 	meta := loadTestMeta()
 	work := make(chan Item)
 	var firstErr error
@@ -968,7 +975,13 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 				if manifestDenies(m, it.Service, it.Account) {
 					continue
 				}
-				res, err := testSecretMeta(it.Service, it.Account, caller, meta)
+				itemMeta := meta
+				if fresh, ferr := loadTestResults(); ferr == nil {
+					cp := *meta
+					cp.results = fresh
+					itemMeta = &cp
+				}
+				res, err := testSecretMeta(it.Service, it.Account, caller, itemMeta)
 				if err != nil {
 					// Mid-run lock / unreachable session: stop scheduling,
 					// let in-flight work finish, report interrupted (KTD5).

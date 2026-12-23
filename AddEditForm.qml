@@ -84,7 +84,8 @@ Column {
       { value: "openrouter", label: "openrouter", description: "OpenRouter API key" },
       { value: "groq", label: "groq", description: "Groq API key" },
       { value: "github", label: "github", description: "GitHub token" },
-      { value: "cloudflare", label: "cloudflare", description: "Cloudflare API token or global key" }
+      { value: "cloudflare", label: "cloudflare", description: "Cloudflare API token (Bearer auth)" },
+      { value: "cloudflare-global", label: "cloudflare global key", description: "Cloudflare global key — sends account as X-Auth-Email" }
     ]
   }
 
