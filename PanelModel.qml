@@ -70,6 +70,40 @@ Item {
     }
   }
 
+  // A fresh verdict for one item — update the source record and the
+  // visible row so the badge moves without a full list refresh. `res` is
+  // the parsed verdict object from `omaseal test --json` (single result or
+  // a bulk progress line): verdict-only metadata, never the key.
+  function applyTestResult(service, account, res) {
+    var verdict = res.verdict || ""
+    var testedAt = res.tested_at || ""
+    var provider = res.provider || ""
+    var reason = res.reason_class || ""
+    var expiry = res.key_expiry || ""
+    for (var i = 0; i < model.allSecrets.length; i++) {
+      var it = model.allSecrets[i]
+      if ((it.service || "") === service && (it.account || "") === account) {
+        it.last_test_verdict = verdict
+        it.last_test_at = testedAt
+        it.last_test_provider = provider
+        it.last_test_reason = reason
+        it.last_test_key_expiry = expiry
+        break
+      }
+    }
+    for (var r = 0; r < secretsModel.count; r++) {
+      var row = secretsModel.get(r)
+      if (row.service === service && row.account === account) {
+        secretsModel.setProperty(r, "lastTestVerdict", verdict)
+        secretsModel.setProperty(r, "lastTestAt", testedAt)
+        secretsModel.setProperty(r, "lastTestProvider", provider)
+        secretsModel.setProperty(r, "lastTestReason", reason)
+        secretsModel.setProperty(r, "lastTestKeyExpiry", expiry)
+        break
+      }
+    }
+  }
+
   function applyLogs(raw) {
     try {
       var d = JSON.parse(raw)
@@ -182,7 +216,14 @@ Item {
         label: shown[r].label || "",
         hits: shown[r].access_count || 0,
         lastTs: shown[r].last_accessed || "",
-        owned: shown[r].owned !== false
+        owned: shown[r].owned !== false,
+        provider: shown[r].provider || "",
+        itemType: shown[r].type || "",
+        lastTestVerdict: shown[r].last_test_verdict || "",
+        lastTestReason: shown[r].last_test_reason || "",
+        lastTestAt: shown[r].last_test_at || "",
+        lastTestProvider: shown[r].last_test_provider || "",
+        lastTestKeyExpiry: shown[r].last_test_key_expiry || ""
       }
       secretsModel.append(row)
       if (selKey !== "" && model.secretKey(row.service, row.account) === selKey) {

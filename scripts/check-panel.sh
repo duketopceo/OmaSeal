@@ -39,7 +39,7 @@ grep -qF 'printf %s "$out" | wl-copy --sensitive' PanelJobs.qml || fail "wl-copy
 for decl in "property var secretsModel" "property var logModel" \
             "function applyList" "function applyLogs" "function rebuildModel" \
             "function secretKey" "function ago" "function cycleSort" \
-            "function sortLabel" "signal noticeSet"; do
+            "function applyTestResult" "function sortLabel" "signal noticeSet"; do
   grep -qF "$decl" PanelModel.qml || fail "PanelModel.qml is missing '$decl'"
 done
 for decl in "function clearPass" "function focusPass" "signal unlockRequested"; do
@@ -48,12 +48,15 @@ done
 for decl in "function copySecret" "function deleteSecret" "function saveSecret" \
             "function unlockAgent" "function refresh" "function refreshLog" \
             "function refreshAgentStatus" "function cancelArmedDelete" \
-            "property bool unlockRunning" "signal noticeSet" \
+            "function testSecret" "function testAll()" \
+            "property bool unlockRunning" "property bool testAllRunning" \
+            "signal noticeSet" \
             "signal dataChanged" "signal saved" "property var model" \
             "property var agentView"; do
   grep -qF "$decl" PanelJobs.qml || fail "PanelJobs.qml is missing '$decl'"
 done
 for decl in "signal copyRequested" "signal deleteRequested" "signal rowEntered" \
+            "signal testRequested" "signal testAllRequested" \
             "function submit" "function clear" "function dismiss"; do
   grep -qE "$decl" SecretsView.qml AddEditForm.qml || fail "view layer is missing '$decl'"
 done

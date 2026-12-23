@@ -244,6 +244,7 @@ Panel {
         else if (t === "a" || t === "A") root.isAdding = !root.isAdding
         else if (t === "e" || t === "E") root.expanded = !root.expanded
         else if (t === "s" || t === "S") secrets.cycleSort()
+        else if (t === "t" || t === "T") jobs.testAll()
         else if (t === "v" || t === "V") vaultDropdown.toggle()
         else if (t === "/" && searchField.visible) searchField.forceActiveFocus()
       }
@@ -416,8 +417,8 @@ Panel {
               visible: root.isAdding
               fg: root.fg
               accent: root.readableAccent
-              onSaveRequested: function(service, account, secret) {
-                jobs.saveSecret(service, account, secret)
+              onSaveRequested: function(service, account, secret, provider) {
+                jobs.saveSecret(service, account, secret, provider)
               }
               onDismissRequested: root.isAdding = false
             }
@@ -479,6 +480,7 @@ Panel {
               Layout.fillHeight: true
               store: secrets
               isAdding: root.isAdding
+              testingAll: jobs.testAllRunning
               fg: root.fg
               dim: root.dim
               readableAccent: root.readableAccent
@@ -487,6 +489,8 @@ Panel {
               onCopyRequested: function(service, account) { jobs.copySecret(service, account) }
               onDeleteRequested: function(service, account) { jobs.deleteSecret(service, account) }
               onRowEntered: function(service, account) { jobs.cancelArmedDelete(service, account) }
+              onTestRequested: function(service, account) { jobs.testSecret(service, account) }
+              onTestAllRequested: jobs.testAll()
             }
           }
         }
