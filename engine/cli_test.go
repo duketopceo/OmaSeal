@@ -51,6 +51,15 @@ func TestCommandTreeTranslatesToLegacyArgv(t *testing.T) {
 		{"delete a b", "del a b"},
 		{"rm --purge a b", "purge a b"},
 		{"del --purge a b", "purge a b"},
+		{"label svc acct", "label svc acct"},
+		{"label svc acct --type api-key --provider github --cf-email e@x --cf-auth global", "label svc acct --type api-key --provider github --cf-email e@x --cf-auth global"},
+		{"label svc acct --clear", "label svc acct --clear"},
+		{"label --suggest --apply", "label --suggest --apply"},
+		{"test svc acct", "test svc acct"},
+		{"test svc acct --json", "test svc acct --json"},
+		{"test --all --provider github --limit 3 --json", "test --all --provider github --limit 3 --json"},
+		{"set svc acct --provider github --type api-key", "set svc acct --provider github --type api-key"},
+		{"set --ask --provider github svc acct", "ask-save --provider github svc acct"},
 		{"ls", "list"},
 		{"ls --json", "list --json"},
 		{"ls --sort=used openrouter", "list --sort=used openrouter"},
@@ -204,13 +213,14 @@ func TestPreRevampNamesAreHidden(t *testing.T) {
 	// Roughly eight groups of everyday commands, not twenty-odd verbs.
 	// Rotation flags (flag/unflag) added two verbs after the revamp.
 	// Encrypted backup (backup) and multi-machine recipients each added one. (feat(engine): encrypted full-copy backup — export, restore, doctor check)
+	// API-key testing added two more (label, test).
 	var top int
 	for _, c := range root.Commands() {
 		if !c.Hidden && c.GroupID != "" {
 			top++
 		}
 	}
-	if top > 20 {
+	if top > 22 {
 		t.Errorf("%d visible top-level commands; the revamp promised a smaller surface", top)
 	}
 }

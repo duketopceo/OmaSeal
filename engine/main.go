@@ -7,9 +7,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"charm.land/fang/v2"
@@ -144,6 +149,10 @@ func runLegacy(argv []string) {
 		handleFlag()
 	case "unflag":
 		handleUnflag()
+	case "label":
+		handleLabel()
+	case "test":
+		handleTest()
 	case "list":
 		handleList()
 	case "stats", "analytics":
@@ -205,7 +214,13 @@ func runLegacy(argv []string) {
 }
 
 func handleSet() {
-	service, account, err := argCredentials(os.Args[2:])
+	rest, lf, lerr := parseLabelFlags(os.Args[2:])
+	if lerr != nil {
+		fmt.Fprintln(os.Stderr, "error:", lerr)
+		usage()
+		os.Exit(1)
+	}
+	service, account, err := argCredentials(rest)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		usage()
@@ -232,6 +247,18 @@ func handleSet() {
 	if err := UnflagRotation(service, account); err != nil {
 		WriteLog("set %s/%s: flag clear failed: %v", service, account, err)
 		fmt.Fprintf(os.Stderr, "warning: value stored but rotation flag still set: %v\n", err)
+	}
+	// Label passthrough (KTD8): --type/--provider/--cf-* write the item's
+	// labels.json entry after the value lands, so a stored key is testable
+	// in one invocation. Best-effort like the flag clear — the save stands.
+	if lf.any() {
+		if lerr := labelsWriteForbidden(); lerr != nil {
+			WriteLog("set %s/%s: label write refused: %v", service, account, lerr)
+			fmt.Fprintf(os.Stderr, "warning: value stored but label not written: %v\n", lerr)
+		} else if lerr := applyLabelFlags(service, account, lf); lerr != nil {
+			WriteLog("set %s/%s: label write failed: %v", service, account, lerr)
+			fmt.Fprintf(os.Stderr, "warning: value stored but label not written: %v\n", lerr)
+		}
 	}
 	WriteLog("set %s/%s", service, account)
 	ui.Done("ok", fmt.Sprintf("saved %s/%s", service, account))
@@ -394,6 +421,692 @@ func handleUnflag() {
 	fmt.Println("ok")
 }
 
+// ── API-key labels + `omaseal test` (KTD8) -----------------------------------
+//
+// Labels are statKey-keyed metadata in labels.json — they name the item's
+// type and provider so `test` knows which pinned endpoint to check. Verdicts
+// land in tests.json. Both files use the updateFlags flock'd RMW discipline;
+// the store itself is untouched by labeling.
+
+// labelFlags carries the parsed --type/--provider/--cf-* options shared by
+// `label`, `set` and `ask-save`.
+type labelFlags struct {
+	typeSet bool
+	typeVal string
+	provSet bool
+	provVal string
+	mailSet bool
+	mailVal string
+	cfSet   bool
+	cfVal   string
+}
+
+func (f labelFlags) any() bool {
+	return f.typeSet || f.provSet || f.mailSet || f.cfSet
+}
+
+// providerNames lists the pinned registry providers, sorted — for help and
+// error text.
+func providerNames() []string {
+	names := make([]string, 0, len(providerRegistry))
+	for n := range providerRegistry {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// parseLabelFlags pulls the label flags out of args. takeFlagValue treats a
+// bare trailing --flag as present-but-empty, which here means "needs a value"
+// rather than "clear the field".
+func parseLabelFlags(args []string) (rest []string, lf labelFlags, err error) {
+	rest = args
+	if rest, lf.typeVal, lf.typeSet = takeFlagValue(rest, "--type"); lf.typeSet && lf.typeVal == "" {
+		return nil, lf, errors.New("--type needs a value, e.g. --type api-key")
+	}
+	if rest, lf.provVal, lf.provSet = takeFlagValue(rest, "--provider"); lf.provSet {
+		if lf.provVal == "" {
+			return nil, lf, fmt.Errorf("--provider needs a value — known providers: %s", strings.Join(providerNames(), ", "))
+		}
+		if _, known := providerRegistry[lf.provVal]; !known {
+			return nil, lf, fmt.Errorf("unknown provider %q — known providers: %s", lf.provVal, strings.Join(providerNames(), ", "))
+		}
+	}
+	if rest, lf.mailVal, lf.mailSet = takeFlagValue(rest, "--cf-email"); lf.mailSet && lf.mailVal == "" {
+		return nil, lf, errors.New("--cf-email needs a value")
+	}
+	if rest, lf.cfVal, lf.cfSet = takeFlagValue(rest, "--cf-auth"); lf.cfSet {
+		if lf.cfVal != "global" && lf.cfVal != "token" {
+			return nil, lf, fmt.Errorf("--cf-auth must be global or token, got %q", lf.cfVal)
+		}
+	}
+	return rest, lf, nil
+}
+
+// labelsWriteForbidden refuses sidecar writes on a read-only replica — the
+// replica's store is a synced copy, and labels/tests.json are local metadata
+// that never travels back, so writes belong on the primary (replica_readonly).
+func labelsWriteForbidden() error {
+	if ns, ok := currentStore.(*nativeStore); ok && ns.replica {
+		return replicaError()
+	}
+	if replicaFromEnv() {
+		return replicaError()
+	}
+	return nil
+}
+
+// applyLabelFlags merges the given flags into the item's labels.json entry —
+// fields not passed keep their stored values. A provider implies type=api-key
+// when no type is stored yet: provider is only meaningful for testable keys.
+func applyLabelFlags(service, account string, lf labelFlags) error {
+	return updateLabels(func(m map[string]ItemLabels) {
+		l := m[statKey(service, account)]
+		if lf.typeSet {
+			l.Type = lf.typeVal
+		}
+		if lf.provSet {
+			l.Provider = lf.provVal
+			if l.Type == "" {
+				l.Type = "api-key"
+			}
+		}
+		if lf.mailSet || lf.cfSet {
+			if l.Attrs == nil {
+				l.Attrs = map[string]string{}
+			}
+			if lf.mailSet {
+				l.Attrs["cf_email"] = lf.mailVal
+			}
+			if lf.cfSet {
+				l.Attrs["cf_auth"] = lf.cfVal
+			}
+		}
+		m[statKey(service, account)] = l
+	})
+}
+
+// labelLine renders an item's label record for `label` print mode and
+// `--suggest` output — metadata only, never values.
+func labelLine(service, account string, l *ItemLabels) string {
+	if l == nil {
+		return fmt.Sprintf("%s/%s: no labels", sanitizeField(service), sanitizeField(account))
+	}
+	var parts []string
+	if l.Type != "" {
+		parts = append(parts, "type="+sanitizeField(l.Type))
+	}
+	if l.Provider != "" {
+		parts = append(parts, "provider="+sanitizeField(l.Provider))
+	}
+	attrs := make([]string, 0, len(l.Attrs))
+	for k := range l.Attrs {
+		attrs = append(attrs, k)
+	}
+	sort.Strings(attrs)
+	for _, k := range attrs {
+		parts = append(parts, k+"="+sanitizeField(l.Attrs[k]))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("%s/%s: no labels", sanitizeField(service), sanitizeField(account))
+	}
+	return fmt.Sprintf("%s/%s: %s", sanitizeField(service), sanitizeField(account), strings.Join(parts, " "))
+}
+
+// handleLabel implements `omaseal label`:
+//
+//	label <svc> <acct>                          print current labels
+//	label <svc> <acct> --type … --provider …    merge-write labels
+//	label <svc> <acct> --clear                  remove the entry
+//	label --suggest [--apply]                   propose providers by key prefix
+//
+// Usage errors exit 2; operational failures exit 1.
+func handleLabel() {
+	args := os.Args[2:]
+	args, suggest := takeFlag(args, "--suggest")
+	args, apply := takeFlag(args, "--apply")
+	args, clear := takeFlag(args, "--clear")
+	rest, lf, err := parseLabelFlags(args)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		usage()
+		os.Exit(2)
+	}
+	for _, a := range rest {
+		if strings.HasPrefix(a, "-") {
+			fmt.Fprintln(os.Stderr, "error: unknown flag:", a)
+			usage()
+			os.Exit(2)
+		}
+	}
+	switch {
+	case suggest:
+		if len(rest) != 0 {
+			fmt.Fprintln(os.Stderr, "error: --suggest takes no item arguments")
+			usage()
+			os.Exit(2)
+		}
+		if clear || lf.any() {
+			fmt.Fprintln(os.Stderr, "error: --suggest cannot be combined with label flags or --clear")
+			usage()
+			os.Exit(2)
+		}
+		if code := runLabelSuggest(apply, os.Stdout); code != 0 {
+			os.Exit(code)
+		}
+		return
+	case apply:
+		fmt.Fprintln(os.Stderr, "error: --apply only makes sense with --suggest")
+		usage()
+		os.Exit(2)
+	}
+	service, account, err := argCredentialsLoose(rest)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		usage()
+		os.Exit(2)
+	}
+	switch {
+	case clear:
+		if lf.any() {
+			fmt.Fprintln(os.Stderr, "error: --clear cannot be combined with label flags")
+			usage()
+			os.Exit(2)
+		}
+		if err := labelsWriteForbidden(); err != nil {
+			printError("clearing labels: ", err)
+			os.Exit(1)
+		}
+		if err := updateLabels(func(m map[string]ItemLabels) {
+			delete(m, statKey(service, account))
+		}); err != nil {
+			printError("clearing labels: ", err)
+			os.Exit(1)
+		}
+		WriteLog("label clear %s/%s", service, account)
+		ui.Done("ok", fmt.Sprintf("cleared labels on %s/%s", service, account))
+	case lf.any():
+		if err := labelsWriteForbidden(); err != nil {
+			printError("labeling: ", err)
+			os.Exit(1)
+		}
+		if err := applyLabelFlags(service, account, lf); err != nil {
+			printError("labeling: ", err)
+			os.Exit(1)
+		}
+		WriteLog("label %s/%s", service, account)
+		ui.Done("ok", fmt.Sprintf("labeled %s/%s", service, account))
+		fmt.Println(labelLine(service, account, LabelFor(service, account)))
+	default:
+		fmt.Println(labelLine(service, account, LabelFor(service, account)))
+	}
+}
+
+// runLabelSuggest walks unlabeled items, reads each value locally, and
+// proposes a provider from the registry's key-prefix allowlists. Values are
+// never printed — proposals carry only the provider name. With apply, each
+// proposal is written as {type: api-key, provider: p}. DENY items, already-
+// labeled items and unreadable (e.g. locked-store) items are skipped with
+// counts reported. Returns a process exit code.
+func runLabelSuggest(apply bool, w io.Writer) int {
+	if apply {
+		if err := labelsWriteForbidden(); err != nil {
+			printError("applying labels: ", err)
+			return 1
+		}
+	}
+	items, err := listItems("", "")
+	if err != nil {
+		printError("listing secrets: ", err)
+		return 1
+	}
+	// The manifest fails closed here too: an unreadable manifest cannot
+	// prove a DENY item is excluded, so the run stops rather than read and
+	// label items a rule may protect.
+	m, err := loadManifestClosed()
+	if err != nil {
+		printError("loading manifest: ", err)
+		return 1
+	}
+	type proposal struct{ svc, acct, provider string }
+	var props []proposal
+	labeled, denied, unreadable := 0, 0, 0
+	for _, it := range items {
+		if it.Provider != "" {
+			labeled++
+			continue
+		}
+		if manifestDenies(m, it.Service, it.Account) {
+			denied++
+			continue
+		}
+		val, gerr := storeGet(it.Service, it.Account)
+		if gerr != nil {
+			unreadable++
+			continue
+		}
+		for _, name := range providerNames() {
+			matched := false
+			for _, p := range providerRegistry[name].prefixes {
+				if strings.HasPrefix(val, p) {
+					props = append(props, proposal{it.Service, it.Account, name})
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+	}
+	for _, p := range props {
+		fmt.Fprintf(w, "%s/%s → %s\n", sanitizeField(p.svc), sanitizeField(p.acct), p.provider)
+	}
+	if apply && len(props) > 0 {
+		if err := updateLabels(func(m map[string]ItemLabels) {
+			for _, p := range props {
+				k := statKey(p.svc, p.acct)
+				l := m[k]
+				if l.Type == "" {
+					l.Type = "api-key"
+				}
+				l.Provider = p.provider
+				m[k] = l
+			}
+		}); err != nil {
+			printError("writing labels: ", err)
+			return 1
+		}
+		WriteLog("label suggest: applied %d labels", len(props))
+	}
+	var tail string
+	if apply {
+		tail = " applied."
+	} else if len(props) > 0 {
+		tail = " — run `omaseal label --suggest --apply` to write them."
+	}
+	fmt.Fprintf(w, "%d proposal(s); skipped: %d already-labeled, %d denied, %d unreadable.%s\n",
+		len(props), labeled, denied, unreadable, tail)
+	return 0
+}
+
+// ── `omaseal test` -------------------------------------------------------------
+
+// testExitCode maps a verdict to the R4 exit contract: 0 valid, 1 invalid,
+// 2 could-not-test. Operational errors (locked, unreachable) are also 2 —
+// the item could not be tested.
+func testExitCode(verdict string) int {
+	switch verdict {
+	case verdictValid:
+		return 0
+	case verdictInvalid:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// testVerdictJSON emits exactly the R14 verdict object as one JSON line
+// ({verdict, provider, reason_class, retry_after_ms, tested_at, cached} plus
+// flagged/key_expiry when present) — the contract the panel's row action
+// parses. On a refusal or store error the line gains code/error so the
+// caller can still distinguish locked from unreachable.
+func testVerdictJSON(w io.Writer, res TestResult, err error) {
+	out := map[string]any{}
+	if b, merr := json.Marshal(res); merr == nil {
+		_ = json.Unmarshal(b, &out)
+	}
+	if err != nil {
+		if _, ok := out["verdict"]; !ok || out["verdict"] == "" {
+			out["verdict"] = verdictCouldNotTest
+		}
+		out["code"] = codeFromError(err)
+		out["error"] = err.Error()
+	}
+	b, _ := json.Marshal(out)
+	fmt.Fprintln(w, string(b))
+}
+
+// formatVerdictLine renders the plain-text per-item verdict — verdict,
+// provider, reason, markers; never the key.
+func formatVerdictLine(service, account string, res TestResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s/%s %s", sanitizeField(service), sanitizeField(account), res.Verdict)
+	if res.Provider != "" {
+		fmt.Fprintf(&b, " (%s", sanitizeField(res.Provider))
+		if res.ReasonClass != "" {
+			fmt.Fprintf(&b, ", %s", res.ReasonClass)
+		}
+		b.WriteString(")")
+	} else if res.ReasonClass != "" {
+		fmt.Fprintf(&b, " (%s)", res.ReasonClass)
+	}
+	if res.RetryAfterMS > 0 {
+		fmt.Fprintf(&b, " retry in %ds", (res.RetryAfterMS+999)/1000)
+	}
+	if res.KeyExpiry != nil {
+		fmt.Fprintf(&b, " key expires %s", res.KeyExpiry.Format("2006-01-02"))
+	}
+	if res.Cached {
+		b.WriteString(" [cached]")
+	}
+	if res.Flagged {
+		b.WriteString(" [ROTATE]")
+	}
+	return b.String()
+}
+
+// runTestOne tests a single item and prints the verdict; returns the exit
+// code. Manifest DENY refuses here too (KTD4): a verdict still leaks key
+// existence and validity to a caller who cannot read the secret.
+func runTestOne(w io.Writer, service, account string, jsonOut bool) int {
+	m, err := loadManifestClosed()
+	if err != nil {
+		printError("testing: ", err)
+		return 2
+	}
+	if manifestDenies(m, service, account) {
+		err := newError("manifest_denied", "the AI manifest denies this item",
+			fmt.Errorf("AI manifest denies testing %s/%s", service, account))
+		if jsonOut {
+			testVerdictJSON(w, TestResult{Verdict: verdictCouldNotTest, TestedAt: time.Now().UTC()}, err)
+		} else {
+			printError("testing: ", err)
+		}
+		return 2
+	}
+	res, err := TestSecret(service, account, "cli")
+	if err != nil {
+		if jsonOut {
+			testVerdictJSON(w, res, err)
+		} else {
+			printError("testing: ", err)
+		}
+		return 2
+	}
+	if jsonOut {
+		testVerdictJSON(w, res, nil)
+	} else {
+		fmt.Fprintln(w, formatVerdictLine(service, account, res))
+	}
+	return testExitCode(res.Verdict)
+}
+
+// testBulkConcurrency bounds the --all worker pool (KTD5). The shared
+// paceProvider clock inside the tester does the real pacing — this caps
+// parallelism only.
+const testBulkConcurrency = 4
+
+// testProgress is one NDJSON progress line on `test --all --json`.
+type testProgress struct {
+	Type         string     `json:"type"` // "progress"
+	Service      string     `json:"service"`
+	Account      string     `json:"account"`
+	N            int        `json:"n"`
+	Of           int        `json:"of"`
+	Verdict      string     `json:"verdict"`
+	Provider     string     `json:"provider,omitempty"`
+	ReasonClass  string     `json:"reason_class,omitempty"`
+	RetryAfterMS int64      `json:"retry_after_ms,omitempty"`
+	TestedAt     time.Time  `json:"tested_at"`
+	KeyExpiry    *time.Time `json:"key_expiry,omitempty"`
+	Flagged      bool       `json:"flagged,omitempty"`
+	Cached       bool       `json:"cached,omitempty"`
+}
+
+// testAllSummary is the final NDJSON line on `test --all --json`
+// ({completed,total,interrupted,counts_by_verdict} per KTD9).
+type testAllSummary struct {
+	Type            string         `json:"type"` // "summary"
+	Completed       int            `json:"completed"`
+	Total           int            `json:"total"`
+	Interrupted     bool           `json:"interrupted"`
+	CountsByVerdict map[string]int `json:"counts_by_verdict"`
+}
+
+func emitTestAllSummary(w io.Writer, s testAllSummary) {
+	b, _ := json.Marshal(s)
+	fmt.Fprintln(w, string(b))
+}
+
+// runTestAll enumerates labeled, testable items (type=api-key + a known
+// provider), drops manifest-DENY items entirely, and tests the rest through
+// a bounded worker pool — per-item verdicts persist as they complete
+// (TestSecret owns persistence + pacing + the freshness TTL that makes a
+// re-run resume). Returns the R4 exit code: any could_not_test → 2, else
+// any invalid → 1, else 0.
+func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int {
+	fail := func(err error) int {
+		printError("testing: ", err)
+		if jsonOut {
+			emitTestAllSummary(w, testAllSummary{
+				Type:            "summary",
+				Interrupted:     true,
+				CountsByVerdict: map[string]int{},
+			})
+		}
+		return 2
+	}
+	items, err := listItems("", "")
+	if err != nil {
+		return fail(err)
+	}
+	m, err := loadManifestClosed()
+	if err != nil {
+		return fail(err)
+	}
+	var cands []Item
+	for _, it := range items {
+		if it.Type != "api-key" {
+			continue
+		}
+		if _, ok := providerRegistry[it.Provider]; !ok {
+			continue
+		}
+		if providerFilter != "" && it.Provider != providerFilter {
+			continue
+		}
+		if manifestDenies(m, it.Service, it.Account) {
+			continue
+		}
+		cands = append(cands, it)
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		return statKey(cands[i].Service, cands[i].Account) < statKey(cands[j].Service, cands[j].Account)
+	})
+	if limit > 0 && len(cands) > limit {
+		cands = cands[:limit]
+	}
+	total := len(cands)
+	if total == 0 {
+		if jsonOut {
+			emitTestAllSummary(w, testAllSummary{
+				Type:            "summary",
+				Total:           0,
+				CountsByVerdict: map[string]int{},
+			})
+		} else {
+			fmt.Fprintln(w, "no testable keys — label items with `omaseal label` first")
+		}
+		return 0
+	}
+
+	type outcome struct {
+		it  Item
+		res TestResult
+	}
+	resCh := make(chan outcome, total)
+	var interrupted atomic.Bool
+	var wg sync.WaitGroup
+	// Channel-semaphore pool (keyring.go precedent): ~4 concurrent tests;
+	// paceProvider inside the tester spaces the actual egress.
+	sem := make(chan struct{}, testBulkConcurrency)
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	go func() {
+		<-sig
+		interrupted.Store(true)
+	}()
+	for _, it := range cands {
+		wg.Add(1)
+		go func(it Item) {
+			defer wg.Done()
+			if interrupted.Load() {
+				return
+			}
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if interrupted.Load() {
+				return
+			}
+			res, err := TestSecret(it.Service, it.Account, "cli")
+			if err != nil {
+				// Mid-run lock / unreachable session: stop scheduling, let
+				// in-flight work finish, report interrupted (KTD5).
+				WriteLog("test --all %s/%s: %v", it.Service, it.Account, err)
+				interrupted.Store(true)
+				return
+			}
+			resCh <- outcome{it, res}
+		}(it)
+	}
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+
+	counts := map[string]int{}
+	completed := 0
+	for out := range resCh {
+		completed++
+		counts[out.res.Verdict]++
+		if jsonOut {
+			b, _ := json.Marshal(testProgress{
+				Type:         "progress",
+				Service:      out.it.Service,
+				Account:      out.it.Account,
+				N:            completed,
+				Of:           total,
+				Verdict:      out.res.Verdict,
+				Provider:     out.res.Provider,
+				ReasonClass:  out.res.ReasonClass,
+				RetryAfterMS: out.res.RetryAfterMS,
+				TestedAt:     out.res.TestedAt,
+				KeyExpiry:    out.res.KeyExpiry,
+				Flagged:      out.res.Flagged,
+				Cached:       out.res.Cached,
+			})
+			fmt.Fprintln(w, string(b))
+		} else {
+			fmt.Fprintf(w, "%d/%d %s\n", completed, total, formatVerdictLine(out.it.Service, out.it.Account, out.res))
+		}
+	}
+	wasInterrupted := interrupted.Load()
+	if jsonOut {
+		emitTestAllSummary(w, testAllSummary{
+			Type:            "summary",
+			Completed:       completed,
+			Total:           total,
+			Interrupted:     wasInterrupted,
+			CountsByVerdict: counts,
+		})
+	} else {
+		line := fmt.Sprintf("tested %d of %d — valid: %d, invalid: %d, could_not_test: %d",
+			completed, total, counts[verdictValid], counts[verdictInvalid], counts[verdictCouldNotTest])
+		if wasInterrupted {
+			line += " (interrupted)"
+		}
+		fmt.Fprintln(w, line)
+	}
+	// R4 precedence: an unfinished run or any could_not_test → 2; any
+	// invalid → 1; all-valid → 0.
+	if wasInterrupted || counts[verdictCouldNotTest] > 0 {
+		return 2
+	}
+	if counts[verdictInvalid] > 0 {
+		return 1
+	}
+	return 0
+}
+
+// handleTest implements `omaseal test` (single) and `omaseal test --all`
+// (bulk). Usage errors and could-not-test outcomes exit 2, invalid exits 1.
+func handleTest() {
+	args := os.Args[2:]
+	args, all := takeFlag(args, "--all")
+	args, jsonOut := takeFlag(args, "--json")
+	rest, prov, provSet := takeFlagValue(args, "--provider")
+	rest, limitStr, limitSet := takeFlagValue(rest, "--limit")
+	for _, a := range rest {
+		if strings.HasPrefix(a, "-") {
+			fmt.Fprintln(os.Stderr, "error: unknown flag:", a)
+			usage()
+			os.Exit(2)
+		}
+	}
+	if all {
+		if len(rest) != 0 {
+			fmt.Fprintln(os.Stderr, "error: --all takes no item arguments")
+			usage()
+			os.Exit(2)
+		}
+		if provSet && prov == "" {
+			fmt.Fprintln(os.Stderr, "error: --provider needs a value — known providers:", strings.Join(providerNames(), ", "))
+			os.Exit(2)
+		}
+		if provSet {
+			if _, ok := providerRegistry[prov]; !ok {
+				fmt.Fprintf(os.Stderr, "error: unknown provider %q — known providers: %s\n", prov, strings.Join(providerNames(), ", "))
+				os.Exit(2)
+			}
+		}
+		limit := 0
+		if limitSet {
+			n, err := strconv.Atoi(limitStr)
+			if err != nil || n < 1 {
+				fmt.Fprintln(os.Stderr, "error: --limit must be a positive integer")
+				os.Exit(2)
+			}
+			limit = n
+		}
+		if code := runTestAll(os.Stdout, prov, limit, jsonOut); code != 0 {
+			os.Exit(code)
+		}
+		return
+	}
+	if provSet || limitSet {
+		fmt.Fprintln(os.Stderr, "error: --provider and --limit only apply to --all")
+		usage()
+		os.Exit(2)
+	}
+	service, account, err := argCredentialsLoose(rest)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		usage()
+		os.Exit(2)
+	}
+	if code := runTestOne(os.Stdout, service, account, jsonOut); code != 0 {
+		os.Exit(code)
+	}
+}
+
+// clearItemMeta drops the item's labels.json/tests.json entries so a deleted
+// or purged secret's stale labels never enumerate in `omaseal test --all`.
+// Best-effort: the delete already succeeded, so failures log and move on.
+func clearItemMeta(service, account string) {
+	if err := updateLabels(func(m map[string]ItemLabels) {
+		delete(m, statKey(service, account))
+	}); err != nil {
+		WriteLog("del %s/%s: labels clear failed: %v", service, account, err)
+	}
+	if err := updateTestResults(func(m map[string]TestResult) {
+		delete(m, statKey(service, account))
+	}); err != nil {
+		WriteLog("del %s/%s: tests clear failed: %v", service, account, err)
+	}
+}
+
 func handleDel() {
 	service, account, err := argCredentialsLoose(os.Args[2:])
 	if err != nil {
@@ -408,6 +1121,7 @@ func handleDel() {
 		printError("deleting secret: ", err)
 		os.Exit(1)
 	}
+	clearItemMeta(service, account)
 	WriteLog("del %s/%s", service, account)
 	ui.Done("ok", fmt.Sprintf("deleted %s/%s", service, account))
 }
@@ -426,6 +1140,7 @@ func handlePurge() {
 		printError("purging secret: ", err)
 		os.Exit(1)
 	}
+	clearItemMeta(service, account)
 	WriteLog("purge %s/%s", service, account)
 	ui.Done("ok", fmt.Sprintf("purged %s/%s", service, account))
 }
@@ -502,13 +1217,13 @@ func handleList() {
 			if it.LastAccessed != nil {
 				last = it.LastAccessed.Format("2006-01-02 15:04:05")
 			}
-			rows = append(rows, []string{sanitizeField(it.Service), sanitizeField(it.Account), strconv.Itoa(it.AccessCount), last, sanitizeField(flagMarker(it) + it.Label)})
+			rows = append(rows, []string{sanitizeField(it.Service), sanitizeField(it.Account), strconv.Itoa(it.AccessCount), last, sanitizeField(itemLabelText(it))})
 		}
 		ui.Table(os.Stdout, 2, []string{"SERVICE", "ACCOUNT", "HITS", "LAST ACCESSED", "LABEL"}, rows)
 	} else {
 		rows := make([][]string, 0, len(items))
 		for _, it := range items {
-			rows = append(rows, []string{sanitizeField(it.Service), sanitizeField(it.Account), sanitizeField(flagMarker(it) + it.Label)})
+			rows = append(rows, []string{sanitizeField(it.Service), sanitizeField(it.Account), sanitizeField(itemLabelText(it))})
 		}
 		ui.Table(os.Stdout, 2, []string{"SERVICE", "ACCOUNT", "LABEL"}, rows)
 	}
@@ -522,6 +1237,80 @@ func flagMarker(it Item) string {
 		return ""
 	}
 	return "[ROTATE] "
+}
+
+// itemLabelText composes the list LABEL cell: the rotation marker, the
+// item's own label, then the api-key/provider badge and the last-test
+// marker — all sourced from list enrichment (KTD1 sidecars). Metadata only;
+// the cell is sanitized by the caller.
+func itemLabelText(it Item) string {
+	var parts []string
+	if m := flagMarker(it); m != "" {
+		parts = append(parts, strings.TrimSpace(m))
+	}
+	if it.Label != "" {
+		parts = append(parts, it.Label)
+	}
+	if it.Type != "" || it.Provider != "" {
+		b := it.Provider
+		switch {
+		case it.Type != "" && it.Provider != "":
+			b = it.Type + ":" + it.Provider // [api-key:github]
+		case it.Type != "":
+			b = it.Type // [api-key]
+		default:
+			b = "key:" + it.Provider // [key:github]
+		}
+		parts = append(parts, "["+b+"]")
+	}
+	if it.LastTestVerdict != "" && it.LastTestAt != nil {
+		parts = append(parts, "["+verdictBadge(it.LastTestVerdict)+relAge(time.Since(*it.LastTestAt))+"]")
+	}
+	return strings.Join(parts, " ")
+}
+
+// verdictBadge is the last-test marker: a glyph on a terminal (✓/✗/?, the
+// flagMarker style) and a plain word on a pipe so redirected output stays
+// undecorated.
+func verdictBadge(verdict string) string {
+	if ui.Fancy(os.Stdout) {
+		switch verdict {
+		case verdictValid:
+			return "✓"
+		case verdictInvalid:
+			return "✗"
+		default:
+			return "?"
+		}
+	}
+	switch verdict {
+	case verdictValid:
+		return "ok "
+	case verdictInvalid:
+		return "bad "
+	default:
+		return "? "
+	}
+}
+
+// relAge renders a duration compactly for the test marker: <1m, 5m, 3h, 2d,
+// 4mo.
+func relAge(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return "<1m"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	case d < 30*24*time.Hour:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	default:
+		return fmt.Sprintf("%dmo", int(d.Hours()/(24*30)))
+	}
 }
 
 func handleReveal() {

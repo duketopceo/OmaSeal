@@ -59,6 +59,7 @@ Privacy / consent:
 - 1Password/Bitwarden calls are local CLI invocations; the bridge caches the secret in `gnome-keyring` after the first resolution.
 - `list` returns metadata only; secret values are never printed by default.
 - `omaseal manifest audit` lints the agent-access manifest fully locally.
+- `omaseal test` is the engine's only outbound-network feature, and only on explicit invocation: a labeled API key is read in-process and sent once to its provider's pinned check endpoint; only the verdict (valid / invalid / could-not-test) is stored or printed. The destination hostname is TLS-visible (SNI). Ambient `HTTP_PROXY`/`HTTPS_PROXY` are ignored; `OMASEAL_PROXY` is the explicit opt-in.
 - Optional Jev decision layer (off by default, `omaseal jev enable` to opt in): a local companion script may send keyring *metadata* — service/account names, access counts, manifest rules, never secret values — to OpenRouter. While disabled, nothing Jev-related runs or uses the network.
 
 License: MIT
