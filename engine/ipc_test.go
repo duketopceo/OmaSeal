@@ -592,6 +592,9 @@ func TestRunTestBatchRechecksManifestDeny(t *testing.T) {
 	if len(seen) != 1 || seen[0] != "api/key" {
 		t.Fatalf("denied candidate produced a result: %v", seen)
 	}
+	if !interrupted.Load() {
+		t.Fatal("mid-run DENY did not mark the sweep interrupted")
+	}
 	if atomic.LoadInt64(n) != 1 {
 		t.Fatalf("expected exactly 1 egress (allowed item only), got %d", atomic.LoadInt64(n))
 	}

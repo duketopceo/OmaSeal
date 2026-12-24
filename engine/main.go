@@ -932,6 +932,8 @@ func enumerateTestable(items []Item, m *Manifest, providerFilter string) []Item 
 // *interrupted, and lets in-flight workers finish (KTD5); the first error
 // is returned so callers can surface its code when nothing completed.
 // *interrupted may also be armed by the caller (e.g. SIGINT) to halt a run.
+// A mid-run DENY skips only that item — it arms *interrupted after the
+// sweep so callers report partial work, without halting scheduling.
 func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResult func(Item, TestResult)) error {
 	if len(cands) == 0 {
 		return nil
@@ -949,6 +951,10 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 	work := make(chan Item)
 	var firstErr error
 	var errOnce sync.Once
+	// DENY skips count the sweep as interrupted without touching the
+	// scheduling gate — arming *interrupted mid-run would also stop the
+	// producer, turning a per-item skip into a sweep abort.
+	var sawDeny atomic.Bool
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -969,9 +975,7 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 					continue
 				}
 				if manifestDenies(m, it.Service, it.Account) {
-					// Policy changed mid-run: report partial work as
-					// interrupted, not a clean sweep.
-					interrupted.Store(true)
+					sawDeny.Store(true)
 					continue
 				}
 				// Fresh meta per item: a label edit or value write
@@ -1005,6 +1009,9 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 	}()
 	for out := range resCh {
 		onResult(out.it, out.res)
+	}
+	if sawDeny.Load() {
+		interrupted.Store(true)
 	}
 	return firstErr
 }
