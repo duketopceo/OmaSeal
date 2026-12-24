@@ -35,12 +35,19 @@ Item {
   // immediately after — never logged or shown.
   property string unlockPassphrase: ""
   property var copyTarget: null     // service/account of the in-flight copy
+  property var pendingTest: null    // coalesced next test while testProc is busy
+  property bool pendingTestAll: false // coalesced re-run while testAllProc is busy
+  property var testTarget: null     // service/account of the in-flight test
+  property var testAllSummary: null // parsed {"type":"summary"} line from test --all
   // Spawn-failure sentinels: a Process whose exec fails skips onStarted AND
   // onExited, so `running` falling with no began-flag means the spawn died.
   property bool copyBegan: false
   property bool delBegan: false
   property bool listBegan: false
+  property bool testBegan: false
+  property bool testAllBegan: false
   readonly property bool unlockRunning: unlockProc.running
+  readonly property bool testAllRunning: testAllProc.running
 
   Component {
     id: setProcComponent
@@ -151,6 +158,53 @@ Item {
       if (!delProc.running && !jobs.delBegan) {
         jobs.noticeSet("Delete failed")
         jobs.runPendingDel()
+      }
+    }
+  }
+
+  // Single key test: `omaseal test --json` prints one verdict line —
+  // metadata only, the key never leaves the engine. A refusal carries
+  // `code` on that same line and maps to a notice, never a badge.
+  Process {
+    id: testProc
+    stdout: StdioCollector { waitForEnd: true }
+    onStarted: jobs.testBegan = true
+    onExited: function(exitCode) {
+      jobs.testBegan = true
+      jobs.handleTestExit(testProc.stdout.text)
+      jobs.runPendingTest()
+    }
+    onRunningChanged: {
+      if (!testProc.running && !jobs.testBegan && jobs.testTarget !== null) {
+        jobs.testTarget = null
+        jobs.noticeSet("Key test failed")
+        jobs.runPendingTest()
+      }
+    }
+  }
+
+  // Test-all: `omaseal test --all --json` streams NDJSON — one
+  // {"type":"progress"} line per item (SplitParser hands over complete
+  // lines as they arrive, so badges update mid-run), then a
+  // {"type":"summary"} line. Exit 0/1/2 all mean a completed run; only a
+  // dead spawn or unparseable output is a failure.
+  Process {
+    id: testAllProc
+    stdout: SplitParser {
+      onRead: function(line) { jobs.handleTestAllLine(line) }
+    }
+    stderr: StdioCollector { waitForEnd: true }
+    onStarted: jobs.testAllBegan = true
+    onExited: function(exitCode) {
+      jobs.testAllBegan = true
+      jobs.finishTestAll(testAllProc.stderr.text)
+      jobs.runPendingTestAll()
+    }
+    onRunningChanged: {
+      if (!testAllProc.running && !jobs.testAllBegan) {
+        jobs.testAllSummary = null
+        jobs.noticeSet("Key test failed")
+        jobs.runPendingTestAll()
       }
     }
   }
@@ -270,7 +324,7 @@ Item {
     unlockProc.running = true
   }
 
-  function saveSecret(service, account, secret) {
+  function saveSecret(service, account, secret, provider) {
     if (jobs.saving) return
     if (!service || !account || !secret) {
       jobs.noticeSet("Fill in service, account, and secret")
@@ -279,7 +333,21 @@ Item {
     jobs.saving = true
     jobs.noticeSet("Saving...")
     var proc = setProcComponent.createObject(jobs)
-    proc.command = ["omaseal", "set", service, account]
+    var cmd = ["omaseal", "set", service, account]
+    if (provider && provider !== "") {
+      // The label rides the same `set` invocation so a stored key joins
+      // bulk test enumeration immediately (KTD8 passthrough).
+      cmd = cmd.concat(["--type", "api-key"])
+      if (provider === "cloudflare-global") {
+        cmd = cmd.concat(["--provider", "cloudflare", "--cf-auth", "global"])
+      } else if (provider === "cloudflare") {
+        // Reset a leftover global-key label — token form is the default.
+        cmd = cmd.concat(["--provider", "cloudflare", "--cf-auth", "token"])
+      } else {
+        cmd = cmd.concat(["--provider", provider])
+      }
+    }
+    proc.command = cmd
     proc.exited.connect(function(exitCode) {
       if (exitCode === 0) {
         jobs.noticeSet("Saved")
@@ -400,5 +468,162 @@ Item {
     var c = jobs.pendingCopy
     jobs.pendingCopy = null
     jobs.spawnCopy(c.service, c.account)
+  }
+
+  function testSecret(service, account) {
+    if (testProc.running) {
+      // Coalesce: run the newest request after the in-flight test exits.
+      jobs.pendingTest = {service: service, account: account}
+      return
+    }
+    jobs.spawnTest(service, account)
+  }
+
+  function spawnTest(service, account) {
+    jobs.testTarget = {service: service, account: account}
+    jobs.noticeSet("Testing " + service + "/" + account + "...")
+    // "--" keeps dash-prefixed names out of option parsing — a stored
+    // item literally named "--all" must not trigger bulk mode.
+    testProc.command = ["omaseal", "test", "--json", "--", service, account]
+    jobs.testBegan = false
+    testProc.running = true
+  }
+
+  function runPendingTest() {
+    if (jobs.pendingTest === null) return
+    var t = jobs.pendingTest
+    jobs.pendingTest = null
+    jobs.spawnTest(t.service, t.account)
+  }
+
+  function testAll() {
+    if (testAllProc.running) {
+      // Coalesce: re-run once after the in-flight sweep exits — the
+      // engine's freshness TTL makes the resume cheap.
+      jobs.pendingTestAll = true
+      return
+    }
+    jobs.spawnTestAll()
+  }
+
+  function spawnTestAll() {
+    jobs.testAllSummary = null
+    jobs.noticeSet("Testing keys…")
+    testAllProc.command = ["omaseal", "test", "--all", "--json"]
+    jobs.testAllBegan = false
+    testAllProc.running = true
+  }
+
+  function runPendingTestAll() {
+    if (!jobs.pendingTestAll) return
+    jobs.pendingTestAll = false
+    jobs.spawnTestAll()
+  }
+
+  function verdictWord(verdict) {
+    if (verdict === "valid") return "valid"
+    if (verdict === "invalid") return "invalid"
+    return "unreachable"
+  }
+
+  // Refusal codes surface as notices, never a badge (R13): locked and
+  // unreachable sessions point at unlock, manifest_denied reports the
+  // policy refusal, anything else is a plain failure.
+  function testRefusalNotice(code) {
+    if (code === "locked") return "Vault locked — unlock to test"
+    if (code === "session_unreachable") return "Session unreachable — test needs a local session"
+    if (code === "manifest_denied") return "Test refused — the AI manifest denies this item"
+    return "Key test failed (" + code + ")"
+  }
+
+  // Last non-empty line of `omaseal test --json` stdout — null when it
+  // isn't parseable JSON.
+  function parseJsonLine(raw) {
+    var lines = (raw || "").split("\n")
+    for (var i = lines.length - 1; i >= 0; i--) {
+      var l = lines[i].trim()
+      if (l === "") continue
+      try {
+        return JSON.parse(l)
+      } catch (e) {
+        return null
+      }
+    }
+    return null
+  }
+
+  function handleTestExit(raw) {
+    var target = jobs.testTarget
+    jobs.testTarget = null
+    if (target === null) return
+    var d = jobs.parseJsonLine(raw)
+    if (d === null) {
+      jobs.noticeSet("Key test failed")
+      return
+    }
+    if (typeof d.code === "string" && d.code !== "") {
+      jobs.noticeSet(jobs.testRefusalNotice(d.code))
+      return
+    }
+    jobs.model.applyTestResult(target.service, target.account, d)
+    jobs.noticeSet("Test " + target.service + "/" + target.account + ": " + jobs.verdictWord(d.verdict || ""))
+  }
+
+  function handleTestAllLine(line) {
+    line = (line || "").trim()
+    if (line === "") return
+    var d
+    try {
+      d = JSON.parse(line)
+    } catch (e) {
+      return
+    }
+    if (d.type === "progress") {
+      if ((d.service || "") !== "") {
+        jobs.model.applyTestResult(d.service, d.account || "", d)
+      }
+      jobs.noticeSet("Testing keys… " + (d.n || 0) + "/" + (d.of || 0))
+    } else if (d.type === "summary") {
+      jobs.testAllSummary = d
+    }
+  }
+
+  // `code:` appears in the engine's `error: … (code: X, help: …)` stderr
+  // line — a locked store refuses a bulk run before enumeration, and the
+  // code only lives there, not in the summary.
+  function stderrCode(stderrText) {
+    var lines = (stderrText || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var m = lines[i].match(/code: ([a-z_]+)/)
+      if (m) return m[1]
+    }
+    return ""
+  }
+
+  function finishTestAll(stderrText) {
+    var s = jobs.testAllSummary
+    jobs.testAllSummary = null
+    if (s === null) {
+      jobs.noticeSet("Key test failed")
+      return
+    }
+    if ((s.total || 0) === 0) {
+      if (s.interrupted === true) {
+        var code = jobs.stderrCode(stderrText)
+        if (code !== "") {
+          jobs.noticeSet(jobs.testRefusalNotice(code))
+          return
+        }
+      }
+      jobs.noticeSet("No labeled keys to test")
+      return
+    }
+    var counts = s.counts_by_verdict || {}
+    var msg = "Tested " + (s.completed || 0) + "/" + s.total + " keys — " +
+      (counts["valid"] || 0) + " valid, " +
+      (counts["invalid"] || 0) + " invalid, " +
+      (counts["could_not_test"] || 0) + " unreachable"
+    if (s.interrupted === true) msg += " (interrupted)"
+    jobs.noticeSet(msg)
   }
 }

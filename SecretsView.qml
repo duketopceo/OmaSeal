@@ -11,6 +11,7 @@ ColumnLayout {
 
   property var store: null          // PanelModel
   property bool isAdding: false
+  property bool testingAll: false   // a bulk test is in flight
   property color fg
   property color dim
   property color readableAccent
@@ -20,6 +21,8 @@ ColumnLayout {
   signal copyRequested(string service, string account)
   signal deleteRequested(string service, string account)
   signal rowEntered(string service, string account)
+  signal testRequested(string service, string account)
+  signal testAllRequested()
 
   spacing: Style.space(10)
 
@@ -40,11 +43,20 @@ ColumnLayout {
       textFormat: Text.PlainText
       Layout.fillWidth: true
       horizontalAlignment: Text.AlignRight
-      text: "j/k nav · / search · v vault · s sort · ⏎ copy · x del · e " + (view.store.expanded ? "collapse" : "expand")
+      text: "j/k nav · / search · v vault · s sort · ⏎ copy · x del · t test · e " + (view.store.expanded ? "collapse" : "expand")
       color: view.dim
       font.family: view.fontFamily
       font.pixelSize: Style.font.caption
       elide: Text.ElideLeft
+    }
+
+    // Bulk health check — the engine walks every labeled api-key item.
+    PanelActionButton {
+      iconText: "󰙨"
+      tooltipText: view.testingAll ? "Testing keys…" : "Test all labeled keys (t)"
+      foreground: view.fg
+      enabled: !view.testingAll
+      onClicked: view.testAllRequested()
     }
   }
 
@@ -92,6 +104,10 @@ ColumnLayout {
           required property int hits
           required property string lastTs
           required property bool owned
+          required property string provider
+          required property string itemType
+          required property string lastTestVerdict
+          required property string lastTestAt
           width: secretsCol.width
           implicitHeight: Style.space(42)
           radius: Style.cornerRadius
@@ -143,7 +159,21 @@ ColumnLayout {
                   var parts = []
                   if (!owned) parts.push("external")
                   if (label) parts.push(label)
+                  // Label + verdict badges mirror `omaseal ls`'s
+                  // itemLabelText: [api-key:provider] and a text verdict
+                  // with a relative timestamp. Text only, no emoji.
+                  if (itemType !== "" || provider !== "") {
+                    var badge = ""
+                    if (itemType !== "" && provider !== "") badge = itemType + ":" + provider
+                    else if (itemType !== "") badge = itemType
+                    else badge = "key:" + provider
+                    parts.push("[" + badge + "]")
+                  }
                   if (lastTs) parts.push("used " + view.store.ago(lastTs))
+                  if (lastTestVerdict !== "") {
+                    var v = lastTestVerdict === "valid" ? "valid" : (lastTestVerdict === "invalid" ? "invalid" : "unreachable")
+                    parts.push("[" + v + (lastTestAt !== "" ? " " + view.store.ago(lastTestAt) : "") + "]")
+                  }
                   return parts.join(" · ")
                 }
                 color: view.dim
@@ -173,6 +203,16 @@ ColumnLayout {
                 tooltipText: "Copy to clipboard (sensitive)"
                 foreground: view.fg
                 onClicked: view.copyRequested(service, account)
+              }
+
+              // Only labeled items can be tested — an unlabeled row gets
+              // no Test affordance.
+              PanelActionButton {
+                visible: provider !== ""
+                iconText: "󰙨"
+                tooltipText: "Test key at " + provider
+                foreground: view.fg
+                onClicked: view.testRequested(service, account)
               }
 
               PanelActionButton {

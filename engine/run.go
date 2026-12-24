@@ -8,8 +8,6 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
-
-	"github.com/zalando/go-keyring"
 )
 
 // envBindings collects repeatable -e/--env NAME=ref flags.
@@ -118,7 +116,7 @@ func injectSecrets(env []string, bindings envBindings, resolve bool) ([]string, 
 			// Only a genuine miss is 127. A locked/unavailable keyring must
 			// not masquerade as "no secret" — it tells the user to store a
 			// secret that already exists.
-			if errors.Is(err, keyring.ErrNotFound) || codeFromError(err) == "not_found" {
+			if isNotFound(err) {
 				return nil, 127, fmt.Errorf("%s: no secret for %s/%s", b.name, service, account)
 			}
 			return nil, 1, fmt.Errorf("%s: cannot read %s/%s: %w", b.name, service, account, err)

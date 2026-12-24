@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -119,6 +120,13 @@ const mcpInstructions = `OmaSeal is the system keyring on this Omarchy machine �
 	`omaseal_stats reports per-secret access counts so you can find the credential the user means by its usage. ` +
 	`When you discover a stored credential has leaked (printed to a log, committed to a file, left in a transcript), ` +
 	`call omaseal_flag to mark it for rotation — every later read then carries a warning until it is replaced with omaseal_set. ` +
+	`To check whether a stored API key still works WITHOUT receiving it, call omaseal_test — it returns a ` +
+	`verdict object (verdict: valid | invalid | could_not_test, plus provider, reason_class, retry_after_ms, ` +
+	`tested_at, cached), never key material. valid means the key authenticated at the provider's pinned ` +
+	`endpoint — scopes and permissions are not verified. Verdicts are cached for a few minutes and surface ` +
+	`as last_test_* fields in omaseal_list; omaseal_test_all sweeps every labeled api-key (optional provider ` +
+	`filter) and requires an unlocked session — an interrupted run resumes on re-invocation. Prefer ` +
+	`omaseal_test over omaseal_get whenever you only need to know a key works. ` +
 	`Per-secret access is governed by ~/.config/omaseal/ai-manifest.txt: ALLOW secrets read freely, ` +
 	`ASK secrets need an unlocked session, DENY secrets are refused with code manifest_denied. ` +
 	`If a call fails with code agent_unauthorized or locked, ask the user to unlock once (the OmaSeal panel or "omaseal agent unlock") — ` +
@@ -234,6 +242,24 @@ var mcpToolsResult = map[string]any{
 			},
 		},
 		{
+			"name":        "omaseal_test",
+			"description": "Test a stored API key against its provider's pinned endpoint and return a verdict object — verdict (valid|invalid|could_not_test), provider, reason_class, retry_after_ms, tested_at, cached, flagged, key_expiry. No key material and no provider response bodies ever leave the engine. The item must carry a provider label; valid means the key authenticates at the endpoint (scopes are not verified). Repeat calls inside the freshness window return the cached verdict. A stored omaseal://<service>/<account> reference may be passed verbatim in the service field.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"service": map[string]string{"type": "string"}, "account": map[string]string{"type": "string"}},
+				"required":   []string{"service"},
+			},
+		},
+		{
+			"name":        "omaseal_test_all",
+			"description": "Test every api-key-labeled item with a known provider; optionally narrow to one provider. Runs a bounded synchronous sweep — per-item verdicts persist as they complete and surface as last_test_* in omaseal_list. Requires an unlocked agent session. Returns {completed, total, interrupted, counts_by_verdict}; an interrupted run resumes on re-invocation since fresh verdicts are served cached.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"provider": map[string]string{"type": "string"}},
+				"required":   []string{},
+			},
+		},
+		{
 			"name":        "omaseal_stats",
 			"description": "Report keyring usage analytics: total accesses and per-secret access counts/last-accessed times, most-used first. Metadata only; no secret values.",
 			"inputSchema": map[string]any{
@@ -279,6 +305,10 @@ func toolOperation(name string) string {
 		return "set"
 	case "omaseal_list", "omaseal_stats":
 		return "list"
+	case "omaseal_test":
+		return "test"
+	case "omaseal_test_all":
+		return "test_all"
 	}
 	return ""
 }
@@ -307,6 +337,52 @@ func checkManifestPolicy(service, account string) error {
 			return unauthorizedOrUnreachable(
 				fmt.Errorf("manifest requires confirmation for %s/%s (%s)", service, account, desc))
 		}
+	}
+	return nil
+}
+
+// checkManifestPolicyForTest is the KTD4 manifest gate for key health
+// tests: DENY refuses — a verdict still leaks key existence and validity
+// to a caller who cannot read the secret — while ALLOW and ASK proceed
+// without a session prompt. The store must already be unlocked to read
+// the key, so per-secret ASK adds no gate the lock does not already impose.
+func checkManifestPolicyForTest(service, account string) error {
+	m, err := LoadManifest()
+	if err != nil {
+		return newError("manifest_error", "omaseal manifest",
+			fmt.Errorf("AI manifest unreadable; refusing agent access: %w", err))
+	}
+	if m == nil || len(m.Rules) == 0 {
+		return nil
+	}
+	if policy, desc := m.CheckPolicy(service, account); policy == PolicyDeny {
+		return newError("manifest_denied", "omaseal manifest check "+service+" "+account,
+			fmt.Errorf("AI manifest denies testing %s/%s (%s)", service, account, desc))
+	}
+	return nil
+}
+
+// bulkTestSessionGate is the KTD4 bulk tier: in ask mode a validity sweep
+// requires a live unlock session — the ASK waiver is defensible for one
+// verdict, not for a thousand (R14). Open mode is itself the agent-access
+// grant and never mints session files, so the mode carries the check;
+// lock mode is refused upstream by CheckAgentOperation. The session read
+// is renewal-free: CheckAgentOperation's session check already performed
+// this call's one keep-alive renewal, and bulk must not slide the window
+// again (KTD5 — renewal fires at most once per call).
+func bulkTestSessionGate() error {
+	p, err := loadAgentPolicy()
+	if err != nil {
+		return newError("agent_policy_read", "omaseal doctor",
+			fmt.Errorf("cannot load agent policy: %w", err))
+	}
+	if p.Mode == "open" {
+		return nil
+	}
+	expiry, ok := readSessionExpiry()
+	if !ok || !agentNow().Before(expiry) {
+		return unauthorizedOrUnreachable(
+			fmt.Errorf("omaseal_test_all requires an unlocked agent session"))
 	}
 	return nil
 }
@@ -437,6 +513,11 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 			WriteLog("mcp set %s/%s: flag clear failed: %v", service, account, err)
 			r.Content = append(r.Content, map[string]any{"type": "text", "text": fmt.Sprintf("warning: value stored but rotation flag still set: %v", err)})
 		}
+		// The new value invalidates any cached verdict, same as `set`.
+		if err := clearTestResult(service, account); err != nil {
+			WriteLog("mcp set %s/%s: test clear failed: %v", service, account, err)
+			r.Content = append(r.Content, map[string]any{"type": "text", "text": fmt.Sprintf("warning: value stored but cached verdict may be stale: %v", err)})
+		}
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": "ok"})
 
 	case "omaseal_ask_save":
@@ -481,6 +562,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err := storeDelete(service, account); err != nil {
 			return toolErrorResp(req, err)
 		}
+		clearItemMeta(service, account)
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": "ok"})
 
 	case "omaseal_list":
@@ -560,6 +642,83 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		}
 		WriteLog("mcp unflag %s/%s", service, account)
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": "ok"})
+
+	case "omaseal_test":
+		var a struct {
+			Service string `json:"service"`
+			Account string `json:"account"`
+		}
+		if err := json.Unmarshal(req.Arguments, &a); err != nil {
+			return errResp(req, err)
+		}
+		service, account, err := refAwareCredentials(a.Service, a.Account, false)
+		if err != nil {
+			return toolErrorResp(req, err)
+		}
+		if err := checkManifestPolicyForTest(service, account); err != nil {
+			return toolErrorResp(req, err)
+		}
+		res, err := TestSecret(service, account, "mcp")
+		if err != nil {
+			return toolErrorResp(req, err)
+		}
+		b, err := json.Marshal(res)
+		if err != nil {
+			return toolErrorResp(req, err)
+		}
+		r.Content = append(r.Content, map[string]any{"type": "text", "text": string(b)})
+
+	case "omaseal_test_all":
+		var a struct {
+			Provider string `json:"provider"`
+		}
+		if len(req.Arguments) > 0 {
+			if err := json.Unmarshal(req.Arguments, &a); err != nil {
+				return errResp(req, err)
+			}
+		}
+		if a.Provider != "" {
+			if _, ok := providerRegistry[a.Provider]; !ok {
+				return toolErrorResp(req, newError("invalid_provider",
+					"known providers: "+strings.Join(providerNames(), ", "),
+					fmt.Errorf("unknown provider %q", a.Provider)))
+			}
+		}
+		if err := bulkTestSessionGate(); err != nil {
+			return toolErrorResp(req, err)
+		}
+		items, err := listItems("", "")
+		if err != nil {
+			return toolErrorResp(req, err)
+		}
+		m, err := loadManifestClosed()
+		if err != nil {
+			return toolErrorResp(req, err)
+		}
+		cands := enumerateTestable(items, m, a.Provider)
+		counts := map[string]int{}
+		completed := 0
+		var interrupted atomic.Bool
+		firstErr := runTestBatch(cands, "mcp", &interrupted, func(_ Item, res TestResult) {
+			completed++
+			counts[res.Verdict]++
+		})
+		if completed == 0 && firstErr != nil {
+			// A sweep that never started (locked store, unreachable
+			// session) reports the error code, not a zero-work summary.
+			return toolErrorResp(req, firstErr)
+		}
+		b, err := json.Marshal(testAllSummary{
+			Type:            "summary",
+			Completed:       completed,
+			Total:           len(cands),
+			Interrupted:     interrupted.Load(),
+			CountsByVerdict: counts,
+		})
+		if err != nil {
+			return toolErrorResp(req, err)
+		}
+		r.Content = append(r.Content, map[string]any{"type": "text", "text": string(b)})
 
 	case "omaseal_stats":
 		statsMap, err := ParseAccessLogs()

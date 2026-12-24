@@ -12,8 +12,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/zalando/go-keyring"
 )
 
 const sudoUsage = "usage: omaseal sudo [-r svc/acct] [--] <cmd> [args]"
@@ -113,7 +111,7 @@ func sudoFeed(ctx context.Context, service, account string, cmdArgs []string, er
 	if err != nil {
 		// Same contract as `omaseal run`: a genuine miss is 127; a locked or
 		// unavailable keyring is 1 — it must not masquerade as "no secret".
-		if errors.Is(err, keyring.ErrNotFound) || codeFromError(err) == "not_found" {
+		if isNotFound(err) {
 			WriteLog("sudo: no secret for %s/%s", service, account)
 			fmt.Fprintf(errw, "sudo: no secret for %s/%s\n", service, account)
 			return 127

@@ -227,7 +227,7 @@ See [`docs/onboarding.md`](docs/onboarding.md) for wiring OmaSeal into agents an
 
 | Group | Commands |
 | --- | --- |
-| Secrets | `set` (`--ask` for a popup), `get` (`--reveal` gated, `--resolve` via 1Password/Bitwarden), `ls`, `rm`, `run`, `sudo`, `flag`/`unflag` (rotation marks) |
+| Secrets | `set` (`--ask` for a popup), `get` (`--reveal` gated, `--resolve` via 1Password/Bitwarden), `ls`, `rm`, `run`, `sudo`, `flag`/`unflag` (rotation marks), `label`/`test` (API-key health checks) |
 | Agents | `agent mode\|unlock\|lock\|status\|keepalive\|primary\|defaults`, `mcp serve\|install\|status`, `policy show\|init\|check\|path\|audit\|apply` |
 | Health | `doctor` (`doctor setup\|selftest\|ping`), `stats`, `logs` (`verify`, `seal`) |
 | Setup | `import 1password\|bitwarden\|secretservice`, `keyring status\|migrate`, `provider serve\|status\|enable\|disable` |
@@ -246,6 +246,19 @@ plain text as before, and `--json`, `ipc` and MCP stdio are never touched. On a
 terminal the log lines that used to mirror to stderr are left to the log file
 (`OMASEAL_LOG_STDERR=1` brings them back). `NO_COLOR` and `TERM=dumb` switch
 colour off. Confirmations default to **No**; `-y`/`--yes` skips them.
+
+One note on `omaseal test`: it is the only OmaSeal feature that makes
+outbound network requests, and only when you run it. The labeled key is read
+in-process and sent once to that provider's pinned check endpoint (e.g.
+`openrouter.ai`, `api.github.com`); nothing else is transmitted and only the
+verdict is stored. Cloudflare global-key tests are the one exception: they
+also send `X-Auth-Email`, taken from the `cf_email` label or the item's
+account field — account metadata leaves the machine in that header. The
+destination hostname is still TLS-visible as SNI, so
+your network can see *that* a provider was contacted — never the key itself.
+Ambient `HTTP_PROXY`/`HTTPS_PROXY` are ignored on purpose so a hostile
+middlebox cannot sit under an Authorization-bearing request; to route tests
+through a proxy, set `OMASEAL_PROXY` explicitly.
 
 
 ```sh
@@ -278,6 +291,13 @@ omaseal rm openrouter default
 # working but warn; `set` of a new value clears the flag.
 omaseal flag openrouter default "token printed in agent transcript"
 omaseal unflag openrouter default
+
+# Label an API key and check it against its provider — the only feature that
+# makes an outbound request, and only when you run it (see the note above).
+omaseal label openrouter default --type api-key --provider openrouter
+omaseal test openrouter default          # exit 0 valid / 1 invalid / 2 could-not-test
+omaseal test --all --json                # sweep every labeled key, NDJSON progress
+omaseal label --suggest                  # propose providers by key prefix; --apply writes
 
 # List metadata (no secrets)
 omaseal ls

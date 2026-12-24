@@ -18,7 +18,10 @@ import (
 // Every successful secret read is counted: `get`, `reveal`, and `resolve`
 // are logged by their CLI handlers, while MCP/IPC read paths emit an
 // explicit `access` line so agent traffic is tallied too.
-var accessLogRe = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+(?:get|reveal|resolve|access)\s+(.+?)(?:\s+caller=[a-z]+)?(?:\s+chain=[0-9a-f]{64})?\s*$`)
+// The optional op=<op> capture between caller= and chain= keeps operation
+// tags (e.g. op=test) out of the payload group — without it the tag is
+// absorbed into m[2] and stats keys stop matching their items.
+var accessLogRe = regexp.MustCompile(`^(\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+(?:get|reveal|resolve|access)\s+(.+?)(?:\s+caller=[a-z]+)?(?:\s+op=([a-z_]+))?(?:\s+chain=[0-9a-f]{64})?\s*$`)
 
 // opTelemetryRe matches the structured failure lines emitted by logOpResult.
 // Only failures are logged — successes already have stats lines — so every
@@ -291,6 +294,89 @@ func EnrichItemsWithFlags(items []Item) []Item {
 	return items
 }
 
+// EnrichItemsWithLabels decorates Item structs with the labels.json
+// sidecar identity (type, provider) so every list surface carries the
+// API-key label without each caller re-implementing the lookup. An
+// unreadable labels file degrades to no labels — a metadata hiccup must
+// not break listing.
+func EnrichItemsWithLabels(items []Item) []Item {
+	labels, err := loadLabels()
+	if err != nil {
+		WriteLog("list: labels load failed, label fields empty: %v", err)
+		return items
+	}
+	for i := range items {
+		if l, ok := labels[statKey(items[i].Service, items[i].Account)]; ok {
+			items[i].Type = l.Type
+			items[i].Provider = l.Provider
+		}
+	}
+	return items
+}
+
+// EnrichItemsWithTestResults decorates Item structs with the cached
+// verdict from tests.json (last_test_*). KTD4b: the single-test ASK
+// waiver covers the live verdict only — for items whose manifest policy
+// is ASK the cached verdict is suppressed while no agent session is
+// active, so a verdict does not become permanent list-surface disclosure.
+// An unreadable manifest fails closed the same way loadManifestClosed
+// does: the policy that waives disclosure cannot be evaluated, so every
+// verdict stays hidden. An unreadable tests file degrades to no verdicts.
+func EnrichItemsWithTestResults(items []Item) []Item {
+	results, err := loadTestResults()
+	if err != nil {
+		WriteLog("list: tests load failed, last_test fields empty: %v", err)
+		return items
+	}
+	if len(results) == 0 {
+		return items
+	}
+	suppress := askVerdictSuppressor()
+	for i := range items {
+		r, ok := results[statKey(items[i].Service, items[i].Account)]
+		if !ok || suppress(items[i]) {
+			continue
+		}
+		items[i].LastTestVerdict = r.Verdict
+		items[i].LastTestReason = r.ReasonClass
+		t := r.TestedAt
+		items[i].LastTestAt = &t
+		items[i].LastTestProvider = r.Provider
+		items[i].LastTestKeyExpiry = r.KeyExpiry
+	}
+	return items
+}
+
+// askVerdictSuppressor builds the KTD4b gate once per list: verdicts for
+// ASK-policy items are suppressed unless an agent session is active. A
+// missing or rule-less manifest applies no per-secret policy (same early
+// return as checkManifestPolicy), so nothing suppresses; an unreadable
+// manifest fails closed and suppresses everything.
+func askVerdictSuppressor() func(Item) bool {
+	m, err := LoadManifest()
+	if err != nil {
+		WriteLog("list: manifest unreadable, suppressing last_test fields: %v", err)
+		return func(Item) bool { return true }
+	}
+	if m == nil || len(m.Rules) == 0 {
+		return func(Item) bool { return false }
+	}
+	p, _ := loadAgentPolicy()
+	sessionActive := agentSessionActive(p)
+	return func(it Item) bool {
+		pol, _ := m.CheckPolicy(it.Service, it.Account)
+		if pol == PolicyDeny {
+			return true
+		}
+		return pol == PolicyAsk && !sessionActive
+	}
+}
+
+// statKeyLess is the name-order tiebreaker shared by every item sort.
+func statKeyLess(a, b Item) bool {
+	return statKey(a.Service, a.Account) < statKey(b.Service, b.Account)
+}
+
 // SortItemsByUsage sorts secret items descending by their access count.
 // The QML panel mirrors this comparator for its "used" sort mode — keep
 // the two orderings in sync.
@@ -354,6 +440,8 @@ func listWithUsageStatus(service, sortMode string) ([]Item, bool, error) {
 		items = EnrichItemsWithStats(items, stats)
 	}
 	items = EnrichItemsWithFlags(items)
+	items = EnrichItemsWithLabels(items)
+	items = EnrichItemsWithTestResults(items)
 	switch sortMode {
 	case "used", "hits":
 		SortItemsByUsage(items)

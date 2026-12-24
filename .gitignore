@@ -31,3 +31,6 @@ local/
 .codebase-memory/
 __pycache__/
 *.pyc
+
+# Isolated worktrees
+.worktrees/

@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/duketopceo/OmaSeal/engine/ui"
+	"github.com/zalando/go-keyring"
 )
 
 type omasealError struct {
@@ -41,6 +42,12 @@ func helpFromError(err error) string {
 		return oerr.help
 	}
 	return "omaseal doctor"
+}
+
+// isNotFound reports a genuine item miss — never a locked or unavailable
+// store, which must not masquerade as "no secret".
+func isNotFound(err error) bool {
+	return errors.Is(err, keyring.ErrNotFound) || codeFromError(err) == "not_found"
 }
 
 func printError(prefix string, err error) {

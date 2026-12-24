@@ -64,9 +64,9 @@ var cliSpecs = []cmdSpec{
 	// ── Secrets ─────────────────────────────────────────────────────────────
 	{path: "set", use: "<service> <account>", group: groupSecrets,
 		short:   "Store a secret read from stdin",
-		long:    "Store a secret read from stdin (hidden prompt on a terminal).\n\nWith --ask, pop up a dialog for the value instead — meant for agents: the value never passes through the caller.",
-		example: "  omaseal set openrouter default < key.txt\n  omaseal set --ask openrouter default",
-		flags:   []string{"ask|prompt in a dialog instead of reading stdin"},
+		long:    "Store a secret read from stdin (hidden prompt on a terminal).\n\nWith --ask, pop up a dialog for the value instead — meant for agents: the value never passes through the caller.\n\n--type/--provider/--cf-email/--cf-auth also write the item's label (see `omaseal label`), so a stored key is testable in one step.",
+		example: "  omaseal set openrouter default < key.txt\n  omaseal set --ask openrouter default\n  omaseal set github token --provider github < pat.txt",
+		flags:   []string{"ask|prompt in a dialog instead of reading stdin", "type=|also label the item type, e.g. api-key", "provider=|also label the provider (openrouter, groq, github, cloudflare)", "cf-email=|Cloudflare global-key auth email label", "cf-auth=|Cloudflare auth form label: global or token"},
 		rewrite: func(args []string) ([]string, error) {
 			rest, found := takeFlag(args, "--ask")
 			if found {
@@ -116,6 +116,18 @@ var cliSpecs = []cmdSpec{
 	{path: "unflag", use: "<service> <account>", group: groupSecrets,
 		short:  "Clear a rotation flag without storing a new value",
 		legacy: []string{"unflag"}},
+	{path: "label", use: "<service> <account>", group: groupSecrets,
+		short:   "Label a secret as an API key for a provider",
+		long:    "Label a stored secret with a type and provider so `omaseal test` knows which endpoint checks it.\n\nBare `omaseal label <service> <account>` prints the current labels; --clear removes them. `--suggest` reads unlabeled items locally and proposes a provider from the known key prefixes — values are never printed or sent anywhere; --apply writes the suggestions.",
+		example: "  omaseal label openrouter default --type api-key --provider openrouter\n  omaseal label cloudflare prod --provider cloudflare --cf-auth global --cf-email ops@example.com\n  omaseal label --suggest --apply",
+		flags:   []string{"type=|item type, e.g. api-key", "provider=|provider identity: openrouter, groq, github, cloudflare", "cf-email=|Cloudflare global-key auth email", "cf-auth=|Cloudflare auth form: global or token", "clear|remove the item's labels", "suggest|propose providers for unlabeled items by key prefix", "apply|with --suggest: write the suggested labels"},
+		legacy:  []string{"label"}},
+	{path: "test", use: "<service> <account>", group: groupSecrets,
+		short:   "Test a labeled API key against its provider",
+		long:    "Test a labeled API key against its provider's pinned check endpoint and print a verdict: valid, invalid, or could_not_test. The key is read in-process and only ever sent to the provider — the verdict is all that is printed or stored. Exit code: 0 valid, 1 invalid, 2 could_not_test.\n\n`omaseal test --all` sweeps every labeled key with ~4 concurrent workers paced at one request per second per provider, so N keys for one provider take at least ~N seconds — a large vault runs minutes, and a store lock mid-run ends it early with interrupted:true. Results persist per item as they complete, so a re-run resumes where it stopped (fresh verdicts are served cached, not re-egressed) — expect the whole sweep to take longer than one ~15-minute unlock window on a big vault.",
+		example: "  omaseal test openrouter default\n  omaseal test github token --json\n  omaseal test --all --provider github --limit 10 --json",
+		flags:   []string{"json|verdict object, or NDJSON progress + summary with --all", "all|test every labeled key", "provider=|with --all: only keys for this provider", "limit=|with --all: cap the number of keys tested"},
+		legacy:  []string{"test"}},
 
 	// ── Agents ──────────────────────────────────────────────────────────────
 	{path: "agent", group: groupAgents,

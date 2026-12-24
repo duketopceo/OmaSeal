@@ -90,6 +90,33 @@ func TestToolOperationExcludesStatus(t *testing.T) {
 	}
 }
 
+func TestToolOperationCoversTestTools(t *testing.T) {
+	// The test tools route through the global agent gate (mode lock
+	// refuses before any egress).
+	if got := toolOperation("omaseal_test"); got != "test" {
+		t.Fatalf("toolOperation(omaseal_test) = %q, want test", got)
+	}
+	if got := toolOperation("omaseal_test_all"); got != "test_all" {
+		t.Fatalf("toolOperation(omaseal_test_all) = %q, want test_all", got)
+	}
+}
+
+// The instructions must document the test surface: when to test instead of
+// get, what the verdicts mean, and that results cache onto omaseal_list.
+func TestMCPInstructionsMentionTest(t *testing.T) {
+	for _, want := range []string{
+		"omaseal_test",
+		"omaseal_test_all",
+		"could_not_test",
+		"scopes",
+		"last_test_",
+	} {
+		if !strings.Contains(mcpInstructions, want) {
+			t.Errorf("mcpInstructions missing %q", want)
+		}
+	}
+}
+
 // The instructions are the only guidance an agent gets for error codes:
 // one unlock covers both locks, and session_unreachable is not a lock.
 func TestMCPInstructionsCoverUnlockCodes(t *testing.T) {

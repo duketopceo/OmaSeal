@@ -32,6 +32,11 @@ Item {
   property var secretsModel: ListModel {}
   property var logModel: ListModel {}
 
+  // Lookup indexes — applyTestResult runs once per item during test-all,
+  // so a linear scan per call would be O(n²) over a ~1000-key run.
+  property var allByKey: ({})    // secretKey -> allSecrets record
+  property var rowByKey: ({})    // secretKey -> secretsModel row index
+
   function secretKey(service, account) {
     return service + "\u0001" + account
   }
@@ -64,9 +69,43 @@ Item {
     try {
       var d = JSON.parse(raw)
       model.allSecrets = d
+      var idx = {}
+      for (var i = 0; i < d.length; i++) {
+        idx[model.secretKey(d[i].service || "", d[i].account || "")] = d[i]
+      }
+      model.allByKey = idx
       model.rebuildModel()
     } catch (e) {
       model.noticeSet("Failed to parse secret list")
+    }
+  }
+
+  // A fresh verdict for one item — update the source record and the
+  // visible row so the badge moves without a full list refresh. `res` is
+  // the parsed verdict object from `omaseal test --json` (single result or
+  // a bulk progress line): verdict-only metadata, never the key.
+  function applyTestResult(service, account, res) {
+    var verdict = res.verdict || ""
+    var testedAt = res.tested_at || ""
+    var provider = res.provider || ""
+    var reason = res.reason_class || ""
+    var expiry = res.key_expiry || ""
+    var key = model.secretKey(service, account)
+    var it = model.allByKey[key]
+    if (it) {
+      it.last_test_verdict = verdict
+      it.last_test_at = testedAt
+      it.last_test_provider = provider
+      it.last_test_reason = reason
+      it.last_test_key_expiry = expiry
+    }
+    var r = model.rowByKey[key]
+    if (r !== undefined) {
+      secretsModel.setProperty(r, "lastTestVerdict", verdict)
+      secretsModel.setProperty(r, "lastTestAt", testedAt)
+      secretsModel.setProperty(r, "lastTestProvider", provider)
+      secretsModel.setProperty(r, "lastTestReason", reason)
+      secretsModel.setProperty(r, "lastTestKeyExpiry", expiry)
     }
   }
 
@@ -174,6 +213,7 @@ Item {
     }
 
     var newIdx = -1
+    var rowIdx = {}
     secretsModel.clear()
     for (var r = 0; r < shown.length; r++) {
       var row = {
@@ -182,13 +222,23 @@ Item {
         label: shown[r].label || "",
         hits: shown[r].access_count || 0,
         lastTs: shown[r].last_accessed || "",
-        owned: shown[r].owned !== false
+        owned: shown[r].owned !== false,
+        provider: shown[r].provider || "",
+        itemType: shown[r].type || "",
+        lastTestVerdict: shown[r].last_test_verdict || "",
+        lastTestReason: shown[r].last_test_reason || "",
+        lastTestAt: shown[r].last_test_at || "",
+        lastTestProvider: shown[r].last_test_provider || "",
+        lastTestKeyExpiry: shown[r].last_test_key_expiry || ""
       }
       secretsModel.append(row)
-      if (selKey !== "" && model.secretKey(row.service, row.account) === selKey) {
+      var rowKey = model.secretKey(row.service, row.account)
+      rowIdx[rowKey] = secretsModel.count - 1
+      if (selKey !== "" && rowKey === selKey) {
         newIdx = secretsModel.count - 1
       }
     }
+    model.rowByKey = rowIdx
     if (newIdx >= 0) {
       model.selectedIndex = newIdx
     } else if (model.selectedIndex >= secretsModel.count) {

@@ -11,20 +11,22 @@ Column {
   property color fg
   property color accent
 
-  // keyCatcher blocks shortcuts while any field holds focus.
-  readonly property bool editing: serviceField.activeFocus || accountField.activeFocus || secretField.activeFocus
+  // keyCatcher blocks shortcuts while any field holds focus — including
+  // the provider popup, which owns keys while it's open.
+  readonly property bool editing: serviceField.activeFocus || accountField.activeFocus || secretField.activeFocus || providerDropdown.popupOpen
 
-  signal saveRequested(string service, string account, string secret)
+  signal saveRequested(string service, string account, string secret, string provider)
   signal dismissRequested()
 
   function submit() {
-    addForm.saveRequested(serviceField.text.trim(), accountField.text.trim(), secretField.text)
+    addForm.saveRequested(serviceField.text.trim(), accountField.text.trim(), secretField.text, providerDropdown.value)
   }
 
   function clear() {
     serviceField.text = ""
     accountField.text = ""
     secretField.text = ""
+    providerDropdown.value = ""
   }
 
   function dismiss() {
@@ -63,6 +65,28 @@ Column {
     foreground: addForm.fg
     Keys.onReturnPressed: addForm.submit()
     Keys.onEscapePressed: addForm.dismiss()
+  }
+
+  // Provider label — a fixed choice matching the engine's validator
+  // registry plus blank-for-none. A non-empty selection saves as
+  // `set --type api-key --provider <p>` in one invocation, so the key
+  // joins bulk test enumeration immediately.
+  SearchableDropdown {
+    id: providerDropdown
+    width: parent.width
+    showLabel: false
+    placeholderText: "Provider…"
+    triggerLabel: "No provider"
+    foreground: addForm.fg
+    accent: addForm.accent
+    options: [
+      { value: "", label: "No provider", description: "Plain secret — not health-testable" },
+      { value: "openrouter", label: "openrouter", description: "OpenRouter API key" },
+      { value: "groq", label: "groq", description: "Groq API key" },
+      { value: "github", label: "github", description: "GitHub token" },
+      { value: "cloudflare", label: "cloudflare", description: "Cloudflare API token (Bearer auth)" },
+      { value: "cloudflare-global", label: "cloudflare global key", description: "Cloudflare global key — sends account as X-Auth-Email" }
+    ]
   }
 
   RowLayout {

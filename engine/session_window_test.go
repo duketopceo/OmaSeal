@@ -480,4 +480,10 @@ func TestReadLogsCarryCaller(t *testing.T) {
 	if m == nil || m[2] != "svc/acct" {
 		t.Fatalf("analytics regex captured %q", m)
 	}
+	// op=test-tagged verification reads split the same way — the tag must
+	// not corrupt the payload group.
+	m = accessLogRe.FindStringSubmatch("2026/11/25 10:00:00 access svc/acct caller=mcp op=test chain=" + strings.Repeat("a", 64))
+	if m == nil || m[2] != "svc/acct" || m[3] != "test" {
+		t.Fatalf("analytics regex on op=test line captured %v", m)
+	}
 }

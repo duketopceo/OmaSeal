@@ -92,6 +92,10 @@ func askSave(ctx context.Context, service, account, desc string) error {
 	if err := UnflagRotation(service, account); err != nil {
 		WriteLog("ask-save %s/%s: flag clear failed: %v", service, account, err)
 	}
+	// Same invalidation as `set` — the new value voids any cached verdict.
+	if err := clearTestResult(service, account); err != nil {
+		WriteLog("ask-save %s/%s: test clear failed: %v", service, account, err)
+	}
 	return nil
 }
 
@@ -99,7 +103,13 @@ func askSave(ctx context.Context, service, account, desc string) error {
 // `omaseal ask-save <service> <account>` and get exit 0 on save, nonzero on
 // cancel/error. The dialog names the caller via the parent process.
 func handleAskSave() {
-	service, account, err := argCredentials(os.Args[2:])
+	rest, lf, lerr := parseLabelFlags(os.Args[2:])
+	if lerr != nil {
+		fmt.Fprintln(os.Stderr, "error:", lerr)
+		usage()
+		os.Exit(1)
+	}
+	service, account, err := argCredentials(rest)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		usage()
@@ -111,6 +121,15 @@ func handleAskSave() {
 	if err != nil {
 		printError("prompted save: ", err)
 		os.Exit(1)
+	}
+	// Same label passthrough as `set` — the value landed, the label is
+	// best-effort metadata.
+	if lf.any() {
+		if lerr := labelsWriteForbidden(); lerr != nil {
+			WriteLog("ask-save %s/%s: label write refused: %v", service, account, lerr)
+		} else if lerr := applyLabelFlags(service, account, lf); lerr != nil {
+			WriteLog("ask-save %s/%s: label write failed: %v", service, account, lerr)
+		}
 	}
 	WriteLog("ask-save %s/%s", service, account)
 	fmt.Println("ok")
