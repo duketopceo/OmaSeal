@@ -405,7 +405,7 @@ manual foreground command.
   `plutil -lint` not guaranteed in CI; manual verify on Omarchy +
   this Mac.
 
-**Verification:** `systemctl --user enable --now` on omarchy-max →
+**Verification:** `systemctl --user enable --now` on an Omarchy host →
 `status` active; lock screen → `omaseal get` locked. launchd: bootstrap
 plist → `launchctl list | grep omaseal` shows it; screen lock → same.
 
@@ -419,7 +419,7 @@ plist → `launchctl list | grep omaseal` shows it; screen lock → same.
 - `swift build` in `macos/` clean; helper `--watch` verified manually on
   this Mac (lock → `lock` line).
 - `scripts/check-panel.sh` unaffected (no QML changes).
-- End-to-end on omarchy-max: unit active, screen lock kills session.
+- End-to-end on an Omarchy host: unit active, screen lock kills session.
 - No release gate (`release:validate`) — engine change, not release.
 
 ## Definition of Done

@@ -144,8 +144,8 @@ var defaultPolicyTable = []struct {
 	policy  RulePolicy
 	desc    string
 }{
-	{[]string{"openrouter", "perplexity", "kurultai", "claude", "codex", "devin", "openai", "anthropic", "gemini", "groq", "composio"}, PolicyAllow, "%s agent inference and tool execution"},
-	{[]string{"hetzner", "tailscale", "github", "cloudflare", "n8n", "shippedit", "aws", "docker", "ssh"}, PolicyAsk, "%s infrastructure and automation access"},
+	{[]string{"openrouter", "perplexity", "claude", "codex", "devin", "openai", "anthropic", "gemini", "groq", "composio"}, PolicyAllow, "%s agent inference and tool execution"},
+	{[]string{"hetzner", "tailscale", "github", "cloudflare", "n8n", "aws", "docker", "ssh"}, PolicyAsk, "%s infrastructure and automation access"},
 	{[]string{"bank", "schwab", "google", "apple", "uber", "hulu", "starbucks", "termius", "experian", "cleanbrowsing"}, PolicyDeny, "Personal %s credentials (restricted)"},
 }
 
