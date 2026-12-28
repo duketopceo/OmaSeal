@@ -200,6 +200,8 @@ func runLegacy(argv []string) {
 		} else {
 			handleDoctor()
 		}
+	case "tui":
+		handleTUI()
 	case "keyring":
 		runKeyring(os.Args[2:])
 	case "migrate":

@@ -140,6 +140,26 @@ because releases only publish Linux assets; local `dev` builds require
 `--force`. The release workflow runs the same GitHub-digest pairing check
 after upload and fails the release on any mismatch.
 
+## Interactive console
+
+```sh
+omaseal tui
+```
+
+A full-screen terminal console built on Bubble Tea, without adding a new
+runtime. It has three panels: a filterable secret index, live doctor results,
+and keyboard help. It reads metadata only — service, account, labels, usage,
+rotation flags, test verdicts — and never calls `get`, so refreshing cannot
+unlock the store or load a secret value into memory. Actions that change
+secrets, unlock an agent session, or edit policy remain in the CLI.
+
+Keys: `1`/`2`/`3` or `tab` switch panels, `j`/`k` move, `/` filters, `r`
+refreshes the current panel, `?` opens help, and `q` quits. `NO_COLOR=1`
+renders the plain layout. On a roomy terminal the header pairs the keyhole
+seal with a two-tone wordmark; smaller terminals get a compact mark or a
+single line automatically.
+
+
 ## macOS
 
 The engine builds on macOS. A SwiftUI menu bar app can list, search, reveal
@@ -250,7 +270,7 @@ See [`docs/onboarding.md`](docs/onboarding.md) for wiring OmaSeal into agents an
 | --- | --- |
 | Secrets | `set` (`--ask` for a popup), `get` (`--reveal` gated, `--resolve` via 1Password/Bitwarden), `ls`, `rm`, `run`, `sudo`, `flag`/`unflag` (rotation marks), `label`/`test` (API-key health checks) |
 | Agents | `agent mode\|unlock\|lock\|status\|keepalive\|primary\|defaults`, `mcp serve\|install\|status`, `policy show\|init\|check\|path\|audit\|apply` |
-| Health | `doctor` (`doctor setup\|selftest\|ping\|update`), `update` (`--check`, `--version`, `--force`), `stats`, `logs` (`verify`, `seal`) |
+| Health | `doctor` (`doctor setup\|selftest\|ping\|update`), `update` (`--check`, `--version`, `--force`), `tui`, `stats`, `logs` (`verify`, `seal`) |
 | Setup | `import 1password\|bitwarden\|secretservice`, `keyring status\|migrate`, `provider serve\|status\|enable\|disable` |
 
 Every earlier name still works as a hidden alias for one release —
