@@ -11,6 +11,53 @@ Sync copies only `store.json`. It never copies `identity.age`,
 `identity.pub`, `store.lock`, `recipients.json`, or session files.
 Copying a laptop identity onto a replica would collapse the keys into one.
 
+## Native setup (recommended)
+
+The `omaseal features` wrapper installs the embedded script and units and does
+the pairing for you. The manual steps below remain as an advanced fallback.
+
+On each replica (Linux or macOS), in a terminal:
+
+```sh
+omaseal features enable tailscale-sync --role replica
+```
+
+This turns on read-only replica mode, creates the local identity when needed,
+and prints the `age1...` public key. Non-interactive runs require an identity
+that already exists. It never configures sync triggers or accepts primary hosts.
+
+On the Linux primary (writable native store; `ssh`, `scp`, `python3`,
+`systemctl`, and bash 4 on `PATH`):
+
+```sh
+omaseal features enable tailscale-sync --role primary --hosts replica-b,replica-c
+omaseal features status tailscale-sync
+```
+
+`--hosts` is repeatable and accepts comma or space separated hosts. Without it,
+an interactive run can list online peers from `tailscale status --json` and ask
+you to select them. Discovery never enrolls a host by itself. Before changing
+recipients, setup preflights every host over `ssh -o BatchMode=yes` and requires
+`omaseal recipients list --json` to report a read-only replica with a distinct
+public key. All keys are validated before any presence-gated registration
+starts. Existing matching recipients are skipped; conflicting names or keys
+fail without replacement. Partial registration failures name the recipients
+already added.
+
+Primary setup installs the embedded `omaseal-sync` script and systemd user units
+(`omaseal-sync.service`, `.path`, `.timer`), passes the hosts and local
+`store.json` path, and enables the path and timer. Only `store.json` is copied.
+It never copies identities, recipient snapshots, locks, or session files.
+macOS is replica-only because the sync script requires bash 4.
+
+`omaseal features status tailscale-sync` reports role, paired hosts, managed
+file state, service health where observable, and tool availability. It reads
+metadata only. `omaseal features disable tailscale-sync` stops and removes
+managed units and the script, clears feature config, and restores the prior
+replica flag. Registered recipients stay in place because removal requires a
+separate presence-gated re-encryption; disable prints their names and removal
+commands.
+
 ## Version compatibility
 
 Since v0.5.0 the engine writes store format 2 (`{"format":2,"items":[...]}`,

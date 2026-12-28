@@ -43,3 +43,12 @@ recipient rotation) with `code=replica_readonly`. Enabled by
 variable. Used on a second machine (an always-on replica) so agents can read
 secrets while the primary is offline.
 
+
+## Feature
+
+An optional capability configured through `omaseal features`, separate from
+the required store and agent surfaces. The catalog starts with the Hermes
+secret source and one-way Tailscale device sync. Status reads config, plugin,
+and managed-file metadata only; it never reads secret values. Enable and
+disable are ownership-aware: OmaSeal removes only files whose hashes it
+recorded, and preserves a symlink or user-edited plugin.

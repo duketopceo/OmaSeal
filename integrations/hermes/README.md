@@ -10,12 +10,39 @@ any mutating tool.
 
 ## Install
 
+OmaSeal's embedded feature is the default path. It needs an existing
+`${HERMES_HOME:-$HOME/.hermes}` with `config.yaml`, then installs the plugin and
+updates only the managed keys in that file. Unrelated YAML and comments stay
+intact; a second run is idempotent and merges new mappings.
+
+```sh
+omaseal features enable hermes \
+  --env OPENROUTER_API_KEY=openrouter/default \
+  --env KURULTAI_TOKEN=omaseal://kurultai/personal-claude-agent-token
+omaseal features status hermes
+```
+
+It works on Linux and macOS. Run it from a terminal to enter mappings
+interactively, or pass repeatable `--env NAME=service/account` flags. Existing
+mappings are preserved; pass `--env` for the same name to replace one. Setup
+verifies the written config statically without starting Hermes or reading
+secrets. Restart Hermes after enabling.
+
+`omaseal features disable hermes` removes `omaseal` from `plugins.enabled` and
+removes the `secrets.omaseal` block. It deletes embedded plugin files only when
+OmaSeal installed them and they are unchanged. A user-edited copy or symlink is
+left in place.
+
+### Manual install (fallback)
+
 ```sh
 ./install.sh
 ```
 
 `install.sh` symlinks this directory into `${HERMES_HOME:-$HOME/.hermes}/plugins/omaseal`.
-It refuses to overwrite a non-symlink at that path. Restart Hermes after enabling.
+It refuses to overwrite a non-symlink at that path. Restart Hermes after
+enabling. If `~/.hermes/plugins/omaseal` is already a symlink, the native
+feature leaves it untouched and edits only YAML.
 
 ## Configure
 
