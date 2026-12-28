@@ -214,13 +214,14 @@ func TestPreRevampNamesAreHidden(t *testing.T) {
 	// Rotation flags (flag/unflag) added two verbs after the revamp.
 	// Encrypted backup (backup) and multi-machine recipients each added one. (feat(engine): encrypted full-copy backup — export, restore, doctor check)
 	// API-key testing added two more (label, test).
+	// Verified in-place self-update added one (update).
 	var top int
 	for _, c := range root.Commands() {
 		if !c.Hidden && c.GroupID != "" {
 			top++
 		}
 	}
-	if top > 22 {
+	if top > 23 {
 		t.Errorf("%d visible top-level commands; the revamp promised a smaller surface", top)
 	}
 }
