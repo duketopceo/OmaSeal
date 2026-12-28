@@ -106,6 +106,13 @@ func runLegacy(argv []string) {
 		return
 	}
 
+	// Self-update must work even when the secret store is locked or its
+	// config is unreadable, so it also runs before selectStore.
+	if len(os.Args) >= 2 && (os.Args[1] == "update" || os.Args[1] == "upgrade") {
+		handleUpdate()
+		return
+	}
+
 	if err := selectStore(); err != nil {
 		fmt.Fprintln(os.Stderr, "omaseal:", err)
 		os.Exit(1)
@@ -188,7 +195,11 @@ func runLegacy(argv []string) {
 	case "selftest":
 		handleSelfTest()
 	case "doctor":
-		handleDoctor()
+		if len(os.Args) >= 3 && os.Args[2] == "update" {
+			handleDoctorUpdate()
+		} else {
+			handleDoctor()
+		}
 	case "keyring":
 		runKeyring(os.Args[2:])
 	case "migrate":

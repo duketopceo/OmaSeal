@@ -93,6 +93,54 @@ jobs:
             dist/*.tar.gz
             dist/sha256sums*
           generate_release_notes: true
+      - name: Verify GitHub asset digests match sha256sums.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub stores a sha256 digest for each uploaded asset. Pair every
+          # tarball's GitHub digest with its sha256sums.txt entry and pair the
+          # checksum file itself with its GitHub digest; fail the release if
+          # any asset is unpaired or disagrees.
+          for attempt in 1 2 3 4 5; do
+            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" \
+              --jq '.assets[] | [.name, (.digest // "")] | @tsv' > /tmp/asset-digests.tsv
+            if [ -s /tmp/asset-digests.tsv ] && ! awk -F '\t' '$1 ~ /\.tar\.gz$/ && $2 == "" {missing=1} END {exit !missing}' /tmp/asset-digests.tsv; then
+              break
+            fi
+            if [ "$attempt" = "5" ]; then
+              echo "GitHub never reported a SHA-256 digest for every release tarball" >&2
+              cat /tmp/asset-digests.tsv >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          digests = {}
+          for line in pathlib.Path("/tmp/asset-digests.tsv").read_text().splitlines():
+              name, _, digest = line.partition("\t")
+              digests[name] = digest.strip()
+
+          sums_path = pathlib.Path("dist/sha256sums.txt")
+          sums_hash = hashlib.sha256(sums_path.read_bytes()).hexdigest()
+          if digests.get("sha256sums.txt") != f"sha256:{sums_hash}":
+              sys.exit("GitHub digest for sha256sums.txt does not match the uploaded file")
+
+          sums = {}
+          for line in sums_path.read_text().splitlines():
+              parts = line.split()
+              if len(parts) >= 2:
+                  sums[parts[1]] = parts[0]
+          if not sums:
+              sys.exit("sha256sums.txt has no entries")
+          for name, digest in sums.items():
+              if digests.get(name) != f"sha256:{digest}":
+                  sys.exit(f"sha256 pairing failed for {name}: GitHub={digests.get(name)!r} sums={digest!r}")
+          print(f"Verified GitHub SHA-256 pairing for {len(sums)} tarball(s) and sha256sums.txt")
+          PY
 
   # Post-release packaging bump. Container jobs run as root and makepkg
   # refuses root — so the work runs as a non-root builder via runuser on

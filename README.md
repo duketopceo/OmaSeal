@@ -119,6 +119,27 @@ cp -r . ~/.config/omarchy/plugins/io.github.duketopceo.omaseal
 omarchy-restart-shell
 ```
 
+## Update in place (verified)
+
+`omaseal update` self-updates Linux release binaries without touching the
+secret store, so it works while the store is locked:
+
+```sh
+omaseal update --check          # current vs latest + checksum pairing check
+omaseal update                  # download, verify, atomically replace
+omaseal update --version v0.7.3 # pin a specific release
+omaseal doctor update --json    # update availability as a doctor check
+```
+
+Before downloading the tarball, it requires three SHA-256 values to agree:
+GitHub's API digest for the asset, GitHub's API digest for `sha256sums.txt`,
+and the tarball's entry inside that checksum file. A missing digest fails
+closed. The staged binary must report the release tag on `--version`, and the
+old binary is kept at `<path>.previous`. Self-update is Linux-only today
+because releases only publish Linux assets; local `dev` builds require
+`--force`. The release workflow runs the same GitHub-digest pairing check
+after upload and fails the release on any mismatch.
+
 ## macOS
 
 The engine builds on macOS. A SwiftUI menu bar app can list, search, reveal
@@ -229,7 +250,7 @@ See [`docs/onboarding.md`](docs/onboarding.md) for wiring OmaSeal into agents an
 | --- | --- |
 | Secrets | `set` (`--ask` for a popup), `get` (`--reveal` gated, `--resolve` via 1Password/Bitwarden), `ls`, `rm`, `run`, `sudo`, `flag`/`unflag` (rotation marks), `label`/`test` (API-key health checks) |
 | Agents | `agent mode\|unlock\|lock\|status\|keepalive\|primary\|defaults`, `mcp serve\|install\|status`, `policy show\|init\|check\|path\|audit\|apply` |
-| Health | `doctor` (`doctor setup\|selftest\|ping`), `stats`, `logs` (`verify`, `seal`) |
+| Health | `doctor` (`doctor setup\|selftest\|ping\|update`), `update` (`--check`, `--version`, `--force`), `stats`, `logs` (`verify`, `seal`) |
 | Setup | `import 1password\|bitwarden\|secretservice`, `keyring status\|migrate`, `provider serve\|status\|enable\|disable` |
 
 Every earlier name still works as a hidden alias for one release —
