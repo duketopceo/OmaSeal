@@ -1,0 +1,48 @@
+namespace omaseal.age_tests
+
+test "bech32 identity roundtrip" {
+    provide { std.sys.Host } {
+        let id = omaseal.age.generate_identity()?
+        let secret_text = omaseal.age.identity_string(id.secret)?
+        assert secret_text.starts_with("AGE-SECRET-KEY-1")
+        let parsed = omaseal.age.identity_from_string(secret_text)?
+        assert parsed == id.secret
+        let pub_text = omaseal.age.recipient_string(id.public)?
+        assert pub_text.starts_with("age1")
+        let parsed_pub = omaseal.age.recipient_from_string(pub_text)?
+        assert parsed_pub == id.public
+    }
+}
+
+test "x25519 age roundtrip" {
+    provide { std.sys.Host } {
+        let id = omaseal.age.generate_identity()?
+        let recipients: Vec<omaseal.age.Recipient> = Vec.new()
+        recipients.push(omaseal.age.Recipient { public: id.public })
+        let plain: Vec<u8> = std.bytes.of_str("omaseal blood roundtrip")
+        let ct = omaseal.age.encrypt_x25519(recipients.view_of(), plain.view_of())?
+        let ids: Vec<omaseal.age.Identity> = Vec.new()
+        ids.push(id)
+        let out = omaseal.age.decrypt_x25519(ct.view_of(), ids.view_of())?
+        assert std.text.from_utf8_slice(out.view_of())? == "omaseal blood roundtrip"
+    }
+}
+
+test "scrypt age roundtrip empty and chunked" {
+    provide { std.sys.Host } {
+        let empty: [u8; 0] = []
+        let ct0 = omaseal.age.encrypt_scrypt_with_work("correct horse battery staple", empty, 10u8)?
+        let pt0 = omaseal.age.decrypt_scrypt("correct horse battery staple", ct0.view_of())?
+        assert pt0.len() == 0u64
+        let big: Vec<u8> = Vec.with_capacity(140000u64)
+        for i: u64 in 0u64..140000u64 {
+            big.push((i % 251u64).to_u8())
+        }
+        let ct1 = omaseal.age.encrypt_scrypt_with_work("correct horse battery staple", big.view_of(), 10u8)?
+        let pt1 = omaseal.age.decrypt_scrypt("correct horse battery staple", ct1.view_of())?
+        assert pt1.len() == big.len()
+        for i: u64 in 0u64..big.len() {
+            assert pt1[i] == big[i]
+        }
+    }
+}

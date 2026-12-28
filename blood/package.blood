@@ -1,0 +1,6 @@
+Package {
+    name: "omaseal"
+    version: "0.1.0"
+    entry: "omaseal.cli.main"
+    toolchain: "0.0.23"
+}

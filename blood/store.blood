@@ -1,0 +1,1271 @@
+namespace omaseal.store
+
+// Pre-alpha native-store port of OmaSeal's age format-2 store.
+// Format-compatible with OmaSeal Go's identity.age / store.json on disk.
+
+pub enum Error {
+    Code { code: str, msg: str },
+}
+
+pub struct Version {
+    v: u64,
+    ct: str,
+    created: i64,
+}
+
+pub struct Item {
+    key: str,
+    ct: str,
+    created: i64,
+    updated: i64,
+    external: bool,
+    versions: Vec<Version>,
+    tomb: bool,
+    last_v: u64,
+}
+
+pub struct Store {
+    format: u64,
+    items: Vec<Item>,
+}
+
+pub struct ListItem {
+    service: str,
+    account: str,
+    label: str,
+    owned: bool,
+    version: u64,
+    created: i64,
+    updated: i64,
+}
+
+pub struct VersionInfo {
+    v: u64,
+    created: i64,
+    active: bool,
+}
+
+fn e(code: str, msg: str) -> Error {
+    Error.Code { code: code.clone(), msg: msg.clone() }
+}
+
+fn age_err(s: str) -> Error {
+    e("age_error", s)
+}
+
+pub fn state_base(native: bool) -> str needs { std.sys.Env } fails { Error } {
+    let xdg: Option<str> = std.sys.Env.var_non_empty("XDG_STATE_HOME")
+    let base: str = match xdg {
+        .Some(v) => v,
+        .None => {
+            let home: Option<str> = std.sys.Env.var_non_empty("HOME")
+            let h: str = match home {
+                .Some(v) => v,
+                .None => fail .Code { code: "no_home", msg: "HOME is not set" },
+            }
+            "${h}/.local/state"
+        },
+    }
+    if native { "${base}/omaseal/native" } else { "${base}/omaseal" }
+}
+
+pub fn native_dir() -> str needs { std.sys.Env } fails { Error } {
+    state_base(true)?
+}
+
+fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot create native store directory" },
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot open native store directory" },
+    }
+    defer std.sys.Fs.close_quiet(fd)
+    try {
+        std.sys.set_file_mode(fd, 0o700u32)?
+    } catch {
+        _ => {},
+    }
+}
+
+fn ensure_parent_dirs(path: str) -> () needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot create store directory" },
+    }
+}
+
+fn write_secure(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot write store file" },
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot open store file" },
+    }
+    defer std.sys.Fs.close_quiet(fd)
+    try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot chmod store file" },
+    }
+}
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot read store file" },
+    }
+}
+
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot read store text" },
+    }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot stat store path" },
+    }
+}
+
+pub fn now_unix() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+fn passphrase() -> str needs { std.sys.Env } fails { Error } {
+    let p: Option<str> = std.sys.Env.var_non_empty("OMASEAL_PASSPHRASE")
+    match p {
+        .Some(v) => v,
+        .None => fail .Code { code: "passphrase_required", msg: "set OMASEAL_PASSPHRASE or run agent unlock in the Go build" },
+    }
+}
+
+fn truthy_env(name: str) -> bool needs { std.sys.Env } {
+    let v: Option<str> = std.sys.Env.var_non_empty(name)
+    match v {
+        .Some(x) => {
+            let l: str = std.text.ascii_lower_str(x)
+            l == "1" || l == "true" || l == "yes" || l == "on"
+        },
+        .None => false,
+    }
+}
+
+fn config_replica() -> bool needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let base: Option<str> = std.sys.Env.var_non_empty("XDG_CONFIG_HOME")
+        let path: str = match base {
+            .Some(v) => "${v}/omaseal/config.json",
+            .None => {
+                let home: Option<str> = std.sys.Env.var_non_empty("HOME")
+                match home {
+                    .Some(h) => "${h}/.config/omaseal/config.json",
+                    .None => "",
+                }
+            },
+        }
+        if path.len() == 0u64 { return false }
+        if !std.sys.Fs.exists(path)? { return false }
+        let txt: str = std.sys.Fs.read_text(path)?
+        let doc: std.json.Doc = std.json.Doc.parse(txt)?
+        let root: std.json.DocNode = doc.root()
+        let rep: Option<std.json.DocNode> = root.get("replica")
+        match rep {
+            .Some(n) => match n.as_bool() {
+                .Some(b) => b,
+                .None => false,
+            },
+            .None => false,
+        }
+    } catch {
+        _ => false,
+    }
+}
+
+pub fn is_replica() -> bool needs { std.sys.Env, std.sys.Fs } {
+    truthy_env("OMASEAL_REPLICA") || config_replica()
+}
+
+// --- Keys and refs ---
+
+pub fn esc_key_part(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 8u64)
+    for i: u64 in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 37u8 {
+            out.push(37u8)
+            out.push(50u8)
+            out.push(53u8)
+        } else if c == 47u8 {
+            out.push(37u8)
+            out.push(50u8)
+            out.push(70u8)
+        } else {
+            out.push(c)
+        }
+    }
+    let r: str = try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        _ => "",
+    }
+    r
+}
+
+pub fn unesc_key_part(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        if i + 2u64 < s.len() && s.byte(i) == 37u8 {
+            let a: u8 = s.byte(i + 1u64)
+            let b: u8 = s.byte(i + 2u64)
+            if a == 50u8 && b == 70u8 {
+                out.push(47u8)
+                i += 3u64
+                continue
+            }
+            if a == 50u8 && b == 53u8 {
+                out.push(37u8)
+                i += 3u64
+                continue
+            }
+        }
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    let r: str = try {
+        std.text.from_utf8_slice(out.view_of())?
+    } catch {
+        _ => "",
+    }
+    r
+}
+
+fn find_slash(s: str) -> Option<u64> {
+    for i: u64 in 0u64..s.len() {
+        if s.byte(i) == 47u8 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn item_key(service: str, account: str) -> str {
+    "${esc_key_part(service)}/${esc_key_part(account)}"
+}
+
+pub fn split_key(key: str) -> (str, str) fails { Error } {
+    let slash: u64 = match find_slash(key) {
+        .Some(i) => i,
+        .None => fail .Code { code: "bad_store", msg: "store key missing separator" },
+    }
+    if slash == 0u64 || slash + 1u64 >= key.len() {
+        fail .Code { code: "bad_store", msg: "store key has empty component" }
+    }
+    let rest: str = key[(slash + 1u64)..key.len()]
+    if rest.contains("/") {
+        fail .Code { code: "bad_store", msg: "store key has extra separator" }
+    }
+    (unesc_key_part(key[0u64..slash]), unesc_key_part(rest))
+}
+
+fn valid_component(s: str, allow_slash: bool) -> bool {
+    if s.len() == 0u64 || s.len() > 256u64 { return false }
+    for i: u64 in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 126u8 || c == 45u8
+            || (allow_slash && c == 47u8)
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn validate_component(label: str, s: str, allow_slash: bool) -> () fails { Error } {
+    if !valid_component(s, allow_slash) {
+        fail .Code { code: "invalid_name", msg: "invalid ${label} name" }
+    }
+}
+
+pub fn parse_credential_args(args: Vec<str>) -> (str, str) fails { Error } {
+    if args.len() == 1u64 {
+        let s: str = args[0u64]
+        if s.len() > 10u64 {
+            let prefix: str = s[0u64..10u64]
+            if std.text.ascii_lower_str(prefix.clone()) == "omaseal://" {
+                let rest: str = s[10u64..s.len()].clone()
+                let slash: u64 = match find_slash(rest) {
+                    .Some(i) => i,
+                    .None => fail .Code { code: "invalid_name", msg: "reference needs an account" },
+                }
+                if slash == 0u64 || slash + 1u64 >= rest.len() {
+                    fail .Code { code: "invalid_name", msg: "reference needs service and account" }
+                }
+                let svc: str = rest[0u64..slash].clone()
+                let acct: str = rest[(slash + 1u64)..rest.len()].clone()
+                return (svc, acct)
+            }
+        }
+    }
+    if args.len() != 2u64 {
+        fail .Code { code: "invalid_name", msg: "want <service> <account> or omaseal://<service>/<account>" }
+    }
+    (args[0u64].clone(), args[1u64].clone())
+}
+
+// --- JSON ---
+
+fn json_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    for i: u64 in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            let hex: str = "0123456789abcdef"
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 15u8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+fn json_push_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_str(std.text.show(v))
+}
+
+fn json_push_i64(mut out: std.bytes.Bytes, v: i64) {
+    out.push_str(std.text.show(v))
+}
+
+fn serialize_version(mut out: std.bytes.Bytes, ver: Version) {
+    out.push_str("{\"v\":")
+    json_push_u64(mut out, ver.v)
+    out.push_str(",\"ct\":")
+    json_push_str(mut out, ver.ct)
+    out.push_str(",\"created\":")
+    json_push_i64(mut out, ver.created)
+    out.push_str("}")
+}
+
+pub fn serialize_store(store: Store) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(626u64)
+    out.push_str("{\"format\":2,\"items\":[")
+    for i: u64 in 0u64..store.items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let it: Item = store.items[i]
+        out.push_str("{\"key\":")
+        json_push_str(mut out, it.key)
+        out.push_str(",\"ct\":")
+        json_push_str(mut out, it.ct)
+        out.push_str(",\"created\":")
+        json_push_i64(mut out, it.created)
+        out.push_str(",\"updated\":")
+        json_push_i64(mut out, it.updated)
+        if it.external {
+            out.push_str(",\"external\":true")
+        }
+        if it.versions.len() > 0u64 {
+            out.push_str(",\"versions\":[")
+            for j: u64 in 0u64..it.versions.len() {
+                if j > 0u64 { out.push_byte(44u8) }
+                serialize_version(mut out, it.versions[j])
+            }
+            out.push_byte(93u8)
+        }
+        if it.tomb {
+            out.push_str(",\"tomb\":true")
+        }
+        if it.last_v > 0u64 {
+            out.push_str(",\"last_v\":")
+            json_push_u64(mut out, it.last_v)
+        }
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    out.into_vec()
+}
+
+fn req_str(n: std.json.DocNode, field: str, code: str) -> str fails { Error } {
+    match n.get(field) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.clone(),
+            .None => fail .Code { code: code.clone(), msg: "store field ${field} is not a string" },
+        },
+        .None => fail .Code { code: code.clone(), msg: "store field ${field} is missing" },
+    }
+}
+
+fn req_i64(n: std.json.DocNode, field: str, code: str) -> i64 fails { Error } {
+    match n.get(field) {
+        .Some(v) => match v.as_i64() {
+            .Some(x) => x,
+            .None => match v.as_u64() {
+                .Some(x) => x.to_i64(),
+                .None => fail .Code { code: code.clone(), msg: "store field ${field} is not a number" },
+            },
+        },
+        .None => fail .Code { code: code.clone(), msg: "store field ${field} is missing" },
+    }
+}
+
+fn req_u64(n: std.json.DocNode, field: str, code: str) -> u64 fails { Error } {
+    match n.get(field) {
+        .Some(v) => match v.as_u64() {
+            .Some(x) => x,
+            .None => fail .Code { code: code.clone(), msg: "store field ${field} is not an unsigned number" },
+        },
+        .None => fail .Code { code: code.clone(), msg: "store field ${field} is missing" },
+    }
+}
+
+fn opt_u64(n: std.json.DocNode, field: str, code: str) -> u64 fails { Error } {
+    match n.get(field) {
+        .Some(v) => match v.as_u64() {
+            .Some(x) => x,
+            .None => fail .Code { code: code.clone(), msg: "store field ${field} is not an unsigned number" },
+        },
+        .None => 0u64,
+    }
+}
+
+fn opt_bool(n: std.json.DocNode, field: str, code: str) -> bool fails { Error } {
+    match n.get(field) {
+        .Some(v) => match v.as_bool() {
+            .Some(x) => x,
+            .None => fail .Code { code: code.clone(), msg: "store field ${field} is not a boolean" },
+        },
+        .None => false,
+    }
+}
+
+fn parse_version(n: std.json.DocNode, code: str) -> Version fails { Error } {
+    Version {
+        v: req_u64(n, "v", code.clone())?,
+        ct: req_str(n, "ct", code.clone())?,
+        created: req_i64(n, "created", code.clone())?,
+    }
+}
+
+fn empty_store() -> Store {
+    Store { format: 2u64, items: Vec.new() }
+}
+
+fn parse_format2(root: std.json.DocNode, code: str) -> Store fails { Error } {
+    let items_node: std.json.DocNode = match root.get("items") {
+        .Some(v) => v,
+        .None => fail .Code { code: code.clone(), msg: "store items missing" },
+    }
+    let items: Vec<Item> = Vec.new()
+    let elems: std.json.DocElems = items_node.elems()
+    while true {
+        let next: Option<std.json.DocNode> = elems.next(items_node)
+        match next {
+            .Some(n) => {
+                let versions_node: Option<std.json.DocNode> = n.get("versions")
+                let versions: Vec<Version> = Vec.new()
+                match versions_node {
+                    .Some(vn) => {
+                        let ve: std.json.DocElems = vn.elems()
+                        while true {
+                            let vnext: Option<std.json.DocNode> = ve.next(vn)
+                            match vnext {
+                                .Some(v) => versions.push(parse_version(v, code.clone())?),
+                                .None => break,
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+                items.push(Item {
+                    key: req_str(n, "key", code.clone())?,
+                    ct: req_str(n, "ct", code.clone())?,
+                    created: req_i64(n, "created", code.clone())?,
+                    updated: req_i64(n, "updated", code.clone())?,
+                    external: opt_bool(n, "external", code.clone())?,
+                    versions: versions,
+                    tomb: opt_bool(n, "tomb", code.clone())?,
+                    last_v: opt_u64(n, "last_v", code.clone())?,
+                })
+            },
+            .None => break,
+        }
+    }
+    Store { format: 2u64, items: items }
+}
+
+fn parse_format1(root: std.json.DocNode, code: str) -> Store fails { Error } {
+    let items_node: std.json.DocNode = match root.get("items") {
+        .Some(v) => v,
+        .None => fail .Code { code: code.clone(), msg: "legacy store items missing" },
+    }
+    let items: Vec<Item> = Vec.new()
+    let fields: std.json.DocFields = items_node.fields()
+    while true {
+        let next: Option<std.json.DocField> = fields.next(items_node)
+        match next {
+            .Some(f) => {
+                let key: str = f.key_str().clone()
+                let n: std.json.DocNode = f.value
+                let versions: Vec<Version> = Vec.new()
+                items.push(Item {
+                    key: unesc_key_part(key.clone()),
+                    ct: req_str(n, "ct", code.clone())?,
+                    created: req_i64(n, "created", code.clone())?,
+                    updated: req_i64(n, "updated", code.clone())?,
+                    external: false,
+                    versions: versions,
+                    tomb: false,
+                    last_v: 0u64,
+                })
+            },
+            .None => break,
+        }
+    }
+    Store { format: 2u64, items: items }
+}
+
+pub fn parse_store(bytes: [u8], code: str) -> Store fails { Error } {
+    if bytes.len() == 0u64 { return empty_store() }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(bytes)?
+    } catch {
+        _ => fail .Code { code: code.clone(), msg: "store.json is not valid JSON" },
+    }
+    let root: std.json.DocNode = doc.root()
+    let fmt_node: Option<std.json.DocNode> = root.get("format")
+    match fmt_node {
+        .Some(f) => {
+            let fmt: u64 = match f.as_u64() {
+                .Some(v) => v,
+                .None => fail .Code { code: code.clone(), msg: "store format is not a number" },
+            }
+            if fmt == 2u64 {
+                parse_format2(root, code.clone())?
+            } else if fmt == 1u64 {
+                let items_node: std.json.DocNode = match root.get("items") {
+                    .Some(v) => v,
+                    .None => fail .Code { code: code.clone(), msg: "store items missing" },
+                }
+                if items_node.is_array() { parse_format2(root, code.clone())? } else { parse_format1(root, code.clone())? }
+            } else {
+                fail .Code { code: code.clone(), msg: "unsupported store format" }
+            }
+        },
+        .None => {
+            let items_node: Option<std.json.DocNode> = root.get("items")
+            match items_node {
+                .Some(n) => if n.is_object() { parse_format1(root, code.clone())? } else { parse_format2(root, code.clone())? },
+                .None => empty_store(),
+            }
+        },
+    }
+}
+
+// --- Identity and recipients ---
+
+struct Recipients {
+    local_public: [u8; 32],
+    extras: Vec<[u8; 32]>,
+}
+
+fn identity_paths() -> (str, str) needs { std.sys.Env } fails { Error } {
+    let d: str = native_dir()?
+    ("${d}/identity.age", "${d}/identity.pub")
+}
+
+pub fn is_initialized() -> bool needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let (age_path, _) = identity_paths()?
+    exists(age_path)?
+}
+
+fn write_identity(secret: [u8; 32], pass: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { Error } {
+    let dir: str = native_dir()?
+    ensure_dir(dir)?
+    let secret_s: str = omaseal.age.identity_string(secret) catch { _ => fail age_err("identity encode failed") }
+    let pub_bytes: [u8; 32] = omaseal.age.identity_public(secret)
+    let pub_s: str = omaseal.age.recipient_string(pub_bytes) catch { _ => fail age_err("recipient encode failed") }
+    let plain: Vec<u8> = std.bytes.of_str(secret_s)
+    let blob: Vec<u8> = omaseal.age.encrypt_scrypt(pass, plain.view_of()) catch { _ => fail age_err("identity encryption failed") }
+    let (age_path, pub_path) = identity_paths()?
+    write_secure(age_path, blob)?
+    let pub_file: Vec<u8> = std.bytes.of_str("${pub_s}\n")
+    write_secure(pub_path, pub_file)?
+}
+
+pub fn init_store(pass: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { Error } {
+    if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
+    if pass.len() == 0u64 { fail .Code { code: "passphrase_required", msg: "passphrase cannot be empty" } }
+    if is_initialized()? { fail .Code { code: "already_initialized", msg: "native store already initialized" } }
+    let id: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail age_err("identity generation failed") }
+    write_identity(id.secret, pass)?
+}
+
+fn unwrap_identity_with(pass: str) -> omaseal.age.Identity needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let (age_path, _) = identity_paths()?
+    if !exists(age_path)? {
+        fail .Code { code: "store_uninitialized", msg: "native store is not initialized" }
+    }
+    let blob: Vec<u8> = read_file(age_path)?
+    let plain: Vec<u8> = omaseal.age.decrypt_scrypt(pass, blob.view_of()) catch { _ => fail .Code { code: "unlock_denied", msg: "wrong passphrase" } }
+    let secret_s: str = try {
+        std.text.from_utf8_slice(plain.view_of())?
+    } catch {
+        _ => fail .Code { code: "bad_identity", msg: "identity plaintext is not UTF-8" },
+    }
+    let secret: [u8; 32] = omaseal.age.identity_from_string(secret_s) catch { _ => fail .Code { code: "bad_identity", msg: "identity is not a valid age secret key" } }
+    let public: [u8; 32] = omaseal.age.identity_public(secret)
+    omaseal.age.Identity { secret: secret, public: public }
+}
+
+pub fn unwrap_identity() -> omaseal.age.Identity needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let pass: str = passphrase()?
+    unwrap_identity_with(pass)?
+}
+
+fn read_local_public() -> [u8; 32] needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let (_, pub_path) = identity_paths()?
+    if !exists(pub_path)? { fail .Code { code: "store_uninitialized", msg: "identity.pub is missing" } }
+    let t: str = read_text(pub_path)?
+    let s: str = t.trim()
+    omaseal.age.recipient_from_string(s) catch { _ => fail .Code { code: "bad_recipient", msg: "identity.pub is not a valid age recipient" } }
+}
+
+fn valid_extra_name(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 64u64 { return false }
+    let c0: u8 = s.byte(0u64)
+    let first: bool = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) || (c0 >= 48u8 && c0 <= 57u8)
+    if !first { return false }
+    for i: u64 in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        let ok: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn read_recipients(local: [u8; 32]) -> Recipients needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let d: str = native_dir()?
+    let path: str = "${d}/recipients.json"
+    let extras: Vec<[u8; 32]> = Vec.new()
+    if exists(path)? {
+        let bytes: Vec<u8> = read_file(path)?
+        let doc: std.json.Doc = try {
+            std.json.Doc.parse_bytes(bytes.view_of())?
+        } catch {
+            _ => fail .Code { code: "bad_recipients", msg: "recipients.json is not valid JSON" },
+        }
+        let root: std.json.DocNode = doc.root()
+        let arr: std.json.DocNode = match root.get("recipients") {
+            .Some(v) => v,
+            .None => fail .Code { code: "bad_recipients", msg: "recipients array is missing" },
+        }
+        if !arr.is_array() { fail .Code { code: "bad_recipients", msg: "recipients must be an array" } }
+        let elems: std.json.DocElems = arr.elems()
+        while true {
+            let next: Option<std.json.DocNode> = elems.next(arr)
+            match next {
+                .Some(n) => {
+                    let name: str = req_str(n, "name", "bad_recipients")?
+                    if !valid_extra_name(name) {
+                        fail .Code { code: "bad_recipients", msg: "invalid extra recipient name" }
+                    }
+                    let pubkey: str = req_str(n, "pubkey", "bad_recipients")?
+                    let pk: [u8; 32] = omaseal.age.recipient_from_string(pubkey) catch { _ => fail .Code { code: "bad_recipients", msg: "invalid extra recipient public key" } }
+                    if pk != local { extras.push(pk) }
+                },
+                .None => break,
+            }
+        }
+    }
+    Recipients { local_public: local, extras: extras }
+}
+
+// --- Envelope encryption ---
+
+fn encrypt_envelope(service: str, account: str, secret: str, local: [u8; 32]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { Error } {
+    let r: Recipients = read_recipients(local)?
+    let recs: Vec<omaseal.age.Recipient> = Vec.new()
+    recs.push(omaseal.age.Recipient { public: r.local_public })
+    for i: u64 in 0u64..r.extras.len() {
+        recs.push(omaseal.age.Recipient { public: r.extras[i] })
+    }
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(secret.len() + 1024u64)
+    plain.push_str("{\"s\":")
+    json_push_str(mut plain, service)
+    plain.push_str(",\"a\":")
+    json_push_str(mut plain, account)
+    plain.push_str(",\"v\":")
+    json_push_str(mut plain, secret)
+    plain.push_byte(125u8)
+    let ct: Vec<u8> = omaseal.age.encrypt_x25519(recs.view_of(), plain.view_of()) catch { _ => fail age_err("envelope encryption failed") }
+    omaseal.age.base64_standard_encode(ct.view_of())
+}
+
+fn decrypt_envelope(service: str, account: str, ct_b64: str, id: omaseal.age.Identity) -> str needs { std.sys.Fs } fails { Error } {
+    let ct: Vec<u8> = omaseal.age.base64_standard_decode(ct_b64) catch { _ => fail age_err("invalid envelope ciphertext") }
+    let ids: Vec<omaseal.age.Identity> = Vec.with_capacity(1u64)
+    ids.push(id)
+    let plain: Vec<u8> = omaseal.age.decrypt_x25519(ct.view_of(), ids.view_of()) catch { _ => fail .Code { code: "decrypt_failed", msg: "envelope decryption failed" } }
+    let txt: str = try {
+        std.text.from_utf8_slice(plain.view_of())?
+    } catch {
+        _ => fail .Code { code: "tampered", msg: "envelope is not UTF-8" },
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(txt)?
+    } catch {
+        _ => fail .Code { code: "tampered", msg: "envelope is not valid JSON" },
+    }
+    let root: std.json.DocNode = doc.root()
+    let s: str = req_str(root, "s", "tampered")?
+    let a: str = req_str(root, "a", "tampered")?
+    let v: str = req_str(root, "v", "tampered")?
+    if s != service || a != account {
+        fail .Code { code: "tampered", msg: "envelope name binding mismatch" }
+    }
+    v
+}
+
+// --- Store IO ---
+
+fn store_path() -> str needs { std.sys.Env } fails { Error } {
+    let d: str = native_dir()?
+    "${d}/store.json"
+}
+
+fn lock_path() -> str needs { std.sys.Env } fails { Error } {
+    let d: str = native_dir()?
+    "${d}/store.lock"
+}
+
+fn read_store_unlocked(code: str) -> Store needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let path: str = store_path()?
+    if !exists(path)? { return empty_store() }
+    let bytes: Vec<u8> = read_file(path)?
+    parse_store(bytes.view_of(), code)?
+}
+
+fn write_store_unlocked(store: Store) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let path: str = store_path()?
+    write_secure(path, serialize_store(store))?
+}
+
+fn acquire_lock() -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let d: str = native_dir()?
+    ensure_dir(d)?
+    let path: str = lock_path()?
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot open store lock" },
+    }
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !locked {
+        std.sys.Fs.close_quiet(fd)
+        fail .Code { code: "io_error", msg: "cannot lock store" }
+    }
+    try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+    } catch {
+        _ => {},
+    }
+    (fd, path)
+}
+
+fn find_item(store: Store, key: str) -> Option<u64> {
+    for i: u64 in 0u64..store.items.len() {
+        if store.items[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn clone_versions(vs: Vec<Version>) -> Vec<Version> {
+    let out: Vec<Version> = Vec.with_capacity(vs.len())
+    for i: u64 in 0u64..vs.len() {
+        let v: Version = vs[i]
+        out.push(Version { v: v.v, ct: v.ct.clone(), created: v.created })
+    }
+    out
+}
+
+fn latest_version(old: Item) -> u64 {
+    if old.versions.len() > 0u64 {
+        old.versions[old.versions.len() - 1u64].v
+    } else if old.last_v > 0u64 {
+        old.last_v
+    } else {
+        0u64
+    }
+}
+
+pub fn set_secret(service: str, account: str, secret: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { Error } {
+    if service.len() == 0u64 || account.len() == 0u64 || secret.len() == 0u64 {
+        fail .Code { code: "invalid_name", msg: "service, account, and secret must be non-empty" }
+    }
+    if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
+    if !is_initialized()? {
+        let p: str = passphrase()?
+        init_store(p)?
+    }
+    let local: [u8; 32] = read_local_public()?
+    let key: str = item_key(service, account)
+    let (fd, _) = acquire_lock()?
+    defer std.sys.Fs.close_quiet(fd)
+    let store: Store = read_store_unlocked("bad_store")?
+    let now: i64 = now_unix()
+    let ct: str = encrypt_envelope(service, account, secret, local)?
+    let found: Option<u64> = find_item(store, key)
+    match found {
+        .Some(idx) => {
+            let old: Item = store.items[idx]
+            let vs: Vec<Version> = clone_versions(old.versions)
+            let old_ct: str = old.ct.clone()
+            let old_updated: i64 = old.updated
+            if vs.len() == 0u64 && old_ct.len() > 0u64 {
+                vs.push(Version { v: 1u64, ct: old_ct, created: old_updated })
+            }
+            let last: u64 = if vs.len() > 0u64 { vs[vs.len() - 1u64].v } else if old.last_v > 0u64 { old.last_v } else { 0u64 }
+            let next_v: u64 = last + 1u64
+            vs.push(Version { v: next_v, ct: ct.clone(), created: now })
+            let updated_item: Item = Item {
+                key: key.clone(),
+                ct: ct,
+                created: old.created,
+                updated: now,
+                external: false,
+                versions: vs,
+                tomb: false,
+                last_v: 0u64,
+            }
+            store.items[idx] = updated_item
+        },
+        .None => {
+            let vs: Vec<Version> = Vec.with_capacity(1u64)
+            vs.push(Version { v: 1u64, ct: ct.clone(), created: now })
+            store.items.push(Item {
+                key: key,
+                ct: ct,
+                created: now,
+                updated: now,
+                external: false,
+                versions: vs,
+                tomb: false,
+                last_v: 0u64,
+            })
+        },
+    }
+    sort_items(mut store)
+    write_store_unlocked(store)?
+}
+
+fn str_gt(a: str, b: str) -> bool {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i: u64 in 0u64..n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        if x > y { return true }
+        if x < y { return false }
+    }
+    a.len() > b.len()
+}
+
+fn clone_item(it: Item) -> Item {
+    Item {
+        key: it.key.clone(),
+        ct: it.ct.clone(),
+        created: it.created,
+        updated: it.updated,
+        external: it.external,
+        versions: clone_versions(it.versions),
+        tomb: it.tomb,
+        last_v: it.last_v,
+    }
+}
+
+fn sort_items(mut store: Store) {
+    let i: u64 = 1u64
+    while i < store.items.len() {
+        let j: u64 = i
+        while j > 0u64 && str_gt(store.items[j - 1u64].key, store.items[j].key) {
+            let tmp: Item = clone_item(store.items[j - 1u64])
+            let moved: Item = clone_item(store.items[j])
+            store.items[j - 1u64] = moved
+            store.items[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+pub fn get_secret(service: str, account: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if service.len() == 0u64 || account.len() == 0u64 {
+        fail .Code { code: "invalid_name", msg: "service and account must be non-empty" }
+    }
+    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
+    let store: Store = read_store_unlocked("bad_store")?
+    let key: str = item_key(service, account)
+    let idx: u64 = match find_item(store, key) {
+        .Some(i) => i,
+        .None => fail .Code { code: "not_found", msg: "secret not found" },
+    }
+    if store.items[idx].tomb {
+        fail .Code { code: "not_found", msg: "secret not found" }
+    }
+    let ct: str = store.items[idx].ct.clone()
+    if ct.len() == 0u64 {
+        fail .Code { code: "not_found", msg: "secret has no ciphertext" }
+    }
+    let id: omaseal.age.Identity = unwrap_identity()?
+    decrypt_envelope(service, account, ct, id)?
+}
+
+pub fn delete_secret(service: str, account: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+    if service.len() == 0u64 || account.len() == 0u64 {
+        fail .Code { code: "invalid_name", msg: "service and account must be non-empty" }
+    }
+    if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
+    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
+    let key: str = item_key(service, account)
+    let (fd, _) = acquire_lock()?
+    defer std.sys.Fs.close_quiet(fd)
+    let store: Store = read_store_unlocked("bad_store")?
+    let idx: u64 = match find_item(store, key) {
+        .Some(i) => i,
+        .None => fail .Code { code: "not_found", msg: "secret not found" },
+    }
+    if store.items[idx].tomb {
+        fail .Code { code: "not_found", msg: "secret not found" }
+    }
+    store.items[idx].tomb = true
+    store.items[idx].updated = now_unix()
+    write_store_unlocked(store)?
+}
+
+pub fn purge_secret(service: str, account: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+    if service.len() == 0u64 || account.len() == 0u64 {
+        fail .Code { code: "invalid_name", msg: "service and account must be non-empty" }
+    }
+    if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
+    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
+    let key: str = item_key(service, account)
+    let (fd, _) = acquire_lock()?
+    defer std.sys.Fs.close_quiet(fd)
+    let store: Store = read_store_unlocked("bad_store")?
+    let idx: u64 = match find_item(store, key) {
+        .Some(i) => i,
+        .None => fail .Code { code: "not_found", msg: "secret not found" },
+    }
+    let old: Item = store.items[idx]
+    let has_ct: bool = old.ct.len() > 0u64 || versions_have_ct(old.versions)
+    if !has_ct {
+        fail .Code { code: "not_found", msg: "secret not found" }
+    }
+    let last: u64 = if old.versions.len() > 0u64 {
+        old.versions[old.versions.len() - 1u64].v
+    } else if old.last_v > 0u64 { old.last_v } else { 1u64 }
+    let empty_vs: Vec<Version> = Vec.new()
+    store.items[idx] = Item {
+        key: old.key.clone(),
+        ct: "",
+        created: old.created,
+        updated: now_unix(),
+        external: old.external,
+        versions: empty_vs,
+        tomb: true,
+        last_v: last,
+    }
+    write_store_unlocked(store)?
+}
+
+fn versions_have_ct(vs: Vec<Version>) -> bool {
+    for i: u64 in 0u64..vs.len() {
+        if vs[i].ct.len() > 0u64 { return true }
+    }
+    false
+}
+
+pub fn list_items(service_filter: str, have_filter: bool) -> Vec<ListItem> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let store: Store = read_store_unlocked("bad_store")?
+    let out: Vec<ListItem> = Vec.new()
+    sort_items(mut store)
+    for i: u64 in 0u64..store.items.len() {
+        let it: Item = store.items[i]
+        if it.tomb { continue }
+        let (service, account) = split_key(it.key)?
+        if have_filter && service != service_filter { continue }
+        let version: u64 = if it.versions.len() > 0u64 {
+            it.versions[it.versions.len() - 1u64].v
+        } else if it.last_v > 0u64 { it.last_v } else { 1u64 }
+        out.push(ListItem {
+            service: service,
+            account: account,
+            label: "OmaSeal: ${service} / ${account}",
+            owned: !it.external,
+            version: version,
+            created: it.created,
+            updated: it.updated,
+        })
+    }
+    out
+}
+
+pub fn history(service: str, account: str) -> (Vec<VersionInfo>, bool) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let store: Store = read_store_unlocked("bad_store")?
+    let key: str = item_key(service, account)
+    let idx: u64 = match find_item(store, key) {
+        .Some(i) => i,
+        .None => fail .Code { code: "not_found", msg: "secret not found" },
+    }
+    let it: Item = store.items[idx]
+    let out: Vec<VersionInfo> = Vec.new()
+    if it.versions.len() > 0u64 {
+        let i: u64 = it.versions.len()
+        while i > 0u64 {
+            i -= 1u64
+            let v: Version = it.versions[i]
+            out.push(VersionInfo { v: v.v, created: v.created, active: !it.tomb && i == it.versions.len() - 1u64 })
+        }
+    } else if it.ct.len() > 0u64 {
+        out.push(VersionInfo { v: 1u64, created: it.updated, active: !it.tomb })
+    }
+    (out, it.tomb)
+}
+
+pub fn get_version(service: str, account: str, n: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let store: Store = read_store_unlocked("bad_store")?
+    let key: str = item_key(service, account)
+    let idx: u64 = match find_item(store, key) {
+        .Some(i) => i,
+        .None => fail .Code { code: "not_found", msg: "secret version not found" },
+    }
+    let it: Item = store.items[idx]
+    let ct: str = find_version_ct(it, n)
+    if ct.len() == 0u64 {
+        fail .Code { code: "not_found", msg: "secret version not found" }
+    }
+    let id: omaseal.age.Identity = unwrap_identity()?
+    decrypt_envelope(service, account, ct, id)?
+}
+
+fn find_version_ct(it: Item, n: u64) -> str {
+    for i: u64 in 0u64..it.versions.len() {
+        if it.versions[i].v == n {
+            let c: str = it.versions[i].ct.clone()
+            return c
+        }
+    }
+    if n == 1u64 && it.versions.len() == 0u64 && it.ct.len() > 0u64 {
+        return it.ct.clone()
+    }
+    ""
+}
+
+pub fn json_escape(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    json_push_str(mut out, s)
+    let r: str = try {
+        out.to_str()?
+    } catch {
+        _ => "",
+    }
+    r
+}
+
+pub fn fmt_unix(sec: i64) -> str {
+    let epoch: std.time.Timestamp = try {
+        std.time.parse_rfc3339("1970-01-01T00:00:00Z")?
+    } catch {
+        _ => return "",
+    }
+    let ts: std.time.Timestamp = try {
+        std.time.add(epoch, std.time.seconds(sec))?
+    } catch {
+        _ => return "",
+    }
+    std.time.format_rfc3339(ts)
+}
+
+pub fn list_json(items: Vec<ListItem>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_byte(91u8)
+    for i: u64 in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let it: ListItem = items[i]
+        out.push_str("{\"service\":")
+        json_push_str(mut out, it.service)
+        out.push_str(",\"account\":")
+        json_push_str(mut out, it.account)
+        out.push_str(",\"label\":")
+        json_push_str(mut out, it.label)
+        out.push_str(",\"created_at\":")
+        json_push_str(mut out, fmt_unix(it.created))
+        out.push_str(",\"updated_at\":")
+        json_push_str(mut out, fmt_unix(it.updated))
+        out.push_str(",\"owned\":")
+        if it.owned { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"version\":")
+        json_push_u64(mut out, it.version)
+        out.push_byte(125u8)
+    }
+    out.push_byte(93u8)
+    let r: str = try {
+        out.to_str()?
+    } catch {
+        _ => "[]",
+    }
+    r
+}
+
+pub struct RecipientInfo {
+    name: str,
+    pubkey: str,
+    local: bool,
+}
+
+fn load_named_recipients(path: str) -> Vec<RecipientInfo> needs { std.sys.Fs } fails { Error } {
+    let outv: Vec<RecipientInfo> = Vec.new()
+    if !exists(path)? { return outv }
+    let bytes: Vec<u8> = read_file(path)?
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_bytes(bytes.view_of())?
+    } catch {
+        _ => fail .Code { code: "bad_recipients", msg: "recipients.json is not valid JSON" },
+    }
+    let root: std.json.DocNode = doc.root()
+    let arr: std.json.DocNode = match root.get("recipients") {
+        .Some(v) => v,
+        .None => fail .Code { code: "bad_recipients", msg: "recipients array is missing" },
+    }
+    if !arr.is_array() { fail .Code { code: "bad_recipients", msg: "recipients must be an array" } }
+    let elems: std.json.DocElems = arr.elems()
+    while true {
+        let next: Option<std.json.DocNode> = elems.next(arr)
+        match next {
+            .Some(n) => {
+                let name: str = req_str(n, "name", "bad_recipients")?
+                if !valid_extra_name(name) {
+                    fail .Code { code: "bad_recipients", msg: "invalid extra recipient name" }
+                }
+                let pubkey: str = req_str(n, "pubkey", "bad_recipients")?
+                omaseal.age.recipient_from_string(pubkey) catch { _ => fail .Code { code: "bad_recipients", msg: "invalid extra recipient public key" } }
+                outv.push(RecipientInfo { name: name, pubkey: pubkey, local: false })
+            },
+            .None => break,
+        }
+    }
+    outv
+}
+
+fn recipients_path() -> str needs { std.sys.Env } fails { Error } {
+    let d: str = native_dir()?
+    "${d}/recipients.json"
+}
+
+fn write_recipients_list(extras: Vec<RecipientInfo>) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"recipients\":[")
+    for i: u64 in 0u64..extras.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        let e: RecipientInfo = extras[i]
+        out.push_str("{\"name\":")
+        json_push_str(mut out, e.name)
+        out.push_str(",\"pubkey\":")
+        json_push_str(mut out, e.pubkey)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+    let path: str = recipients_path()?
+    write_secure(path, out.into_vec())?
+}
+
+pub fn recipients_list() -> Vec<RecipientInfo> needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
+    let outv: Vec<RecipientInfo> = Vec.new()
+    let local_s: str = omaseal.age.recipient_string(read_local_public()?) catch { _ => fail age_err("local recipient encode failed") }
+    outv.push(RecipientInfo { name: "local".clone(), pubkey: local_s, local: true })
+    let path: str = recipients_path()?
+    let extras: Vec<RecipientInfo> = load_named_recipients(path)?
+    for i: u64 in 0u64..extras.len() {
+        let e: RecipientInfo = extras[i]
+        outv.push(RecipientInfo { name: e.name.clone(), pubkey: e.pubkey.clone(), local: e.local })
+    }
+    outv
+}
+
+pub fn local_recipient_string() -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
+    omaseal.age.recipient_string(read_local_public()?) catch { _ => fail age_err("local recipient encode failed") }
+}
+
+pub fn add_recipient(name: str, pubkey: str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
+    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
+    if !valid_extra_name(name) { fail .Code { code: "invalid_name", msg: "invalid recipient name" } }
+    let pk: [u8; 32] = omaseal.age.recipient_from_string(pubkey) catch { _ => fail .Code { code: "invalid_recipient", msg: "invalid age recipient" } }
+    let local: [u8; 32] = read_local_public()?
+    if pk == local { fail .Code { code: "invalid_recipient", msg: "local public key is always included" } }
+    let path: str = recipients_path()?
+    let (fd, _) = acquire_lock()?
+    defer std.sys.Fs.close_quiet(fd)
+    let extras: Vec<RecipientInfo> = load_named_recipients(path.clone())?
+    for i: u64 in 0u64..extras.len() {
+        if extras[i].name == name { fail .Code { code: "duplicate_recipient", msg: "recipient name already exists" } }
+        let existing: [u8; 32] = omaseal.age.recipient_from_string(extras[i].pubkey) catch { _ => fail .Code { code: "bad_recipients", msg: "existing recipient is invalid" } }
+        if existing == pk { fail .Code { code: "duplicate_recipient", msg: "recipient public key already exists" } }
+    }
+    extras.push(RecipientInfo { name: name.clone(), pubkey: pubkey.clone(), local: false })
+    write_recipients_list(extras)?
+}
+
+pub fn remove_recipient(ident: str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
+    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
+    let path: str = recipients_path()?
+    let (fd, _) = acquire_lock()?
+    defer std.sys.Fs.close_quiet(fd)
+    let extras: Vec<RecipientInfo> = load_named_recipients(path.clone())?
+    let kept: Vec<RecipientInfo> = Vec.new()
+    for i: u64 in 0u64..extras.len() {
+        let e: RecipientInfo = extras[i]
+        if e.name == ident || e.pubkey == ident {
+            // skip matched entry
+        } else {
+            kept.push(RecipientInfo { name: e.name.clone(), pubkey: e.pubkey.clone(), local: false })
+        }
+    }
+    if kept.len() == extras.len() {
+        fail .Code { code: "not_found", msg: "recipient not found" }
+    }
+    write_recipients_list(kept)?
+}

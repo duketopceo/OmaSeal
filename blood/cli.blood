@@ -1,0 +1,410 @@
+namespace omaseal.cli
+
+// Pre-alpha Blood rewrite of the OmaSeal native store CLI.
+// The age implementation and store are unaudited. Do not use in production.
+
+fn err(msg: str) -> omaseal.store.Error {
+    omaseal.store.Error.Code { code: "cli_error", msg: msg.clone() }
+}
+
+fn out(s: str) needs { std.sys.Stdio } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    let _ = try {
+        std.sys.Stdio.write_out_or_broken_pipe(b.view_of())?
+    } catch {
+        _ => false,
+    }
+    ()
+}
+
+fn eout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn tail(args: Vec<str>, start: u64) -> Vec<str> {
+    let outv: Vec<str> = Vec.with_capacity(if args.len() > start { args.len() - start } else { 0u64 })
+    let i: u64 = start
+    while i < args.len() {
+        outv.push(args[i].clone())
+        i += 1u64
+    }
+    outv
+}
+
+fn usage() needs { std.sys.Stdio } {
+    let text: str = "omaseal-blood 0.1.0 (pre-alpha, unaudited, not for production)\nusage:\n  omaseal-blood init\n  omaseal-blood set <service> <account>        secret on stdin\n  omaseal-blood set omaseal://<service>/<account>\n  omaseal-blood get <service> <account>\n  omaseal-blood get --version <N> <service> <account>\n  omaseal-blood getver <N> <service> <account>\n  omaseal-blood history <service> <account>\n  omaseal-blood del <service> <account>\n  omaseal-blood purge <service> <account>\n  omaseal-blood list [service] [--json]\n  omaseal-blood recipients local\n  omaseal-blood recipients list [--json]\n  omaseal-blood recipients add <age1...> --name <name>\n  omaseal-blood recipients rm <name|age1...>\n  omaseal-blood version\n"
+    out(text)
+}
+
+fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name)
+}
+
+fn required_pass() -> str needs { std.sys.Env } fails { omaseal.store.Error } {
+    let p: Option<str> = env_nonempty("OMASEAL_PASSPHRASE")
+    match p {
+        .Some(v) => v,
+        .None => fail omaseal.store.Error.Code { code: "passphrase_required", msg: "set OMASEAL_PASSPHRASE (noninteractive builds have no TTY or keychain prompt)" },
+    }
+}
+
+fn read_stdin_secret() -> str needs { std.sys.Stdio } fails { omaseal.store.Error } {
+    let buf: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(16u64 * 1024u64 * 1024u64)?
+    } catch {
+        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot read secret from stdin" },
+    }
+    let v: Vec<u8> = buf.into_vec()
+    let n: u64 = if v.len() > 0u64 && v[v.len() - 1u64] == 10u8 { v.len() - 1u64 } else { v.len() }
+    let plain: Vec<u8> = Vec.with_capacity(n)
+    for i: u64 in 0u64..n {
+        plain.push(v[i])
+    }
+    let s: str = try {
+        std.text.from_utf8_slice(plain.view_of())?
+    } catch {
+        _ => fail omaseal.store.Error.Code { code: "malformed", msg: "secret is not valid UTF-8" },
+    }
+    s
+}
+
+fn read_path(path: str) -> Vec<u8> needs { std.sys.Fs } fails { omaseal.store.Error } {
+    let b: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot read input file" },
+    }
+    b
+}
+
+fn read_path_text(path: str) -> str needs { std.sys.Fs } fails { omaseal.store.Error } {
+    let s: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot read input text file" },
+    }
+    s
+}
+
+fn write_path(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { omaseal.store.Error } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot write output file" },
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot open output file" },
+    }
+    defer std.sys.Fs.close_quiet(fd)
+    try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+    } catch {
+        _ => {},
+    }
+}
+
+fn parse_version_num(s: str) -> u64 fails { omaseal.store.Error } {
+    let n: u64 = try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => fail omaseal.store.Error.Code { code: "invalid_version", msg: "version must be a positive integer" },
+    }
+    if n == 0u64 {
+        fail omaseal.store.Error.Code { code: "invalid_version", msg: "version must be a positive integer" }
+    }
+    n
+}
+
+fn parse_creds(rest: Vec<str>) -> (str, str) fails { omaseal.store.Error } {
+    omaseal.store.parse_credential_args(rest)?
+}
+
+fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { omaseal.store.Error } {
+    if args.len() < 1u64 {
+        usage()
+        return 2u8
+    }
+    let cmd: str = args[0].clone()
+    if cmd == "version" || cmd == "--version" {
+        out("omaseal-blood 0.1.0 pre-alpha unaudited\n")
+        return 0u8
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        usage()
+        return 0u8
+    }
+    let rest: Vec<str> = tail(args, 1u64)
+    if cmd == "init" {
+        if rest.len() != 0u64 {
+            fail err("init takes no arguments")
+        }
+        let pass: str = required_pass()?
+        omaseal.store.init_store(pass)?
+        out("ok initialized\n")
+        return 0u8
+    }
+    if cmd == "set" {
+        let (service, account) = parse_creds(rest)?
+        omaseal.store.validate_component("service", service, false)?
+        omaseal.store.validate_component("account", account, true)?
+        let secret: str = read_stdin_secret()?
+        if secret.len() == 0u64 {
+            fail err("secret cannot be empty")
+        }
+        omaseal.store.set_secret(service, account, secret)?
+        out("ok saved ${service}/${account}\n")
+        return 0u8
+    }
+    if cmd == "get" {
+        if rest.len() >= 1u64 && rest[0] == "--version" {
+            if rest.len() != 4u64 {
+                fail err("want --version <N> <service> <account>")
+            }
+            let n: u64 = parse_version_num(rest[1])?
+            let (service, account) = parse_creds(tail(rest, 2u64))?
+            let value: str = omaseal.store.get_version(service, account, n)?
+            out(value)
+            return 0u8
+        }
+        let (service, account) = parse_creds(rest)?
+        let value: str = omaseal.store.get_secret(service, account)?
+        out(value)
+        return 0u8
+    }
+    if cmd == "getver" {
+        if rest.len() != 3u64 {
+            fail err("want <N> <service> <account>")
+        }
+        let n: u64 = parse_version_num(rest[0])?
+        let (service, account) = parse_creds(tail(rest, 1u64))?
+        let value: str = omaseal.store.get_version(service, account, n)?
+        out(value)
+        return 0u8
+    }
+    if cmd == "history" {
+        let (service, account) = parse_creds(rest)?
+        let (vers, tomb) = omaseal.store.history(service, account)?
+        if tomb {
+            if vers.len() == 0u64 {
+                out("(deleted — history purged)\n")
+            } else {
+                out("(deleted — history retained)\n")
+            }
+        }
+        for i: u64 in 0u64..vers.len() {
+            let v: omaseal.store.VersionInfo = vers[i]
+            let marker: str = if v.active { "* " } else { "  " }
+            out("${marker}v${v.v}  ${omaseal.store.fmt_unix(v.created)}\n")
+        }
+        return 0u8
+    }
+    if cmd == "del" || cmd == "delete" {
+        let (service, account) = parse_creds(rest)?
+        omaseal.store.delete_secret(service, account)?
+        out("ok deleted ${service}/${account}\n")
+        return 0u8
+    }
+    if cmd == "purge" {
+        let (service, account) = parse_creds(rest)?
+        omaseal.store.purge_secret(service, account)?
+        out("ok purged ${service}/${account}\n")
+        return 0u8
+    }
+    if cmd == "list" {
+        let mjw: bool = false
+        let positionals: Vec<str> = Vec.new()
+        for i: u64 in 0u64..rest.len() {
+            let a: str = rest[i]
+            if a == "--json" {
+                mjw = true
+            } else if a.starts_with("-") {
+                fail err("unknown list flag")
+            } else {
+                positionals.push(a.clone())
+            }
+        }
+        if positionals.len() > 1u64 {
+            fail err("list takes at most one service")
+        }
+        let have_service: bool = positionals.len() == 1u64
+        let service: str = if have_service { positionals[0].clone() } else { "" }
+        let items: Vec<omaseal.store.ListItem> = omaseal.store.list_items(service, have_service)?
+        if mjw {
+            out(omaseal.store.list_json(items))
+            out("\n")
+            return 0u8
+        }
+        if items.len() == 0u64 {
+            out("No secrets stored.\n")
+            return 0u8
+        }
+        out("SERVICE\tACCOUNT\tLABEL\n")
+        for i: u64 in 0u64..items.len() {
+            let it: omaseal.store.ListItem = items[i]
+            out("${it.service}\t${it.account}\t${it.label}\n")
+        }
+        return 0u8
+    }
+    if cmd == "recipients" {
+        if rest.len() < 1u64 {
+            fail err("want recipients local|list|add|rm")
+        }
+        let sub: str = rest[0].clone()
+        let rargs: Vec<str> = tail(rest, 1u64)
+        if sub == "local" {
+            if rargs.len() != 0u64 { fail err("recipients local takes no arguments") }
+            out("${omaseal.store.local_recipient_string()?}\n")
+            return 0u8
+        }
+        if sub == "list" {
+            let mjw: bool = false
+            for i: u64 in 0u64..rargs.len() {
+                if rargs[i] == "--json" {
+                    mjw = true
+                } else {
+                    fail err("unknown recipients list flag")
+                }
+            }
+            let all: Vec<omaseal.store.RecipientInfo> = omaseal.store.recipients_list()?
+            let local_key: str = omaseal.store.local_recipient_string()?
+            let replica: bool = omaseal.store.is_replica()
+            if mjw {
+                let j: str = "{\"local\":${omaseal.store.json_escape(local_key)},\"replica\":${if replica { "true" } else { "false" }},\"recipients\":["
+                out(j)
+                let first: bool = true
+                for i: u64 in 0u64..all.len() {
+                    let e: omaseal.store.RecipientInfo = all[i]
+                    if !e.local {
+                        if !first { out(",") }
+                        first = false
+                        out("{\"name\":${omaseal.store.json_escape(e.name)},\"pubkey\":${omaseal.store.json_escape(e.pubkey)}}")
+                    }
+                }
+                out("]}\n")
+                return 0u8
+            }
+            out("LOCAL  ${local_key}\n")
+            if replica { out("(replica — read-only)\n") }
+            let extra_count: u64 = 0u64
+            for i: u64 in 0u64..all.len() {
+                let e: omaseal.store.RecipientInfo = all[i]
+                if !e.local {
+                    out("${e.name}  ${e.pubkey}\n")
+                    extra_count += 1u64
+                }
+            }
+            if extra_count == 0u64 {
+                eout("no additional recipients — add one with `omaseal-blood recipients add <age1…> --name <name>`")
+            }
+            return 0u8
+        }
+        if sub == "add" {
+            let name: str = ""
+            let pk: str = ""
+            let i: u64 = 0u64
+            while i < rargs.len() {
+                if rargs[i] == "--name" {
+                    if i + 1u64 >= rargs.len() { fail err("want --name <name>") }
+                    name = rargs[i + 1u64].clone()
+                    i += 2u64
+                } else if rargs[i].starts_with("-") {
+                    fail err("unknown recipients add flag")
+                } else {
+                    if pk.len() != 0u64 { fail err("want one age recipient") }
+                    pk = rargs[i].clone()
+                    i += 1u64
+                }
+            }
+            if pk.len() == 0u64 || name.len() == 0u64 {
+                fail err("want recipients add <age1...> --name <name>")
+            }
+            omaseal.store.add_recipient(name, pk)?
+            out("ok added recipient ${name}\n")
+            return 0u8
+        }
+        if sub == "rm" || sub == "remove" {
+            if rargs.len() != 1u64 { fail err("want recipients rm <name|age1...>") }
+            omaseal.store.remove_recipient(rargs[0])?
+            out("ok removed recipient\n")
+            return 0u8
+        }
+        fail err("unknown recipients command; want local|list|add|rm")
+    }
+    if cmd == "age-keygen" {
+        if rest.len() != 2u64 {
+            fail err("age-keygen <identity_out> <recipient_out>")
+        }
+        let id: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail err("key generation failed") }
+        let secret_s: str = omaseal.age.identity_string(id.secret) catch { _ => fail err("identity encoding failed") }
+        let pub_s: str = omaseal.age.recipient_string(id.public) catch { _ => fail err("recipient encoding failed") }
+        write_path(rest[0], std.bytes.of_str("${secret_s}\n"))?
+        write_path(rest[1], std.bytes.of_str("${pub_s}\n"))?
+        return 0u8
+    }
+    if cmd == "age-encrypt-x25519" {
+        if rest.len() != 3u64 {
+            fail err("age-encrypt-x25519 <recipient_file> <plain_in> <age_out>")
+        }
+        let rec_s: str = read_path_text(rest[0])?
+        let rec: [u8; 32] = omaseal.age.recipient_from_string(rec_s.trim()) catch { _ => fail err("invalid recipient") }
+        let recs: Vec<omaseal.age.Recipient> = Vec.with_capacity(1u64)
+        recs.push(omaseal.age.Recipient { public: rec })
+        let plain: Vec<u8> = read_path(rest[1])?
+        let ct: Vec<u8> = omaseal.age.encrypt_x25519(recs.view_of(), plain.view_of()) catch { _ => fail err("encryption failed") }
+        write_path(rest[2], ct)?
+        return 0u8
+    }
+    if cmd == "age-decrypt-x25519" {
+        if rest.len() != 3u64 {
+            fail err("age-decrypt-x25519 <identity_file> <age_in> <plain_out>")
+        }
+        let id_s: str = read_path_text(rest[0])?
+        let secret: [u8; 32] = omaseal.age.identity_from_string(id_s.trim()) catch { _ => fail err("invalid identity") }
+        let public: [u8; 32] = omaseal.age.identity_public(secret)
+        let ids: Vec<omaseal.age.Identity> = Vec.with_capacity(1u64)
+        ids.push(omaseal.age.Identity { secret: secret, public: public })
+        let ct: Vec<u8> = read_path(rest[1])?
+        let plain: Vec<u8> = omaseal.age.decrypt_x25519(ct.view_of(), ids.view_of()) catch { _ => fail err("decryption failed") }
+        write_path(rest[2], plain)?
+        return 0u8
+    }
+    if cmd == "age-encrypt-scrypt" {
+        if rest.len() != 3u64 {
+            fail err("age-encrypt-scrypt <log_n> <plain_in> <age_out>")
+        }
+        let log_u64: u64 = parse_version_num(rest[0])?
+        if log_u64 > 22u64 { fail err("log_n too large") }
+        let pass: str = required_pass()?
+        let plain: Vec<u8> = read_path(rest[1])?
+        let ct: Vec<u8> = omaseal.age.encrypt_scrypt_with_work(pass, plain.view_of(), log_u64.to_u8()) catch { _ => fail err("encryption failed") }
+        write_path(rest[2], ct)?
+        return 0u8
+    }
+    if cmd == "age-decrypt-scrypt" {
+        if rest.len() != 2u64 {
+            fail err("age-decrypt-scrypt <age_in> <plain_out>")
+        }
+        let pass: str = required_pass()?
+        let ct: Vec<u8> = read_path(rest[0])?
+        let plain: Vec<u8> = omaseal.age.decrypt_scrypt(pass, ct.view_of()) catch { _ => fail err("decryption failed") }
+        write_path(rest[1], plain)?
+        return 0u8
+    }
+    fail err("unknown command; run omaseal-blood help")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    provide { std.sys.Host } {
+        try {
+            let args: Vec<str> = std.os.args()
+            run_cli(args)?
+        } catch {
+            omaseal.store.Error.Code { code, msg } => {
+                std.sys.Stdio.eprintln("error [${code}]: ${msg}")
+                1u8
+            },
+        }
+    }
+}
