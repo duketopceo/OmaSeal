@@ -711,7 +711,6 @@ func mergeHermesSecretBlock(lines []string, mappings []hermesEnvMapping) ([]stri
 		}
 	} else {
 		lines = insertYAMLLines(lines, oIdx+1, []string{strings.Repeat(" ", oBase) + "enabled: true"})
-		oEnd++
 	}
 	// Recompute the omaseal block after insertion.
 	_, oEnd, _, _, _, err = childKeyRange(lines, sIdx+1, len(lines), sBase, "omaseal")
@@ -767,10 +766,8 @@ func mergeHermesSecretBlock(lines []string, mappings []hermesEnvMapping) ([]stri
 	}
 	for _, m := range mappings {
 		if i, ok := existing[m.Name]; ok {
-			_, comment := splitYAMLComment(strings.TrimPrefix(strings.TrimSpace(lines[i]), m.Name+":"))
-			// splitYAMLComment must see the whole remainder to detect comments.
 			_, rest, _ := yamlLineKey(lines[i])
-			_, comment = splitYAMLComment(rest)
+			_, comment := splitYAMLComment(rest)
 			lines[i] = appendYAMLComment(strings.Repeat(" ", envBase)+m.Name+": "+strconv.Quote(m.Ref), comment)
 			continue
 		}

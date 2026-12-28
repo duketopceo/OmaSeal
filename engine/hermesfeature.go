@@ -359,7 +359,7 @@ func enableHermesFeature(args []string, progress io.Writer) error {
 	}
 	info, err := os.Stat(home)
 	if err != nil || !info.IsDir() {
-		return fmt.Errorf("Hermes home %s does not exist; install Hermes and run it once first", home)
+		return fmt.Errorf("hermes home %s does not exist; install Hermes and run it once first", home)
 	}
 	configPath := hermesConfigPathAt(home)
 	data, mode, err := readConfigPreservingMode(configPath)
@@ -367,7 +367,7 @@ func enableHermesFeature(args []string, progress io.Writer) error {
 		return err
 	}
 	if _, statErr := os.Stat(configPath); statErr != nil {
-		return fmt.Errorf("Hermes config %s does not exist; run Hermes once first", configPath)
+		return fmt.Errorf("hermes config %s does not exist; run Hermes once first", configPath)
 	}
 	view, err := parseHermesSecretView(data)
 	if err != nil {
@@ -528,7 +528,8 @@ func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer)
 }
 
 func disableHermesFeature(args []string, progress io.Writer) error {
-	for _, a := range args {
+	if len(args) > 0 {
+		a := args[0]
 		if a == "-h" || a == "--help" {
 			return errors.New("usage: omaseal features disable hermes")
 		}
