@@ -1565,6 +1565,7 @@ func TestTailscalePrimaryUsesXDGConfigHome(t *testing.T) {
 }
 
 func TestSyncServiceUnitsGolden(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_STATE_HOME", "")
 	paths := tailscalePathsForHome("/home/tester")
 	if paths.script != "/home/tester/.local/bin/omaseal-sync" ||
