@@ -124,11 +124,19 @@ func handleAskSave() {
 	}
 	// Same label passthrough as `set` — the value landed, the label is
 	// best-effort metadata.
+	labelsOK := true
 	if lf.any() {
 		if lerr := labelsWriteForbidden(); lerr != nil {
+			labelsOK = false
 			WriteLog("ask-save %s/%s: label write refused: %v", service, account, lerr)
 		} else if lerr := applyLabelFlags(service, account, lf); lerr != nil {
+			labelsOK = false
 			WriteLog("ask-save %s/%s: label write failed: %v", service, account, lerr)
+		}
+	}
+	if labelsOK {
+		if res := autoTestAfterSave(service, account, "cli"); res != nil {
+			fmt.Fprintln(os.Stderr, autoTestNotice(service, account, res))
 		}
 	}
 	WriteLog("ask-save %s/%s", service, account)

@@ -269,13 +269,24 @@ func handleSet() {
 	// Label passthrough (KTD8): --type/--provider/--cf-* write the item's
 	// labels.json entry after the value lands, so a stored key is testable
 	// in one invocation. Best-effort like the flag clear — the save stands.
+	labelsOK := true
 	if lf.any() {
 		if lerr := labelsWriteForbidden(); lerr != nil {
+			labelsOK = false
 			WriteLog("set %s/%s: label write refused: %v", service, account, lerr)
 			fmt.Fprintf(os.Stderr, "warning: value stored but label not written: %v\n", lerr)
 		} else if lerr := applyLabelFlags(service, account, lf); lerr != nil {
+			labelsOK = false
 			WriteLog("set %s/%s: label write failed: %v", service, account, lerr)
 			fmt.Fprintf(os.Stderr, "warning: value stored but label not written: %v\n", lerr)
+		}
+	}
+	// Validate a labeled API key immediately after the new value lands.
+	// A failed label write skips this so the test cannot run against the old
+	// provider label. The notice goes to stderr: stdout stays the CLI's ok.
+	if labelsOK {
+		if res := autoTestAfterSave(service, account, "cli"); res != nil {
+			fmt.Fprintln(os.Stderr, autoTestNotice(service, account, res))
 		}
 	}
 	WriteLog("set %s/%s", service, account)
@@ -832,6 +843,9 @@ func formatVerdictLine(service, account string, res TestResult) string {
 	if res.Cached {
 		b.WriteString(" [cached]")
 	}
+	if res.Stale {
+		b.WriteString(" [STALE]")
+	}
 	if res.Flagged {
 		b.WriteString(" [ROTATE]")
 	}
@@ -900,6 +914,7 @@ type testAllSummary struct {
 	Completed       int            `json:"completed"`
 	Total           int            `json:"total"`
 	Interrupted     bool           `json:"interrupted"`
+	Stale           bool           `json:"stale,omitempty"` // ran with --stale
 	CountsByVerdict map[string]int `json:"counts_by_verdict"`
 }
 
@@ -1036,12 +1051,20 @@ func runTestBatch(cands []Item, caller string, interrupted *atomic.Bool, onResul
 // re-run resume). Returns the R4 exit code: any could_not_test → 2, else
 // any invalid → 1, else 0.
 func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int {
+	return runTestAllFiltered(w, providerFilter, limit, jsonOut, false)
+}
+
+// runTestAllFiltered is runTestAll with the optional stale-only selection.
+// Plain --all keeps its original behavior; --all --stale narrows candidates
+// before applying --limit so a limit counts due keys, not fresh ones.
+func runTestAllFiltered(w io.Writer, providerFilter string, limit int, jsonOut, staleOnly bool) int {
 	fail := func(err error) int {
 		printError("testing: ", err)
 		if jsonOut {
 			emitTestAllSummary(w, testAllSummary{
 				Type:            "summary",
 				Interrupted:     true,
+				Stale:           staleOnly,
 				CountsByVerdict: map[string]int{},
 			})
 		}
@@ -1056,6 +1079,10 @@ func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int
 		return fail(err)
 	}
 	cands := enumerateTestable(items, m, providerFilter)
+	enumerated := len(cands)
+	if staleOnly {
+		cands = filterStaleTestable(cands)
+	}
 	if limit > 0 && len(cands) > limit {
 		cands = cands[:limit]
 	}
@@ -1065,8 +1092,11 @@ func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int
 			emitTestAllSummary(w, testAllSummary{
 				Type:            "summary",
 				Total:           0,
+				Stale:           staleOnly,
 				CountsByVerdict: map[string]int{},
 			})
+		} else if staleOnly && enumerated > 0 {
+			fmt.Fprintln(w, "no stale or untested keys")
 		} else {
 			fmt.Fprintln(w, "no testable keys — label items with `omaseal label` first")
 		}
@@ -1108,6 +1138,7 @@ func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int
 			Completed:       completed,
 			Total:           total,
 			Interrupted:     wasInterrupted,
+			Stale:           staleOnly,
 			CountsByVerdict: counts,
 		})
 	} else {
@@ -1134,11 +1165,17 @@ func runTestAll(w io.Writer, providerFilter string, limit int, jsonOut bool) int
 func handleTest() {
 	args := os.Args[2:]
 	args, all := takeFlag(args, "--all")
+	args, staleOnly := takeFlag(args, "--stale")
 	args, jsonOut := takeFlag(args, "--json")
 	rest, prov, provSet := takeFlagValue(args, "--provider")
 	rest, limitStr, limitSet := takeFlagValue(rest, "--limit")
 	if bad := unknownFlag(rest); bad != "" {
 		fmt.Fprintln(os.Stderr, "error: unknown flag:", bad)
+		usage()
+		os.Exit(2)
+	}
+	if staleOnly && !all {
+		fmt.Fprintln(os.Stderr, "error: --stale only applies to --all")
 		usage()
 		os.Exit(2)
 	}
@@ -1167,7 +1204,7 @@ func handleTest() {
 			}
 			limit = n
 		}
-		if code := runTestAll(os.Stdout, prov, limit, jsonOut); code != 0 {
+		if code := runTestAllFiltered(os.Stdout, prov, limit, jsonOut, staleOnly); code != 0 {
 			os.Exit(code)
 		}
 		return
@@ -1364,6 +1401,9 @@ func itemLabelText(it Item) string {
 			sep = " " // glyphs abut the age; words need a space
 		}
 		parts = append(parts, "["+verdictBadge(it.LastTestVerdict)+sep+relAge(time.Since(*it.LastTestAt))+"]")
+	}
+	if it.LastTestStale {
+		parts = append(parts, "[STALE]")
 	}
 	return strings.Join(parts, " ")
 }

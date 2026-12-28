@@ -701,19 +701,25 @@ func TestSetInvalidatesCachedVerdict(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("set: code=%d resp=%+v", code, resp)
 	}
-	if TestResultFor("svc", "acct") != nil {
-		t.Fatal("set left a cached verdict for the rotated key")
+	if resp.TestResult == nil || resp.TestResult.Verdict != verdictValid {
+		t.Fatalf("ipc set did not auto-test the new key: %+v", resp.TestResult)
+	}
+	if got := TestResultFor("svc", "acct"); got == nil || got.Verdict != verdictValid {
+		t.Fatalf("auto-test verdict was not persisted: %+v", got)
+	}
+	if atomic.LoadInt64(hits) != 2 {
+		t.Fatalf("auto-test did not egress once: hits=%d", atomic.LoadInt64(hits))
 	}
 
 	res, err := TestSecret("svc", "acct", "cli")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Cached {
-		t.Fatal("post-set test served a cached verdict")
+	if !res.Cached {
+		t.Fatal("post-set test served an uncached verdict after auto-test")
 	}
 	if atomic.LoadInt64(hits) != 2 {
-		t.Fatalf("post-set test did not egress: hits=%d", atomic.LoadInt64(hits))
+		t.Fatalf("post-set test re-egressed inside freshness: hits=%d", atomic.LoadInt64(hits))
 	}
 }
 

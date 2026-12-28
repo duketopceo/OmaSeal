@@ -332,6 +332,7 @@ func EnrichItemsWithTestResults(items []Item) []Item {
 		return items
 	}
 	suppress := askVerdictSuppressor()
+	now := time.Now().UTC()
 	for i := range items {
 		r, ok := results[statKey(items[i].Service, items[i].Account)]
 		if !ok || suppress(items[i]) {
@@ -343,6 +344,10 @@ func EnrichItemsWithTestResults(items []Item) []Item {
 		items[i].LastTestAt = &t
 		items[i].LastTestProvider = r.Provider
 		items[i].LastTestKeyExpiry = r.KeyExpiry
+		if exp := validationExpiresAt(r); exp != nil {
+			items[i].LastTestExpiresAt = exp
+		}
+		items[i].LastTestStale = r.isStaleAt(now)
 	}
 	return items
 }

@@ -144,6 +144,9 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 		if err := clearTestResult(service, account); err != nil {
 			WriteLog("ipc set %s/%s: test clear failed: %v", service, account, err)
 		}
+		if res := autoTestAfterSave(service, account, "ipc"); res != nil {
+			resp.TestResult = res
+		}
 		resp.OK = "ok"
 
 	case "del", "delete":
