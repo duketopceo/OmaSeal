@@ -1,0 +1,449 @@
+#!/usr/bin/env bash
+# omaseal-sync — push the native store.json to one or more read-only replicas over SSH.
+# Laptop (primary) side only. Never copies identity files, the lock, or recipients.json.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: omaseal-sync [--dry-run] [--help]
+
+Copy this machine's OmaSeal native store.json to one or more replica hosts
+over SSH (Tailscale by default). The copy is atomic per host: scp to a temp
+name, verify sha256 on the remote, then mv. Identity files are never copied.
+
+Environment:
+  OMASEAL_STORE              Override the local store.json path
+  OMASEAL_REPLICA_HOSTS      Comma- or whitespace-separated SSH hosts
+                             (for example "replica-b,replica-c"). Preferred
+                             for three-or-more device sync.
+  OMASEAL_REPLICA_HOST       Single SSH host. Used when HOSTS is unset
+                             (back-compat with the two-device setup).
+  OMASEAL_REPLICA_PATH       Remote store.json path for every host. If unset,
+                             each remote resolves
+                             $XDG_STATE_HOME/omaseal/native/store.json
+                             the same way the engine does
+  OMASEAL_SSH                ssh binary (default: ssh)
+  OMASEAL_SCP                scp binary (default: scp)
+
+The store must look multi-recipient for the device count: every item's ct,
+after base64 decode, must be an age v1 header with at least (1 + number of
+replica hosts) recipient stanzas (primary identity + each sync target).
+That check does not decrypt. An empty store cannot be checked; the script
+warns and continues. See README.md.
+USAGE
+}
+
+DRY_RUN=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=1 ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "omaseal-sync: unknown argument: $arg" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+# Same resolution as svcXDGDir("XDG_STATE_HOME", ".local", "state") plus
+# omaseal/native/store.json in engine/nativestore.go and engine/svcfiles.go.
+native_store_path() {
+  local base
+  if [ -n "${XDG_STATE_HOME:-}" ]; then
+    base="$XDG_STATE_HOME"
+  elif [ -n "${HOME:-}" ]; then
+    base="$HOME/.local/state"
+  else
+    echo "omaseal-sync: cannot resolve store path: HOME and XDG_STATE_HOME are unset" >&2
+    return 1
+  fi
+  printf '%s\n' "$base/omaseal/native/store.json"
+}
+
+# Expanded on the remote host, not locally.
+# shellcheck disable=SC2016
+remote_store_formula='${XDG_STATE_HOME:-$HOME/.local/state}/omaseal/native/store.json'
+
+die() {
+  echo "omaseal-sync: $*" >&2
+  exit 1
+}
+
+# Parse replica hosts: HOSTS preferred, else single HOST. Prints one host per line.
+replica_hosts() {
+  local raw=""
+  if [ -n "${OMASEAL_REPLICA_HOSTS:-}" ]; then
+    raw="${OMASEAL_REPLICA_HOSTS}"
+  elif [ -n "${OMASEAL_REPLICA_HOST:-}" ]; then
+    raw="${OMASEAL_REPLICA_HOST}"
+  else
+    return 1
+  fi
+  # Split on commas and whitespace; drop empties.
+  # SET2 is a single newline: tr maps each SET1 char to that replacement.
+  printf '%s\n' "$raw" | tr ', \t' '\n' | sed '/^$/d'
+}
+
+# Return 0 if every item has at least min_stanzas, 1 if not, 2 if undetectable
+# (empty store or no items). Prints a one-line reason to stdout.
+# Args: store_path min_stanzas
+check_multi_recipient() {
+  local store="$1"
+  local min="$2"
+  python3 - "$store" "$min" <<'PY'
+import base64, json, sys
+
+path = sys.argv[1]
+min_stanzas = int(sys.argv[2])
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+except json.JSONDecodeError as e:
+    print(f"store.json is not valid JSON: {e}")
+    sys.exit(1)
+except OSError as e:
+    print(f"cannot read store.json: {e}")
+    sys.exit(1)
+
+if not isinstance(doc, dict) or "items" not in doc:
+    print("store.json is missing a top-level items field")
+    sys.exit(1)
+items = doc["items"]
+if items is None:
+    items = {}
+# Format 1: {"items":{key: {...}}}. Format 2 (engine default):
+# {"format":2,"items":[{"key":"...","ct":"..."}, ...]}.
+if isinstance(items, list):
+    normalized = {}
+    for i, rec in enumerate(items):
+        if not isinstance(rec, dict):
+            print(f"items[{i}] is not an object")
+            sys.exit(1)
+        key = rec.get("key")
+        if not isinstance(key, str) or not key:
+            print(f"items[{i}] is missing a string key")
+            sys.exit(1)
+        normalized[key] = rec
+    items = normalized
+elif not isinstance(items, dict):
+    print("store.json items is not an object or array")
+    sys.exit(1)
+if not items:
+    print("store has no items; multi-recipient cannot be detected")
+    sys.exit(2)
+
+def stanza_count(ct: str) -> int:
+    if not isinstance(ct, str) or not ct.strip():
+        raise ValueError("item has an empty ct")
+    try:
+        raw = base64.b64decode(ct, validate=False)
+    except Exception as e:
+        raise ValueError(f"ct is not base64: {e}") from e
+    # Header is ASCII up to the first "---" line; body may be binary.
+    try:
+        text = raw.decode("utf-8")
+        head = text
+    except UnicodeDecodeError:
+        # Split off the binary body at the first --- line.
+        nl = raw.find(b"\n---")
+        if nl < 0:
+            raise ValueError("ct is not an age v1 ciphertext (no header)")
+        head = raw[:nl].decode("ascii", errors="replace")
+    else:
+        if "\n---" in text:
+            head = text.split("\n---", 1)[0]
+    if "age-encryption.org/v1" not in head.splitlines()[0:2] and not head.startswith("age-encryption.org/v1"):
+        # still count stanzas if present; otherwise reject
+        if "-> " not in head:
+            raise ValueError("ct is not an age v1 ciphertext")
+    n = 0
+    for line in head.splitlines():
+        if line.startswith("-> "):
+            n += 1
+    return n
+
+checked = 0
+short_history = 0
+for key, item in items.items():
+    if not isinstance(item, dict):
+        print(f"item {key!r} is not an object")
+        sys.exit(1)
+    versions = item.get("versions") or []
+    if not isinstance(versions, list):
+        print(f"item {key!r}: versions is not an array")
+        sys.exit(1)
+    # Engine Purge keeps a ciphertext-free tombstone (tomb, empty ct, no
+    # versions) so the version number is never reused. Nothing to decrypt.
+    if item.get("tomb") is True and not item.get("ct"):
+        if any(isinstance(v, dict) and v.get("ct") for v in versions):
+            print(f"item {key!r} is a tombstone with history but no active ct")
+            sys.exit(1)
+        continue
+    try:
+        n = stanza_count(item.get("ct", ""))
+    except ValueError as e:
+        print(f"item {key!r}: {e}")
+        sys.exit(1)
+    if n < min_stanzas:
+        print(
+            f"item {key!r} has {n} age recipient stanza(s); "
+            f"need at least {min_stanzas} (primary + each sync target)"
+        )
+        sys.exit(1)
+    checked += 1
+    # Stores rotated before engine history re-encrypt can leave retained
+    # versions[].ct short of replica stanzas. Replicas still read the
+    # active value; warn rather than block. Re-run recipients add/rm on
+    # a current engine to refresh history ciphertext.
+    for v in versions:
+        if not isinstance(v, dict) or not v.get("ct"):
+            continue
+        try:
+            if stanza_count(v["ct"]) < min_stanzas:
+                short_history += 1
+        except ValueError:
+            short_history += 1
+
+if checked == 0:
+    print("store has only purged items; multi-recipient cannot be detected")
+    sys.exit(2)
+
+msg = f"{checked} item(s) each have at least {min_stanzas} age recipient stanza(s)"
+if short_history:
+    msg += (
+        f"; warning: {short_history} historical version(s) have fewer than "
+        f"{min_stanzas} stanza(s), so replicas cannot read that history"
+    )
+print(msg)
+sys.exit(0)
+PY
+}
+
+quote_remote() {
+  # Safe single-quoted string for a remote sh -c.
+  local s=$1
+  printf "'%s'" "${s//\'/\'\\\'\'}"
+}
+
+SSH_BIN="${OMASEAL_SSH:-ssh}"
+SCP_BIN="${OMASEAL_SCP:-scp}"
+
+mapfile -t HOSTS < <(replica_hosts) || true
+if [ "${#HOSTS[@]}" -eq 0 ]; then
+  die "set OMASEAL_REPLICA_HOSTS (comma-separated) or OMASEAL_REPLICA_HOST to the replica SSH host(s). There is no default."
+fi
+
+# Deduplicate while preserving order (same host twice would double-push).
+declare -A SEEN_HOST=()
+UNIQUE_HOSTS=()
+for h in "${HOSTS[@]}"; do
+  if [ -n "${SEEN_HOST[$h]:-}" ]; then
+    continue
+  fi
+  SEEN_HOST[$h]=1
+  UNIQUE_HOSTS+=("$h")
+done
+HOSTS=("${UNIQUE_HOSTS[@]}")
+HOST_COUNT="${#HOSTS[@]}"
+# Primary identity + one stanza per replica host we push to.
+MIN_STANZAS=$((1 + HOST_COUNT))
+
+STORE="${OMASEAL_STORE:-}"
+if [ -z "$STORE" ]; then
+  STORE="$(native_store_path)"
+fi
+
+if [ ! -f "$STORE" ]; then
+  die "local store not found: $STORE"
+fi
+if [ ! -r "$STORE" ]; then
+  die "local store is not readable: $STORE"
+fi
+
+# Refuse to operate on anything that is not named store.json, so a bad
+# override cannot point this tool at identity.age.
+base="$(basename -- "$STORE")"
+if [ "$base" != "store.json" ]; then
+  die "refusing to copy '$base'; only store.json may be synced"
+fi
+
+set +e
+check_msg="$(check_multi_recipient "$STORE" "$MIN_STANZAS")"
+check_rc=$?
+set -e
+case "$check_rc" in
+  0)
+    echo "omaseal-sync: $check_msg"
+    ;;
+  2)
+    echo "omaseal-sync: warning: $check_msg" >&2
+    ;;
+  *)
+    die "store is not multi-recipient for $HOST_COUNT replica host(s) (need ≥$MIN_STANZAS stanzas): $check_msg"
+    ;;
+esac
+
+local_hash="$(
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "$STORE" | awk '{print $1}'
+  else
+    shasum -a 256 -- "$STORE" | awk '{print $1}'
+  fi
+)"
+if [ -z "$local_hash" ] || [ "${#local_hash}" -ne 64 ]; then
+  die "failed to hash local store"
+fi
+
+ssh_base() {
+  # BatchMode: unattended systemd must not hang on a password prompt.
+  "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=15 "$@"
+}
+
+scp_base() {
+  "$SCP_BIN" -o BatchMode=yes -o ConnectTimeout=15 "$@"
+}
+
+# Resolve remote store.json path for one host. Prints the path.
+# Returns 1 on failure (caller continues other hosts).
+resolve_remote_path() {
+  local host="$1"
+  local remote_path="${OMASEAL_REPLICA_PATH:-}"
+  if [ -z "$remote_path" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '%s\n' "(default on $host: $remote_store_formula)"
+      return 0
+    fi
+    # Ask the remote which shell it has before probing: a Windows OpenSSH
+    # server answers with cmd, where `printf` does not exist. The probe must
+    # run under the remote's own shell, so pass the formula unquoted and let
+    # cmd's %VAR% expansion do the substitution. POSIX remotes keep the
+    # sh -c form with the formula single-quoted for the remote shell.
+    local remote_uname
+    if ! remote_uname="$(ssh_base -- "$host" "uname 2>/dev/null || echo Windows_NT")"; then
+      echo "omaseal-sync: failed to probe remote shell on $host" >&2
+      return 1
+    fi
+    case "$remote_uname" in
+      Windows*)
+        if ! remote_path="$(ssh_base -- "$host" "if defined XDG_STATE_HOME (echo %XDG_STATE_HOME%\\omaseal\\native\\store.json) else (echo %USERPROFILE%\\.local\\state\\omaseal\\native\\store.json)")"; then
+          echo "omaseal-sync: failed to resolve remote store path on $host" >&2
+          return 1
+        fi
+        # cmd echoes a trailing space and CRLF; strip both.
+        remote_path="${remote_path%[[:space:]]}"
+        remote_path="${remote_path//$'\r'/}"
+        remote_path="${remote_path% }"
+        ;;
+      *)
+        if ! remote_path="$(ssh_base -- "$host" "printf '%s\\n' \"$remote_store_formula\"")"; then
+          echo "omaseal-sync: failed to resolve remote store path on $host" >&2
+          return 1
+        fi
+        ;;
+    esac
+    if [ -z "$remote_path" ]; then
+      echo "omaseal-sync: remote store path on $host was empty" >&2
+      return 1
+    fi
+  fi
+  local remote_base
+  remote_base="$(basename -- "$remote_path")"
+  if [ "$remote_base" != "store.json" ]; then
+    echo "omaseal-sync: refusing remote path '$remote_path' on $host; it must be a store.json" >&2
+    return 1
+  fi
+  printf '%s\n' "$remote_path"
+}
+
+# Push store.json to one host. Returns 0 on success.
+push_one() {
+  local host="$1"
+  local remote_path="$2"
+
+  echo "omaseal-sync: remote $host:$remote_path"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    return 0
+  fi
+
+  local remote_dir tmp_name REMOTE_TMP q_tmp q_dest q_dir remote_hash
+  remote_dir="$(dirname -- "$remote_path")"
+  tmp_name="store.json.omaseal-sync.$$.tmp"
+  REMOTE_TMP="$remote_dir/$tmp_name"
+  q_tmp="$(quote_remote "$REMOTE_TMP")"
+  q_dest="$(quote_remote "$remote_path")"
+  q_dir="$(quote_remote "$remote_dir")"
+
+  # Make the destination directory if needed; never create identity files.
+  ssh_base -- "$host" "mkdir -p $q_dir && test -d $q_dir" \
+    || { echo "omaseal-sync: failed to ensure remote directory $remote_dir on $host" >&2; return 1; }
+
+  # scp the store only. Identity files in the same directory are not arguments.
+  if ! scp_base -- "$STORE" "$host:$REMOTE_TMP"; then
+    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    echo "omaseal-sync: scp to $host:$REMOTE_TMP failed" >&2
+    return 1
+  fi
+
+  remote_hash="$(
+    ssh_base -- "$host" "f=$q_tmp; if command -v sha256sum >/dev/null 2>&1; then sha256sum -- \"\$f\"; else shasum -a 256 -- \"\$f\"; fi" \
+      | awk '{print $1}'
+  )" || {
+    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    echo "omaseal-sync: failed to hash remote temp file on $host" >&2
+    return 1
+  }
+
+  if [ "$remote_hash" != "$local_hash" ]; then
+    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    echo "omaseal-sync: checksum mismatch on $host: local $local_hash vs remote temp $remote_hash (left $remote_path unchanged)" >&2
+    return 1
+  fi
+
+  # Atomic replace on the remote, then lock down mode. Identity files are
+  # not touched. A failed mv leaves the previous store.json in place.
+  if ! ssh_base -- "$host" "mv -f $q_tmp $q_dest && chmod 600 $q_dest && test -f $q_dest"; then
+    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    echo "omaseal-sync: remote install of $remote_path on $host failed; previous file left in place if it existed" >&2
+    return 1
+  fi
+
+  echo "omaseal-sync: installed $host:$remote_path ($local_hash)"
+  return 0
+}
+
+echo "omaseal-sync: local  $STORE"
+echo "omaseal-sync: sha256 $local_hash"
+echo "omaseal-sync: hosts  $HOST_COUNT (min stanzas $MIN_STANZAS)"
+
+failed=0
+ok=0
+for host in "${HOSTS[@]}"; do
+  if ! path="$(resolve_remote_path "$host")"; then
+    failed=$((failed + 1))
+    continue
+  fi
+  if push_one "$host" "$path"; then
+    ok=$((ok + 1))
+  else
+    failed=$((failed + 1))
+  fi
+done
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "omaseal-sync: dry-run; no files copied ($HOST_COUNT host(s))"
+fi
+
+if [ "$failed" -ne 0 ]; then
+  echo "omaseal-sync: finished with errors: $ok ok, $failed failed" >&2
+  exit 1
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  exit 0
+fi
+echo "omaseal-sync: all $ok host(s) updated"

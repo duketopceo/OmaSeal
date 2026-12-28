@@ -1,0 +1,916 @@
+package main
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+// The Hermes config is hand-maintained YAML with comments and unrelated
+// sections. This editor touches only the lines it owns, preserving every other
+// byte and the file's mode. It intentionally rejects ambiguous inline maps
+// instead of normalizing the user's file.
+
+var (
+	hermesEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	hermesServiceRE = regexp.MustCompile(`^[A-Za-z0-9._~-]{1,256}$`)
+	hermesAccountRE = regexp.MustCompile(`^[A-Za-z0-9._~/-]{1,256}$`)
+)
+
+type hermesSecretView struct {
+	PluginEnabled   bool
+	SecretPresent   bool
+	SecretEnabled   bool
+	Env             map[string]string
+	EnvUnsupported  bool
+	OverrideEnabled bool
+}
+
+func yamlIndent(raw string) (int, error) {
+	n := 0
+	for _, r := range raw {
+		switch r {
+		case ' ':
+			n++
+		case '\t':
+			return 0, fmt.Errorf("tab indentation is not supported by the Hermes config editor")
+		default:
+			return n, nil
+		}
+	}
+	return n, nil
+}
+
+func isYAMLBlankOrComment(raw string) bool {
+	t := strings.TrimSpace(raw)
+	return t == "" || strings.HasPrefix(t, "#")
+}
+
+func splitYAMLComment(s string) (string, string) {
+	inSingle, inDouble, escaped := false, false, false
+	for i, r := range s {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble && r == '\\' {
+			escaped = true
+			continue
+		}
+		switch r {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if !inSingle && !inDouble && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+				return strings.TrimSpace(s[:i]), strings.TrimSpace(s[i:])
+			}
+		}
+	}
+	return strings.TrimSpace(s), ""
+}
+
+func stripYAMLScalar(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		if u, err := strconv.Unquote(s); err == nil {
+			return u
+		}
+		return s[1 : len(s)-1]
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
+	}
+	return s
+}
+
+func yamlKeyLine(raw, key string) (inline string, ok bool, err error) {
+	t := strings.TrimSpace(raw)
+	if strings.HasPrefix(t, "#") || strings.HasPrefix(t, "-") {
+		return "", false, nil
+	}
+	idx := strings.IndexByte(t, ':')
+	if idx < 0 {
+		return "", false, nil
+	}
+	k := strings.TrimSpace(t[:idx])
+	if k != key {
+		return "", false, nil
+	}
+	// Quotes around keys are valid YAML but unusual in these files; do not
+	// silently rewrite an unfamiliar shape.
+	if k == "" || strings.ContainsAny(k, "\"' ") {
+		return "", false, nil
+	}
+	return strings.TrimSpace(t[idx+1:]), true, nil
+}
+
+func yamlLineKey(raw string) (key, rest string, ok bool) {
+	t := strings.TrimSpace(raw)
+	if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "-") {
+		return "", "", false
+	}
+	idx := strings.IndexByte(t, ':')
+	if idx <= 0 {
+		return "", "", false
+	}
+	key = strings.TrimSpace(t[:idx])
+	if key == "" || strings.ContainsAny(key, "\"' ") {
+		return "", "", false
+	}
+	rest = strings.TrimSpace(t[idx+1:])
+	return key, rest, true
+}
+
+// topKeyRange finds a top-level key and the last non-comment child line.
+// end is exclusive. Inline holds the value after "key:" (minus a trailing
+// comment); an empty inline means the key uses a block.
+func topKeyRange(lines []string, key string) (idx, end int, inline, comment string, found bool, err error) {
+	idx = -1
+	for i, raw := range lines {
+		ind, e := yamlIndent(raw)
+		if e != nil {
+			return 0, 0, "", "", false, e
+		}
+		if ind != 0 || isYAMLBlankOrComment(raw) {
+			continue
+		}
+		val, ok, e := yamlKeyLine(raw, key)
+		if e != nil {
+			return 0, 0, "", "", false, e
+		}
+		if ok {
+			idx = i
+			inline, comment = splitYAMLComment(val)
+			break
+		}
+	}
+	if idx < 0 {
+		return 0, 0, "", "", false, nil
+	}
+	end = idx + 1
+	for i := idx + 1; i < len(lines); i++ {
+		raw := lines[i]
+		if isYAMLBlankOrComment(raw) {
+			continue
+		}
+		ind, e := yamlIndent(raw)
+		if e != nil {
+			return 0, 0, "", "", false, e
+		}
+		if ind == 0 {
+			break
+		}
+		end = i + 1
+	}
+	return idx, end, inline, comment, true, nil
+}
+
+// childKeyRange finds a key at the given indentation inside [start,end).
+func childKeyRange(lines []string, start, end, base int, key string) (idx, childEnd int, inline, comment string, found bool, err error) {
+	idx = -1
+	for i := start; i < end; i++ {
+		raw := lines[i]
+		if isYAMLBlankOrComment(raw) {
+			continue
+		}
+		ind, e := yamlIndent(raw)
+		if e != nil {
+			return 0, 0, "", "", false, e
+		}
+		if ind != base {
+			continue
+		}
+		val, ok, e := yamlKeyLine(raw, key)
+		if e != nil {
+			return 0, 0, "", "", false, e
+		}
+		if ok {
+			idx = i
+			inline, comment = splitYAMLComment(val)
+			break
+		}
+	}
+	if idx < 0 {
+		return 0, 0, "", "", false, nil
+	}
+	childEnd = idx + 1
+	for i := idx + 1; i < end; i++ {
+		raw := lines[i]
+		if isYAMLBlankOrComment(raw) {
+			continue
+		}
+		ind, e := yamlIndent(raw)
+		if e != nil {
+			return 0, 0, "", "", false, e
+		}
+		if ind <= base {
+			break
+		}
+		childEnd = i + 1
+	}
+	return idx, childEnd, inline, comment, true, nil
+}
+
+func firstChildIndent(lines []string, start, end int, warn func(string) error) (int, error) {
+	min := -1
+	for i := start; i < end; i++ {
+		raw := lines[i]
+		if isYAMLBlankOrComment(raw) {
+			continue
+		}
+		ind, err := yamlIndent(raw)
+		if err != nil {
+			return 0, err
+		}
+		if min < 0 || ind < min {
+			min = ind
+		}
+	}
+	if min < 0 {
+		return 0, nil
+	}
+	return min, nil
+}
+
+func isYAMLNull(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "~", "null", "{}":
+		return true
+	}
+	return false
+}
+
+func parseInlineYAMLList(s string) ([]string, bool, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, false, nil
+	}
+	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
+		return nil, false, nil
+	}
+	body := strings.TrimSpace(s[1 : len(s)-1])
+	if body == "" {
+		return nil, true, nil
+	}
+	var items []string
+	var cur strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	for _, r := range body {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if inDouble && r == '\\' {
+			cur.WriteRune(r)
+			escaped = true
+			continue
+		}
+		switch r {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case ',':
+			if !inSingle && !inDouble {
+				items = append(items, stripYAMLScalar(cur.String()))
+				cur.Reset()
+				continue
+			}
+		}
+		cur.WriteRune(r)
+	}
+	items = append(items, stripYAMLScalar(cur.String()))
+	return items, true, nil
+}
+
+func formatInlineYAMLList(items []string) string {
+	quoted := make([]string, len(items))
+	for i, item := range items {
+		quoted[i] = formatInlineYAMLToken(item)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+// formatInlineYAMLToken leaves simple plugin names bare so editing one list
+// member does not restyle the user's existing entries.
+func formatInlineYAMLToken(s string) string {
+	if s == "" {
+		return strconv.Quote(s)
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') && r != '_' && r != '-' && r != '.' {
+			return strconv.Quote(s)
+		}
+	}
+	switch strings.ToLower(s) {
+	case "true", "false", "null", "yes", "no", "on", "off", "~":
+		return strconv.Quote(s)
+	}
+	return s
+}
+
+func appendYAMLComment(line, comment string) string {
+	if comment == "" {
+		return line
+	}
+	return line + " " + comment
+}
+
+func ensureTrailingNewline(s string) string {
+	if s == "" || strings.HasSuffix(s, "\n") {
+		return s
+	}
+	return s + "\n"
+}
+
+// parseHermesSecretView reads only the keys the feature owns. It never needs
+// values from the OmaSeal store; refs are names, not secrets.
+func parseHermesSecretView(data []byte) (hermesSecretView, error) {
+	view := hermesSecretView{Env: map[string]string{}}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if strings.TrimSpace(string(data)) == "" {
+		return view, nil
+	}
+	pIdx, pEnd, pInline, _, pFound, err := topKeyRange(lines, "plugins")
+	if err != nil {
+		return view, err
+	}
+	if pFound {
+		base := 2
+		if b, _ := firstChildIndent(lines, pIdx+1, pEnd, nil); b > 0 {
+			base = b
+		}
+		if strings.TrimSpace(pInline) != "" && !isYAMLNull(pInline) {
+			// Inline plugins map: no enabled list we can safely edit.
+		} else if eIdx, eEnd, eInline, _, eFound, err := childKeyRange(lines, pIdx+1, pEnd, base, "enabled"); err != nil {
+			return view, err
+		} else if eFound {
+			items, ok, err := parseInlineYAMLList(eInline)
+			if err != nil {
+				return view, err
+			}
+			if ok {
+				for _, item := range items {
+					if item == "omaseal" {
+						view.PluginEnabled = true
+					}
+				}
+			} else if eInline == "" && eEnd > eIdx+1 {
+				for i := eIdx + 1; i < eEnd; i++ {
+					t := strings.TrimSpace(lines[i])
+					if strings.HasPrefix(t, "-") {
+						rest, _ := splitYAMLComment(t[1:])
+						if stripYAMLScalar(rest) == "omaseal" {
+							view.PluginEnabled = true
+						}
+					}
+				}
+			}
+		}
+	}
+
+	sIdx, sEnd, sInline, _, sFound, err := topKeyRange(lines, "secrets")
+	if err != nil {
+		return view, err
+	}
+	if !sFound {
+		return view, nil
+	}
+	if strings.TrimSpace(sInline) != "" && !isYAMLNull(sInline) {
+		return view, fmt.Errorf("secrets uses an inline YAML map; convert it to a block before enabling Hermes")
+	}
+	sBase := 2
+	if b, err := firstChildIndent(lines, sIdx+1, sEnd, nil); err != nil {
+		return view, err
+	} else if b > 0 {
+		sBase = b
+	}
+	oIdx, oEnd, oInline, _, oFound, err := childKeyRange(lines, sIdx+1, sEnd, sBase, "omaseal")
+	if err != nil {
+		return view, err
+	}
+	if !oFound {
+		return view, nil
+	}
+	view.SecretPresent = true
+	if strings.TrimSpace(oInline) != "" && !isYAMLNull(oInline) {
+		return view, fmt.Errorf("secrets.omaseal uses an inline YAML map; convert it to a block before enabling Hermes")
+	}
+	oBase := sBase + 2
+	if b, err := firstChildIndent(lines, oIdx+1, oEnd, nil); err != nil {
+		return view, err
+	} else if b > sBase {
+		oBase = b
+	}
+	if eIdx, eEnd, eInline, _, eFound, err := childKeyRange(lines, oIdx+1, oEnd, oBase, "enabled"); err != nil {
+		return view, err
+	} else if eFound {
+		view.SecretEnabled = strings.EqualFold(stripYAMLScalar(eInline), "true")
+		_ = eIdx
+		_ = eEnd
+	}
+	if ovIdx, _, ovInline, _, ovFound, err := childKeyRange(lines, oIdx+1, oEnd, oBase, "override_existing"); err != nil {
+		return view, err
+	} else if ovFound {
+		view.OverrideEnabled = strings.EqualFold(stripYAMLScalar(ovInline), "true")
+		_ = ovIdx
+	}
+	envIdx, envEnd, envInline, _, envFound, err := childKeyRange(lines, oIdx+1, oEnd, oBase, "env")
+	if err != nil {
+		return view, err
+	}
+	if !envFound {
+		return view, nil
+	}
+	if strings.TrimSpace(envInline) != "" && !isYAMLNull(envInline) {
+		view.EnvUnsupported = true
+		return view, nil
+	}
+	envBase := oBase + 2
+	if b, err := firstChildIndent(lines, envIdx+1, envEnd, nil); err != nil {
+		return view, err
+	} else if b > oBase {
+		envBase = b
+	}
+	for i := envIdx + 1; i < envEnd; i++ {
+		raw := lines[i]
+		if isYAMLBlankOrComment(raw) {
+			continue
+		}
+		ind, err := yamlIndent(raw)
+		if err != nil {
+			return view, err
+		}
+		if ind != envBase {
+			view.EnvUnsupported = true
+			continue
+		}
+		k, rest, ok := yamlLineKey(raw)
+		if !ok {
+			view.EnvUnsupported = true
+			continue
+		}
+		val, _ := splitYAMLComment(rest)
+		view.Env[k] = stripYAMLScalar(val)
+	}
+	return view, nil
+}
+
+// normalizeHermesRef validates the plugin's service/account reference grammar.
+func normalizeHermesRef(raw string) (string, error) {
+	t := strings.TrimSpace(raw)
+	low := strings.ToLower(t)
+	if strings.HasPrefix(low, "omaseal://") {
+		t = t[len("omaseal://"):]
+	}
+	service, account, ok := strings.Cut(t, "/")
+	if !ok || service == "" || account == "" {
+		return "", fmt.Errorf("reference %q must be service/account", raw)
+	}
+	if !hermesServiceRE.MatchString(service) {
+		return "", fmt.Errorf("reference %q has an invalid service (allowed: letters, digits, . _ ~ -)", raw)
+	}
+	if !hermesAccountRE.MatchString(account) {
+		return "", fmt.Errorf("reference %q has an invalid account (allowed: letters, digits, . _ ~ / -)", raw)
+	}
+	return service + "/" + account, nil
+}
+
+type hermesEnvMapping struct {
+	Name string
+	Ref  string
+}
+
+func parseHermesEnvMappings(specs []string) ([]hermesEnvMapping, error) {
+	seen := map[string]bool{}
+	out := make([]hermesEnvMapping, 0, len(specs))
+	for _, spec := range specs {
+		name, ref, ok := strings.Cut(spec, "=")
+		if !ok {
+			return nil, fmt.Errorf("--env %q must be NAME=service/account", spec)
+		}
+		name = strings.TrimSpace(name)
+		if !hermesEnvNameRE.MatchString(name) {
+			return nil, fmt.Errorf("--env %q has an invalid variable name", spec)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("--env %s is specified more than once", name)
+		}
+		norm, err := normalizeHermesRef(ref)
+		if err != nil {
+			return nil, fmt.Errorf("--env %s: %w", name, err)
+		}
+		seen[name] = true
+		out = append(out, hermesEnvMapping{Name: name, Ref: norm})
+	}
+	return out, nil
+}
+
+// enableHermesYAML adds plugins.enabled: omaseal and writes secrets.omaseal
+// with the supplied env mappings, creating canonical blocks when absent.
+func enableHermesYAML(data []byte, mappings []hermesEnvMapping) ([]byte, error) {
+	if len(mappings) == 0 {
+		return nil, fmt.Errorf("at least one ENV_VAR=service/account mapping is required")
+	}
+	text := string(data)
+	lines := []string{}
+	if strings.TrimSpace(text) != "" {
+		lines = strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	}
+	var err error
+	lines, err = enableHermesPlugin(lines)
+	if err != nil {
+		return nil, err
+	}
+	lines, err = mergeHermesSecretBlock(lines, mappings)
+	if err != nil {
+		return nil, err
+	}
+	return []byte(ensureTrailingNewline(strings.Join(lines, "\n"))), nil
+}
+
+func enableHermesPlugin(lines []string) ([]string, error) {
+	idx, end, inline, comment, found, err := topKeyRange(lines, "plugins")
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
+			lines = append(lines, "")
+		}
+		lines = append(lines, "plugins:", "  enabled:", "    - omaseal")
+		return lines, nil
+	}
+	if strings.TrimSpace(inline) != "" && !isYAMLNull(inline) {
+		return nil, fmt.Errorf("plugins uses an inline YAML map; convert it to a block before enabling Hermes")
+	}
+	if strings.TrimSpace(inline) != "" && isYAMLNull(inline) {
+		line := "plugins:"
+		if comment != "" {
+			line = appendYAMLComment(line, comment)
+		}
+		lines[idx] = line
+		end = idx + 1
+	}
+	base := 2
+	if b, err := firstChildIndent(lines, idx+1, end, nil); err != nil {
+		return nil, err
+	} else if b > 0 {
+		base = b
+	}
+	eIdx, eEnd, eInline, eComment, eFound, err := childKeyRange(lines, idx+1, end, base, "enabled")
+	if err != nil {
+		return nil, err
+	}
+	if !eFound {
+		add := []string{strings.Repeat(" ", base) + "enabled:", strings.Repeat(" ", base+2) + "- omaseal"}
+		return insertYAMLLines(lines, end, add), nil
+	}
+	items, isInline, err := parseInlineYAMLList(eInline)
+	if err != nil {
+		return nil, err
+	}
+	if isInline {
+		for _, item := range items {
+			if item == "omaseal" {
+				return lines, nil
+			}
+		}
+		items = append(items, "omaseal")
+		lines[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+"enabled: "+formatInlineYAMLList(items), eComment)
+		return lines, nil
+	}
+	// `enabled:` with a nested list (or no items yet).
+	if strings.TrimSpace(eInline) != "" {
+		return nil, fmt.Errorf("plugins.enabled is not a YAML list")
+	}
+	listIndent := base + 2
+	last := eIdx + 1
+	for i := eIdx + 1; i < eEnd; i++ {
+		raw := lines[i]
+		if isYAMLBlankOrComment(raw) {
+			continue
+		}
+		t := strings.TrimSpace(raw)
+		if !strings.HasPrefix(t, "-") {
+			return nil, fmt.Errorf("plugins.enabled is not a YAML list")
+		}
+		rest, _ := splitYAMLComment(t[1:])
+		if stripYAMLScalar(rest) == "omaseal" {
+			return lines, nil
+		}
+		ind, err := yamlIndent(raw)
+		if err != nil {
+			return nil, err
+		}
+		listIndent = ind
+		last = i + 1
+	}
+	return insertYAMLLines(lines, last, []string{strings.Repeat(" ", listIndent) + "- omaseal"}), nil
+}
+
+func insertYAMLLines(lines []string, at int, add []string) []string {
+	if at < 0 {
+		at = 0
+	}
+	if at > len(lines) {
+		at = len(lines)
+	}
+	out := make([]string, 0, len(lines)+len(add))
+	out = append(out, lines[:at]...)
+	out = append(out, add...)
+	out = append(out, lines[at:]...)
+	return out
+}
+
+func mergeHermesSecretBlock(lines []string, mappings []hermesEnvMapping) ([]string, error) {
+	sIdx, sEnd, sInline, sComment, sFound, err := topKeyRange(lines, "secrets")
+	if err != nil {
+		return nil, err
+	}
+	if !sFound {
+		if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
+			lines = append(lines, "")
+		}
+		add := []string{
+			"secrets:",
+			"  omaseal:",
+			"    enabled: true",
+			"    override_existing: true",
+			"    env:",
+		}
+		for _, m := range mappings {
+			add = append(add, "      "+m.Name+": "+strconv.Quote(m.Ref))
+		}
+		return append(lines, add...), nil
+	}
+	if strings.TrimSpace(sInline) != "" && !isYAMLNull(sInline) {
+		return nil, fmt.Errorf("secrets uses an inline YAML map; convert it to a block before enabling Hermes")
+	}
+	if strings.TrimSpace(sInline) != "" && isYAMLNull(sInline) {
+		line := "secrets:"
+		if sComment != "" {
+			line = appendYAMLComment(line, sComment)
+		}
+		lines[sIdx] = line
+		sEnd = sIdx + 1
+	}
+	sBase := 2
+	if b, err := firstChildIndent(lines, sIdx+1, sEnd, nil); err != nil {
+		return nil, err
+	} else if b > 0 {
+		sBase = b
+	}
+	oIdx, oEnd, oInline, oComment, oFound, err := childKeyRange(lines, sIdx+1, sEnd, sBase, "omaseal")
+	if err != nil {
+		return nil, err
+	}
+	if !oFound {
+		add := hermesSecretStanza(sBase, mappings)
+		return insertYAMLLines(lines, sEnd, add), nil
+	}
+	if strings.TrimSpace(oInline) != "" && !isYAMLNull(oInline) {
+		return nil, fmt.Errorf("secrets.omaseal uses an inline YAML map; convert it to a block before enabling Hermes")
+	}
+	if isYAMLNull(oInline) && oEnd == oIdx+1 {
+		line := strings.Repeat(" ", sBase) + "omaseal:"
+		if oComment != "" {
+			line = appendYAMLComment(line, oComment)
+		}
+		lines[oIdx] = line
+	}
+	oBase := sBase + 2
+	if b, err := firstChildIndent(lines, oIdx+1, oEnd, nil); err != nil {
+		return nil, err
+	} else if b > sBase {
+		oBase = b
+	}
+	// enabled: true. Keep an existing enabled key's position and comment.
+	eIdx, _, eInline, eComment, eFound, err := childKeyRange(lines, oIdx+1, oEnd, oBase, "enabled")
+	if err != nil {
+		return nil, err
+	}
+	if eFound {
+		lines[eIdx] = appendYAMLComment(strings.Repeat(" ", oBase)+"enabled: true", eComment)
+		if strings.TrimSpace(eInline) == "" {
+			// enabled: was a block; scalar replacement leaves stray children.
+			// Reject instead of guessing which lines belong to it.
+			return nil, fmt.Errorf("secrets.omaseal.enabled is not a scalar")
+		}
+	} else {
+		lines = insertYAMLLines(lines, oIdx+1, []string{strings.Repeat(" ", oBase) + "enabled: true"})
+		oEnd++
+	}
+	// Recompute the omaseal block after insertion.
+	_, oEnd, _, _, _, err = childKeyRange(lines, sIdx+1, len(lines), sBase, "omaseal")
+	if err != nil {
+		return nil, err
+	}
+	envIdx, envEnd, envInline, envComment, envFound, err := childKeyRange(lines, oIdx+1, oEnd, oBase, "env")
+	if err != nil {
+		return nil, err
+	}
+	if !envFound {
+		add := []string{strings.Repeat(" ", oBase) + "env:"}
+		for _, m := range mappings {
+			add = append(add, strings.Repeat(" ", oBase+2)+m.Name+": "+strconv.Quote(m.Ref))
+		}
+		return insertYAMLLines(lines, oEnd, add), nil
+	}
+	if strings.TrimSpace(envInline) != "" && !isYAMLNull(envInline) {
+		return nil, fmt.Errorf("secrets.omaseal.env uses an inline map; convert env to a block")
+	}
+	if strings.TrimSpace(envInline) != "" && isYAMLNull(envInline) {
+		line := strings.Repeat(" ", oBase) + "env:"
+		if envComment != "" {
+			line = appendYAMLComment(line, envComment)
+		}
+		lines[envIdx] = line
+		envEnd = envIdx + 1
+	}
+	envBase := oBase + 2
+	if b, err := firstChildIndent(lines, envIdx+1, envEnd, nil); err != nil {
+		return nil, err
+	} else if b > oBase {
+		envBase = b
+	}
+	existing := map[string]int{}
+	for i := envIdx + 1; i < envEnd; i++ {
+		raw := lines[i]
+		if isYAMLBlankOrComment(raw) {
+			continue
+		}
+		ind, err := yamlIndent(raw)
+		if err != nil {
+			return nil, err
+		}
+		if ind != envBase {
+			return nil, fmt.Errorf("secrets.omaseal.env contains a nested structure")
+		}
+		k, _, ok := yamlLineKey(raw)
+		if !ok {
+			return nil, fmt.Errorf("secrets.omaseal.env contains an unsupported line")
+		}
+		existing[k] = i
+	}
+	for _, m := range mappings {
+		if i, ok := existing[m.Name]; ok {
+			_, comment := splitYAMLComment(strings.TrimPrefix(strings.TrimSpace(lines[i]), m.Name+":"))
+			// splitYAMLComment must see the whole remainder to detect comments.
+			_, rest, _ := yamlLineKey(lines[i])
+			_, comment = splitYAMLComment(rest)
+			lines[i] = appendYAMLComment(strings.Repeat(" ", envBase)+m.Name+": "+strconv.Quote(m.Ref), comment)
+			continue
+		}
+		lines = insertYAMLLines(lines, envEnd, []string{strings.Repeat(" ", envBase) + m.Name + ": " + strconv.Quote(m.Ref)})
+		envEnd++
+	}
+	return lines, nil
+}
+
+func hermesSecretStanza(base int, mappings []hermesEnvMapping) []string {
+	ind := strings.Repeat(" ", base)
+	add := []string{
+		ind + "omaseal:",
+		ind + "  enabled: true",
+		ind + "  override_existing: true",
+		ind + "  env:",
+	}
+	for _, m := range mappings {
+		add = append(add, ind+"    "+m.Name+": "+strconv.Quote(m.Ref))
+	}
+	return add
+}
+
+// disableHermesYAML removes `omaseal` from plugins.enabled and deletes the
+// secrets.omaseal block. Unrelated keys and comments remain byte-identical.
+func disableHermesYAML(data []byte) ([]byte, error) {
+	if strings.TrimSpace(string(data)) == "" {
+		return data, nil
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	var err error
+	lines, err = removeHermesEnabledPlugin(lines)
+	if err != nil {
+		return nil, err
+	}
+	lines, err = removeHermesSecretBlock(lines)
+	if err != nil {
+		return nil, err
+	}
+	out := strings.Join(lines, "\n")
+	if out != "" {
+		out += "\n"
+	}
+	return []byte(out), nil
+}
+
+func removeHermesEnabledPlugin(lines []string) ([]string, error) {
+	idx, end, inline, _, found, err := topKeyRange(lines, "plugins")
+	if err != nil || !found {
+		return lines, err
+	}
+	if strings.TrimSpace(inline) != "" && !isYAMLNull(inline) {
+		return nil, fmt.Errorf("plugins uses an inline YAML map; remove omaseal manually")
+	}
+	base := 2
+	if b, err := firstChildIndent(lines, idx+1, end, nil); err != nil {
+		return nil, err
+	} else if b > 0 {
+		base = b
+	}
+	eIdx, eEnd, eInline, eComment, eFound, err := childKeyRange(lines, idx+1, end, base, "enabled")
+	if err != nil || !eFound {
+		return lines, err
+	}
+	items, isInline, err := parseInlineYAMLList(eInline)
+	if err != nil {
+		return nil, err
+	}
+	if isInline {
+		kept := items[:0]
+		for _, item := range items {
+			if item != "omaseal" {
+				kept = append(kept, item)
+			}
+		}
+		lines[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+"enabled: "+formatInlineYAMLList(kept), eComment)
+		return lines, nil
+	}
+	if strings.TrimSpace(eInline) != "" {
+		return lines, fmt.Errorf("plugins.enabled is not a YAML list")
+	}
+	// Find the omaseal item. Remove it only after all lines have been checked,
+	// so a refusal never leaves a half-edited file.
+	remove := map[int]bool{}
+	for i := eIdx + 1; i < eEnd; i++ {
+		raw := lines[i]
+		if isYAMLBlankOrComment(raw) {
+			continue
+		}
+		t := strings.TrimSpace(raw)
+		if !strings.HasPrefix(t, "-") {
+			return nil, fmt.Errorf("plugins.enabled is not a YAML list")
+		}
+		rest, _ := splitYAMLComment(t[1:])
+		if stripYAMLScalar(rest) == "omaseal" {
+			remove[i] = true
+		}
+	}
+	remaining := false
+	for i := eIdx + 1; i < eEnd; i++ {
+		if remove[i] || isYAMLBlankOrComment(lines[i]) {
+			continue
+		}
+		remaining = true
+	}
+	out := make([]string, 0, len(lines))
+	for i, line := range lines {
+		if remove[i] {
+			continue
+		}
+		out = append(out, line)
+	}
+	if !remaining {
+		out[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+"enabled: []", eComment)
+	}
+	return out, nil
+}
+
+func removeHermesSecretBlock(lines []string) ([]string, error) {
+	sIdx, sEnd, sInline, _, sFound, err := topKeyRange(lines, "secrets")
+	if err != nil || !sFound {
+		return lines, err
+	}
+	if strings.TrimSpace(sInline) != "" && !isYAMLNull(sInline) {
+		return nil, fmt.Errorf("secrets uses an inline YAML map; remove omaseal manually")
+	}
+	sBase := 2
+	if b, err := firstChildIndent(lines, sIdx+1, sEnd, nil); err != nil {
+		return nil, err
+	} else if b > 0 {
+		sBase = b
+	}
+	oIdx, oEnd, oInline, _, oFound, err := childKeyRange(lines, sIdx+1, sEnd, sBase, "omaseal")
+	if err != nil || !oFound {
+		return lines, err
+	}
+	if strings.TrimSpace(oInline) != "" && !isYAMLNull(oInline) {
+		return nil, fmt.Errorf("secrets.omaseal uses an inline YAML map; remove it manually")
+	}
+	out := append([]string{}, lines[:oIdx]...)
+	out = append(out, lines[oEnd:]...)
+	return out, nil
+}

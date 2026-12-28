@@ -46,6 +46,15 @@ type omasealConfig struct {
 	// does not sleep stays unlocked until the session timer ends. Read at
 	// event time, so an edit takes effect without restarting the watcher.
 	KeepUnlockedOnScreenLock bool `json:"keep_unlocked_on_screen_lock,omitempty"`
+	// TailscaleSync records the feature role and configured replica hosts.
+	// The role is also reflected by Replica; retaining both makes status
+	// readable without guessing why replica mode was turned on.
+	TailscaleSync *tailscaleSyncConfig `json:"tailscale_sync,omitempty"`
+}
+
+type tailscaleSyncConfig struct {
+	Role  string   `json:"role,omitempty"`
+	Hosts []string `json:"hosts,omitempty"`
 }
 
 // namedRecipient is an additional machine that may decrypt every secret.
