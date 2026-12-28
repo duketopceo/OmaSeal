@@ -107,7 +107,11 @@ func tailscalePathsForHome(home string) tailscalePaths {
 		stateBase = filepath.Join(home, ".local", "state")
 	}
 	storeDir := filepath.Join(stateBase, "omaseal", "native")
-	systemdDir := filepath.Join(home, ".config", "systemd", "user")
+	configBase := os.Getenv("XDG_CONFIG_HOME")
+	if configBase == "" {
+		configBase = filepath.Join(home, ".config")
+	}
+	systemdDir := filepath.Join(configBase, "systemd", "user")
 	return tailscalePaths{
 		home:        home,
 		script:      filepath.Join(home, ".local", "bin", "omaseal-sync"),
@@ -251,6 +255,13 @@ func enableTailscaleReplica(rt *tailscaleRuntime, progress io.Writer) error {
 	if err != nil {
 		return err
 	}
+	st, err := loadFeatureState("tailscale-sync")
+	if err != nil {
+		return err
+	}
+	if (cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "primary") || len(st.Files) > 0 {
+		return errors.New("tailscale-sync primary is still configured; run `omaseal features disable tailscale-sync` before switching to replica")
+	}
 	ns := rt.ReplicaNativeStore()
 	if ns == nil {
 		return errors.New("cannot open native replica store")
@@ -281,10 +292,6 @@ func enableTailscaleReplica(rt *tailscaleRuntime, progress io.Writer) error {
 			return fmt.Errorf("replica public key is invalid: %w", err)
 		}
 		pub = parsed.String()
-	}
-	st, err := loadFeatureState("tailscale-sync")
-	if err != nil {
-		return err
 	}
 	if st.ReplicaBefore == nil {
 		prior := cfg.Replica

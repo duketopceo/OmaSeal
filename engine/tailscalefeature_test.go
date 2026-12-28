@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -1489,6 +1490,78 @@ func TestTailscaleReplicaSafety(t *testing.T) {
 			t.Fatalf("config rolled back incorrectly: %+v", cfg)
 		}
 	})
+}
+
+func TestTailscaleReplicaRejectsPrimaryRole(t *testing.T) {
+	h := newPrimaryHarness(t)
+	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	if progress, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes"); err != nil {
+		t.Fatalf("enable primary: %v\n%s", err, progress)
+	}
+	beforeCfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeState, err := loadFeatureState("tailscale-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	progress, err := h.enable("--role", "replica")
+	if err == nil || !strings.Contains(err.Error(), "disable tailscale-sync") {
+		t.Fatalf("replica enable error = %v, want disable-first guidance\n%s", err, progress)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Replica || cfg.TailscaleSync == nil || cfg.TailscaleSync.Role != "primary" {
+		t.Fatalf("role changed after rejected replica enable: %+v", cfg)
+	}
+	if len(cfg.TailscaleSync.Hosts) != len(beforeCfg.TailscaleSync.Hosts) {
+		t.Fatalf("hosts changed after rejected replica enable: %+v", cfg.TailscaleSync.Hosts)
+	}
+	st, err := loadFeatureState("tailscale-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(st, beforeState) {
+		t.Fatalf("feature state changed after rejected replica enable: %+v, want %+v", st, beforeState)
+	}
+	for _, path := range []string{h.env.paths.script, h.env.paths.serviceUnit, h.env.paths.pathUnit, h.env.paths.timerUnit} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("managed primary file %s removed: %v", path, err)
+		}
+	}
+	for _, call := range h.calls {
+		if strings.HasPrefix(call, "systemctl --user disable") {
+			t.Fatalf("rejected replica enable stopped triggers: %s", call)
+		}
+	}
+}
+
+func TestTailscalePrimaryUsesXDGConfigHome(t *testing.T) {
+	h := newPrimaryHarness(t)
+	customConfig := filepath.Join(t.TempDir(), "custom-config")
+	t.Setenv("XDG_CONFIG_HOME", customConfig)
+	h.env.paths = tailscalePathsForHome(h.env.home)
+	wantDir := filepath.Join(customConfig, "systemd", "user")
+	if h.env.paths.systemdDir != wantDir {
+		t.Fatalf("systemd dir = %q, want %q", h.env.paths.systemdDir, wantDir)
+	}
+	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	if progress, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes"); err != nil {
+		t.Fatalf("enable primary with XDG_CONFIG_HOME: %v\n%s", err, progress)
+	}
+	for _, path := range []string{h.env.paths.serviceUnit, h.env.paths.pathUnit, h.env.paths.timerUnit} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("unit not installed under XDG_CONFIG_HOME at %s: %v", path, err)
+		}
+	}
+	status := h.status(true)
+	if checks := checkMap(status); !checks["service-unit"].OK || checks["service-unit"].Detail != "installed" {
+		t.Fatalf("status did not read units from XDG_CONFIG_HOME: %+v", checks["service-unit"])
+	}
 }
 
 func TestSyncServiceUnitsGolden(t *testing.T) {
