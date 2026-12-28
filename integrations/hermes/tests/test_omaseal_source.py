@@ -260,6 +260,77 @@ class OmasealSourceTest(unittest.TestCase):
 
     # -- happy path -------------------------------------------------------
 
+    def test_relative_binary_path_runs_resolved_file(self) -> None:
+        binary, argv_log, _ = write_fake(
+            self.tmp, table={"svc/acct": {"value": SECRET}}
+        )
+        old_cwd = os.getcwd()
+        old_path = os.environ.get("PATH")
+        os.chdir(self.tmp)
+        os.environ["PATH"] = "/usr/bin:/bin"
+        try:
+            result = self.source.fetch(
+                self.cfg(
+                    binary_path="./omaseal",
+                    env={"TEST_TOKEN": "svc/acct"},
+                ),
+                self.tmp,
+            )
+        finally:
+            os.chdir(old_cwd)
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(json.loads(argv_log.read_text()), ["mcp", "serve"])
+        self.assertIsNotNone(result.binary_path)
+        self.assertTrue(Path(str(result.binary_path)).is_absolute())
+        self.assertEqual(Path(str(result.binary_path)), binary.resolve())
+
+    def test_non_finite_timeout_falls_back(self) -> None:
+        binary, _, _ = write_fake(
+            self.tmp, table={"svc/acct": {"value": SECRET}}
+        )
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(timeout=bad):
+                result = self.source.fetch(
+                    self.cfg(
+                        binary_path=str(binary),
+                        timeout_seconds=bad,
+                        env={"TEST_TOKEN": "svc/acct"},
+                    ),
+                    self.tmp,
+                )
+                self.assertTrue(result.ok, result.error)
+                self.assertEqual(result.secrets, {"TEST_TOKEN": SECRET})
+
+    def test_rotation_warning_redacts_free_text_with_secret(self) -> None:
+        binary, _, _ = write_fake(
+            self.tmp,
+            table={
+                "svc/acct": {
+                    "value": SECRET,
+                    "warning": (
+                        "warning: svc/acct is flagged for rotation "
+                        f"(flagged 2026-01-01 by luke): old value was {SECRET}"
+                    ),
+                }
+            },
+        )
+        result = self.source.fetch(
+            self.cfg(
+                binary_path=str(binary),
+                env={"TEST_TOKEN": "svc/acct"},
+            ),
+            self.tmp,
+        )
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(result.warnings), 1)
+        self.assertNotIn(SECRET, result.warnings[0])
+        self.assertNotIn("old value was", result.warnings[0])
+        self.assertIn("flagged for rotation", result.warnings[0])
+
     def test_happy_path_and_protocol_shape(self) -> None:
         binary, argv_log, env_dump = write_fake(
             self.tmp,

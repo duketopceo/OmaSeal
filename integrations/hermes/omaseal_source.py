@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -157,10 +158,12 @@ def _find_binary(cfg: Mapping[str, object]) -> Optional[Path]:
     if isinstance(raw, str) and raw.strip():
         candidate = Path(raw.strip()).expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
+            # Resolve so Popen runs the exact file checked here. A bare
+            # "./omaseal" would otherwise drop "./" and search PATH again.
+            return candidate.resolve()
         return None
     found = shutil.which("omaseal")
-    return Path(found) if found else None
+    return Path(found).resolve() if found else None
 
 
 def _timeout_from_cfg(cfg: Mapping[str, object]) -> float:
@@ -169,7 +172,9 @@ def _timeout_from_cfg(cfg: Mapping[str, object]) -> float:
         value = float(raw) if raw is not None else DEFAULT_TIMEOUT_SECONDS
     except (TypeError, ValueError):
         return DEFAULT_TIMEOUT_SECONDS
-    if value <= 0:
+    # NaN and infinity pass a plain <= 0 check and break communicate();
+    # treat any non-finite value as unset.
+    if not math.isfinite(value) or value <= 0:
         return DEFAULT_TIMEOUT_SECONDS
     return min(value, 600.0)
 
@@ -384,7 +389,22 @@ def _call_get_refs(
             raise _FetchFailure(
                 ErrorKind.EMPTY_VALUE, f"omaseal returned an empty value for {ref}"
             )
-        warnings = [_cap(extra) for extra in texts[1:] if extra.strip()]
+        # The engine's rotation block embeds operator free text (who/why).
+        # Forward only a fixed notice: the free text could contain the value.
+        warnings: list[str] = []
+        for extra in texts[1:]:
+            if not extra.strip():
+                continue
+            if "rotation" in extra.lower():
+                warnings.append(
+                    f"omaseal: {service}/{account}: flagged for rotation in "
+                    "OmaSeal; rotate it and clear the flag"
+                )
+            else:
+                warnings.append(
+                    f"omaseal: {service}/{account}: OmaSeal attached an "
+                    "additional notice; check the item in OmaSeal"
+                )
         resolved[(service, account)] = (value, warnings)
     return resolved
 

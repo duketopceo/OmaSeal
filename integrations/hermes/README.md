@@ -61,7 +61,9 @@ If no valid entries remain, the source reports `NOT_CONFIGURED`.
   plugin keeps no cache; values live only in the `FetchResult`.
 - Child output that is not valid JSON-RPC is discarded, never echoed into an
   error message. A timeout kills the child process.
-- Warnings (for example, a rotation flag) are surfaced without values.
+- Warnings are fixed notices. OmaSeal's rotation block embeds operator free
+  text (who flagged it and why), which could contain the value, so the plugin
+  forwards only "flagged for rotation" with the ref name.
 
 ## Behavior
 
