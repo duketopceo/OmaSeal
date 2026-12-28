@@ -112,7 +112,7 @@ PR #128 shipped the Hermes plugin, but installation still requires a shell scrip
 - **Files:** `engine/features.go`, `engine/featurestate.go`, `engine/hermesfeature.go`, `engine/hermesyaml.go`, `engine/assets/hermes/*`, tests; `engine/config.go`, `engine/main.go`, `engine/cli.go`, `engine/setup.go`, `engine/doctor.go`, `engine/cli_test.go`.
 - **Patterns:** Follow Cobra `cliSpecs` groups and legacy dispatch. Reuse `readConfigPreservingMode`, `writeFileMode`, `setupReader`, `ui.Confirm`, `requirePresenceStrict` conventions, and doctor's optional checks.
 - **Tests:** YAML editor table tests for absent/existing/comment/inline-list/idempotent/merge/reject cases; plugin install/update/external/disable ownership tests; mapping validation; feature list/status JSON without secret reads; config mode preservation; setup/doctor smoke tests.
-- **Verification:** `go test ./engine -run 'Test.*(Feature|HermesYAML|HermesFeature)'` and temporary-HOME CLI enable/status/disable fixture.
+- **Verification:** `go -C engine test . -run 'Test.*(Feature|HermesYAML|HermesFeature)'` and temporary-HOME CLI enable/status/disable fixture.
 
 ### U2. Tailscale sync feature
 
@@ -120,14 +120,14 @@ PR #128 shipped the Hermes plugin, but installation still requires a shell scrip
 - **Files:** `engine/tailscalefeature.go`, `engine/syncservice.go`, `engine/assets/sync/omaseal-sync`, tests; `engine/features.go`, `engine/config.go`.
 - **Patterns:** Keep transport in the embedded script. Use `exec.CommandContext` with timeouts. Validate every host before passing to SSH/SCP arguments. Use `age.ParseX25519Recipient` for remote keys. Generate systemd units as pure functions.
 - **Tests:** role/flag parsing; Tailscale status JSON parsing and numbered selection; host validation/deduplication; remote recipient JSON parsing and rejection of writable hosts; preflight-before-add ordering and idempotent pairing with injected fetch/add functions; systemd unit golden files; ownership-aware disable and replica-flag restoration; asset parity.
-- **Verification:** `go test ./engine -run 'Test.*(Tailscale|SyncService)'`.
+- **Verification:** `go -C engine test . -run 'Test.*(Tailscale|SyncService)'`.
 
 ### U3. Documentation and cross-surface checks
 
 - **Goal:** Make the native path the documented default and keep manual scripts as advanced fallback.
 - **Files:** `README.md`, `contrib/sync/README.md`, `integrations/hermes/README.md`, `CONCEPTS.md`, tests in `engine/features_test.go`.
 - **Tests:** CLI surface cap updated for one new visible top-level group; help lists verbs and feature names; JSON contracts stable; docs commands match actual flags.
-- **Verification:** Full Go tests, Python Hermes plugin tests, `go vet ./...`, `staticcheck ./...` when installed, and a manual temp-HOME CLI walkthrough.
+- **Verification:** Full Go tests, Python Hermes plugin tests, `go -C engine vet ./...`, `(cd engine && staticcheck ./...)` when installed, and a manual temp-HOME CLI walkthrough.
 
 ---
 
@@ -135,10 +135,10 @@ PR #128 shipped the Hermes plugin, but installation still requires a shell scrip
 
 | Check | Command | Covers | Done signal |
 |---|---|---|---|
-| Focused Go tests | `go test ./engine -run 'Test.*(Feature|Hermes|Tailscale|SyncService)'` | U1, U2, U3 | Pass |
+| Focused Go tests | `go -C engine test . -run 'Test.*(Feature\|Hermes\|Tailscale\|SyncService)'` | U1, U2, U3 | Pass |
 | Hermes plugin tests | `python3 -m unittest discover -s integrations/hermes/tests -p 'test_*.py'` | Embedded source parity, plugin behavior | Pass |
-| Full Go tests | `go test ./...` | Regression surface | Pass except documented pre-existing macOS DBus/keyring failures |
-| Static checks | `go vet ./...` and `staticcheck ./...` | Go correctness | Clean; staticcheck unavailable is recorded |
+| Full Go tests | `go -C engine test ./...` | Regression surface | Pass except documented pre-existing macOS DBus/keyring failures |
+| Static checks | `go -C engine vet ./...` and `(cd engine && staticcheck ./...)` | Go correctness | Clean; staticcheck unavailable is recorded |
 | CLI fixture | Build to temp, run with isolated `HOME`/XDG and fake Hermes config | R1-R10 | Enable/list/status/disable work, YAML preserves unrelated bytes, no real host config touched |
 | Help and JSON | `omaseal features --help`, `omaseal features --json` | R1, R4 | Stable fields, exit 1 on unknown names |
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # omaseal-sync — push the native store.json to one or more read-only replicas over SSH.
-# Laptop (primary) side only. Never copies identity files, the lock, or recipients.json.
+# Laptop (primary) side only. Never copies identity files, lock files, or recipients.json.
 set -euo pipefail
 
 usage() {
@@ -269,6 +269,19 @@ fi
 base="$(basename -- "$STORE")"
 if [ "$base" != "store.json" ]; then
   die "refusing to copy '$base'; only store.json may be synced"
+fi
+
+# Serialize overlapping manual and systemd-triggered syncs. Hold the lock
+# from store check and hash through remote installation so an older transfer
+# cannot overwrite a newer one. fd 9 stays open in this shell for its lifetime,
+# and the lock is intentionally separate from the engine's store.lock.
+SYNC_LOCK="${STORE}.sync.lock"
+if ! (umask 077; : >> "$SYNC_LOCK"); then
+  die "cannot open sync lock: $SYNC_LOCK"
+fi
+exec 9>>"$SYNC_LOCK"
+if ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 2>/dev/null; then
+  die "failed to acquire sync lock: $SYNC_LOCK"
 fi
 
 set +e

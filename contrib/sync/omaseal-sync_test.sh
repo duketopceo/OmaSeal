@@ -51,7 +51,15 @@ output_has() {
 }
 
 tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/omaseal-sync-test.XXXXXX")"
-trap 'rm -rf "$tmpdir"' EXIT
+lock_first_pid=""
+lock_second_pid=""
+cleanup() {
+  touch "$tmpdir/lock-release" 2>/dev/null || true
+  if [ -n "$lock_first_pid" ]; then kill "$lock_first_pid" 2>/dev/null || true; fi
+  if [ -n "$lock_second_pid" ]; then kill "$lock_second_pid" 2>/dev/null || true; fi
+  rm -rf "$tmpdir"
+}
+trap cleanup EXIT
 
 SRC="$tmpdir/src"
 DST="$tmpdir/dst"
@@ -696,6 +704,94 @@ set -e
 assert "dry-run with a failing host exits non-zero" bash -c "[ $dry_fail_rc -ne 0 ]"
 assert "dry-run failure names the bad path" output_has "$dry_fail_out" "must be a store.json"
 unset OMASEAL_REPLICA_PATH || true
+
+# 17. Overlapping syncs serialize on the local lock through remote install.
+make_store "$tmpdir/store-v1.json" 2 1 2
+make_store "$tmpdir/store-v2.json" 2 2 2
+cp "$tmpdir/store-v1.json" "$SRC/store.json"
+chmod 600 "$SRC/store.json"
+LOCK_DST="$tmpdir/lock-dst"
+mkdir -p "$LOCK_DST"
+printf '{"items":{"old/lock":{"ct":"YQ==","created":0,"updated":0}}}\n' > "$LOCK_DST/store.json"
+lock_old_hash="$(hash_of "$LOCK_DST/store.json")"
+SSH_LOG="$tmpdir/lock-ssh.log"
+PAUSED_FLAG="$tmpdir/lock-paused"
+RELEASE_FLAG="$tmpdir/lock-release"
+SECOND_STARTED="$tmpdir/lock-second-started"
+: > "$SSH_LOG"
+cat > "$BIN/ssh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    -o|-l|-p|-F|-i|-w) shift 2 ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+host="$1"; shift
+printf '%s %s\n' "${SYNC_TAG:-unknown} $host" "$*" >> "$SSH_LOG"
+if [ "${PAUSE_SHA:-0}" = "1" ] && printf '%s' "$*" | grep -q sha256sum && mkdir "$PAUSE_ONCE_DIR" 2>/dev/null; then
+  : > "$PAUSED_FLAG"
+  while [ ! -e "$RELEASE_FLAG" ]; do sleep 0.05; done
+fi
+eval "$@"
+SH
+chmod +x "$BIN/ssh"
+cat > "$tmpdir/run-sync" <<'SH'
+#!/usr/bin/env bash
+: > "$STARTED_FLAG"
+exec "$SYNC_PATH" "$@"
+SH
+chmod +x "$tmpdir/run-sync"
+export OMASEAL_STORE="$SRC/store.json"
+export OMASEAL_REPLICA_HOSTS="replica-c"
+export OMASEAL_REPLICA_PATH="$LOCK_DST/store.json"
+export SSH_LOG PAUSED_FLAG RELEASE_FLAG PAUSE_ONCE_DIR="$tmpdir/paused-once"
+export SYNC_PATH="$SYNC"
+SYNC_TAG=first PAUSE_SHA=1 "$SYNC" > "$tmpdir/first.out" 2>&1 &
+lock_first_pid=$!
+for _ in $(seq 1 100); do
+  if [ -e "$PAUSED_FLAG" ]; then break; fi
+  if ! kill -0 "$lock_first_pid" 2>/dev/null; then break; fi
+  sleep 0.05
+done
+assert "first sync reaches remote hash before install" test -e "$PAUSED_FLAG"
+if [ -e "$PAUSED_FLAG" ]; then
+  cp "$tmpdir/store-v2.json" "$SRC/store.json"
+  chmod 600 "$SRC/store.json"
+  SYNC_TAG=second PAUSE_SHA=0 STARTED_FLAG="$SECOND_STARTED" "$tmpdir/run-sync" > "$tmpdir/second.out" 2>&1 &
+  lock_second_pid=$!
+  for _ in $(seq 1 100); do
+    if [ -e "$SECOND_STARTED" ]; then break; fi
+    sleep 0.05
+  done
+  assert "second sync process started" test -e "$SECOND_STARTED"
+  sleep 0.4
+  assert "second sync waits while first holds the lock" kill -0 "$lock_second_pid"
+  assert "second sync makes no remote calls while waiting" bash -c "! grep -q '^second ' '$SSH_LOG'"
+  assert_eq "replica store unchanged while first is paused" "$(hash_of "$LOCK_DST/store.json")" "$lock_old_hash"
+fi
+touch "$RELEASE_FLAG"
+set +e
+wait "$lock_first_pid"
+first_rc=$?
+lock_first_pid=""
+if [ -n "$lock_second_pid" ]; then
+  wait "$lock_second_pid"
+  second_rc=$?
+  lock_second_pid=""
+else
+  second_rc=1
+fi
+set -e
+assert_eq "paused first sync succeeds" "$first_rc" "0"
+assert_eq "waiting second sync succeeds" "$second_rc" "0"
+assert_eq "newer sync installs after older transfer completes" \
+  "$(hash_of "$LOCK_DST/store.json")" "$(hash_of "$tmpdir/store-v2.json")"
+assert "lock file was not copied to replica" \
+  bash -c "[ ! -e '$LOCK_DST/store.json.sync.lock' ]"
 
 echo
 echo "passed: $passes  failed: $failures"

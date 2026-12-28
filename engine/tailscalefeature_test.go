@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"filippo.io/age"
 )
@@ -55,23 +56,25 @@ func (e *tailscaleTestEnv) newInitializedNative(t *testing.T) *nativeStore {
 }
 
 type primaryHarness struct {
-	env            *tailscaleTestEnv
-	ns             *nativeStore
-	rt             *tailscaleRuntime
-	pub            string
-	sshDocs        map[string][]byte
-	missing        map[string]bool
-	calls          []string
-	adds           []replicaHostPair
-	onAdd          func(name, pub string) error
-	onRun          func(name string, args ...string)
-	tty            bool
-	promptAnswers  []string
-	confirm        bool
-	systemctlErr   error
-	serviceStatus  string
-	tailscaleJSON  []byte
-	tailscaleError error
+	env             *tailscaleTestEnv
+	ns              *nativeStore
+	rt              *tailscaleRuntime
+	pub             string
+	sshDocs         map[string][]byte
+	missing         map[string]bool
+	calls           []string
+	adds            []replicaHostPair
+	onAdd           func(name, pub string) error
+	onRun           func(name string, args ...string)
+	tty             bool
+	promptAnswers   []string
+	confirm         bool
+	systemctlErr    error
+	systemctlErrFor func(args []string) error
+	serviceStatus   string
+	workerStatus    string
+	tailscaleJSON   []byte
+	tailscaleError  error
 }
 
 func newPrimaryHarness(t *testing.T) *primaryHarness {
@@ -110,8 +113,20 @@ func newPrimaryHarness(t *testing.T) *primaryHarness {
 				}
 				return nil, []byte("ssh: connect to host " + host + ": no route"), errors.New("exit status 255")
 			case "systemctl":
+				if h.systemctlErrFor != nil {
+					if err := h.systemctlErrFor(args); err != nil {
+						return nil, []byte("systemctl failed"), err
+					}
+				}
 				if h.systemctlErr != nil {
 					return nil, []byte("systemctl failed"), h.systemctlErr
+				}
+				if len(args) >= 2 && args[1] == "show" {
+					status := h.workerStatus
+					if status == "" {
+						status = "LoadState=loaded\nActiveState=inactive\nResult=success\nExecMainStatus=0\n"
+					}
+					return []byte(status), nil, nil
 				}
 				if len(args) >= 2 && args[1] == "is-active" {
 					status := h.serviceStatus
@@ -291,12 +306,26 @@ func TestTailscalePlatformAndInputValidation(t *testing.T) {
 		h.tty = true
 		h.promptAnswers = []string{"primary"}
 		h.sshDocs["alpha"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
-		if _, err := h.enable("--hosts", "alpha", "--yes"); err != nil {
+		if _, err := h.enable("--hosts", "alpha"); err != nil {
 			t.Fatalf("enable with prompted role: %v", err)
 		}
 		if len(h.adds) != 1 || h.adds[0].Name != "alpha" {
 			t.Fatalf("adds = %+v, want alpha", h.adds)
 		}
+	})
+
+	t.Run("role prompt rejects --yes without role even on TTY", func(t *testing.T) {
+		h := newPrimaryHarness(t)
+		h.tty = true
+		h.promptAnswers = []string{"primary"}
+		h.sshDocs["alpha"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+		if _, err := h.enable("--hosts", "alpha", "--yes"); err == nil || !strings.Contains(err.Error(), "--role is required with --yes") {
+			t.Fatalf("error = %v, want --role with --yes rejection", err)
+		}
+		if len(h.adds) != 0 {
+			t.Fatalf("adds = %+v, want none", h.adds)
+		}
+		assertTailscaleFilesAbsent(t, h.env)
 	})
 
 	t.Run("role prompt rejects invalid value", func(t *testing.T) {
@@ -939,11 +968,18 @@ func TestTailscalePrimaryEnableStatusDisable(t *testing.T) {
 	}
 
 	filesPresentAtStop := false
+	serviceStoppedWithFilesPresent := false
 	h.onRun = func(name string, args ...string) {
 		if name == "systemctl" && len(args) >= 3 && args[1] == "disable" {
 			if _, err := os.Stat(paths.pathUnit); err == nil {
 				filesPresentAtStop = true
 			}
+		}
+		if name == "systemctl" && len(args) >= 3 && args[1] == "stop" {
+			_, pathErr := os.Stat(paths.pathUnit)
+			_, timerErr := os.Stat(paths.timerUnit)
+			_, serviceErr := os.Stat(paths.serviceUnit)
+			serviceStoppedWithFilesPresent = pathErr == nil && timerErr == nil && serviceErr == nil
 		}
 	}
 	callsBeforeDisable := len(h.calls)
@@ -954,12 +990,20 @@ func TestTailscalePrimaryEnableStatusDisable(t *testing.T) {
 	if !filesPresentAtStop {
 		t.Fatal("systemd units were stopped only after files were removed")
 	}
+	if !serviceStoppedWithFilesPresent {
+		t.Fatal("worker service was stopped after files were removed")
+	}
 	disableCalls := h.calls[callsBeforeDisable:]
-	if len(disableCalls) != 1 || disableCalls[0] != "systemctl --user disable --now omaseal-sync.path omaseal-sync.timer" {
-		t.Fatalf("disable calls = %v", disableCalls)
+	wantDisable := []string{
+		"systemctl --user disable --now omaseal-sync.path omaseal-sync.timer",
+		"systemctl --user stop omaseal-sync.service",
+	}
+	if !reflect.DeepEqual(disableCalls, wantDisable) {
+		t.Fatalf("disable calls = %v, want %v", disableCalls, wantDisable)
 	}
 	for _, want := range []string{
 		"stopped omaseal-sync.path and omaseal-sync.timer",
+		"stopped omaseal-sync.service",
 		"removed managed sync script and systemd user units",
 		"retained recipients (not removed): replica-b",
 		"remove with: omaseal recipients rm replica-b",
@@ -1467,6 +1511,10 @@ func TestTailscaleReplicaSafety(t *testing.T) {
 		if err := os.MkdirAll(featuresDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		// The operation lock must still open while the state write itself fails.
+		if err := os.WriteFile(filepath.Join(featuresDir, "tailscale-sync.lock"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Chmod(featuresDir, 0o555); err != nil {
 			t.Fatal(err)
 		}
@@ -1671,5 +1719,357 @@ WantedBy=timers.target
 	}
 	if !strings.Contains(service, `ExecStart="/home/a b/100%%/run"`) {
 		t.Fatalf("service did not quote/escape exec path:\n%s", service)
+	}
+}
+
+func TestTailscalePrimaryWorkerFailureStatus(t *testing.T) {
+	h := newPrimaryHarness(t)
+	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	if _, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes"); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	h.workerStatus = "LoadState=loaded\nActiveState=failed\nResult=exit-code\nExecMainStatus=3\n"
+	status := h.status(true)
+	if status.State != "degraded" || !strings.Contains(status.Summary, "sync worker service has failed") {
+		t.Fatalf("worker failure status = %+v", status)
+	}
+	if strings.Contains(status.Summary, "sync service is not active") {
+		t.Fatalf("active path/timer should not be reported inactive: %q", status.Summary)
+	}
+	checks := checkMap(status)
+	health := checks["service-health"]
+	if health.OK {
+		t.Fatalf("service-health should fail: %+v", health)
+	}
+	for _, want := range []string{
+		"omaseal-sync.path active",
+		"omaseal-sync.timer active",
+		"omaseal-sync.service failed (result=exit-code, exit=3)",
+	} {
+		if !strings.Contains(health.Detail, want) {
+			t.Errorf("service-health detail missing %q: %q", want, health.Detail)
+		}
+	}
+	if !checks["sync-script"].OK || !checks["service-unit"].OK || !checks["path-unit"].OK || !checks["timer-unit"].OK {
+		t.Fatalf("worker failure should not mark managed files bad: %+v", checks)
+	}
+}
+
+func TestTailscalePrimaryDisableStopsWorkerBeforeRemoving(t *testing.T) {
+	h := newPrimaryHarness(t)
+	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	if _, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes"); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	h.calls = nil
+	h.systemctlErrFor = func(args []string) error {
+		if len(args) >= 3 && args[1] == "stop" && args[2] == "omaseal-sync.service" {
+			return errors.New("dbus unavailable")
+		}
+		return nil
+	}
+	progress, err := h.disable("--yes")
+	if err == nil || !strings.Contains(err.Error(), "stop omaseal-sync.service") || !strings.Contains(err.Error(), "no files were removed") {
+		t.Fatalf("disable error = %v\n%s", err, progress)
+	}
+	if !strings.Contains(progress, "stopped omaseal-sync.path and omaseal-sync.timer") {
+		t.Fatalf("trigger stop did not complete before worker stop failed:\n%s", progress)
+	}
+	if strings.Contains(progress, "stopped omaseal-sync.service") || strings.Contains(progress, "removed managed sync script") {
+		t.Fatalf("disable reported success past failed worker stop:\n%s", progress)
+	}
+	firstTrigger, thenService := -1, -1
+	for i, c := range h.calls {
+		if c == "systemctl --user disable --now omaseal-sync.path omaseal-sync.timer" {
+			firstTrigger = i
+		}
+		if c == "systemctl --user stop omaseal-sync.service" {
+			thenService = i
+		}
+	}
+	if firstTrigger < 0 || thenService < 0 || thenService != firstTrigger+1 {
+		t.Fatalf("systemctl calls not ordered trigger then worker: %v", h.calls)
+	}
+	paths := h.env.paths
+	for _, p := range []string{paths.script, paths.serviceUnit, paths.pathUnit, paths.timerUnit} {
+		if _, statErr := os.Stat(p); statErr != nil {
+			t.Errorf("managed file %s removed despite failed worker stop: %v", p, statErr)
+		}
+	}
+	if _, err := os.Stat(featureStatePath("tailscale-sync")); err != nil {
+		t.Fatalf("state removed despite failed worker stop: %v", err)
+	}
+	cfg, err := loadConfig()
+	if err != nil || cfg.TailscaleSync == nil || cfg.TailscaleSync.Role != "primary" ||
+		len(cfg.TailscaleSync.Hosts) != 1 || cfg.TailscaleSync.Hosts[0] != "replica-b" {
+		t.Fatalf("config changed despite failed worker stop: cfg=%+v err=%v", cfg, err)
+	}
+}
+
+func TestTailscalePrimaryStateSaveFailureRollsBackAndRetries(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission-based failure injection requires a non-root Unix user")
+	}
+	h := newPrimaryHarness(t)
+	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	h.sshDocs["replica-c"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	if _, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes"); err != nil {
+		t.Fatalf("initial enable: %v", err)
+	}
+	paths := h.env.paths
+	initialPaths := []string{paths.script, paths.serviceUnit, paths.pathUnit, paths.timerUnit}
+	before := map[string][]byte{}
+	for _, p := range initialPaths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before[p] = raw
+	}
+	stateBefore, err := loadFeatureState("tailscale-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	featuresDir := filepath.Dir(featureStatePath("tailscale-sync"))
+	if err := os.Chmod(featuresDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(featuresDir, 0o700) })
+	_, err = h.enable("--role", "primary", "--hosts", "replica-b,replica-c", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "save feature state") {
+		t.Fatalf("enable with unwritable state dir: err=%v", err)
+	}
+	for _, p := range initialPaths {
+		got, readErr := os.ReadFile(p)
+		if readErr != nil || !bytes.Equal(got, before[p]) {
+			t.Fatalf("managed file %s was not rolled back after state save failure: err=%v\n--- got ---\n%s\n--- want ---\n%s", p, readErr, got, before[p])
+		}
+	}
+	stateAfter, err := loadFeatureState("tailscale-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(stateAfter, stateBefore) {
+		t.Fatalf("feature state changed despite failed save:\n--- got ---\n%+v\n--- want ---\n%+v", stateAfter, stateBefore)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Replica || cfg.TailscaleSync == nil || cfg.TailscaleSync.Role != "primary" ||
+		len(cfg.TailscaleSync.Hosts) != 1 || cfg.TailscaleSync.Hosts[0] != "replica-b" {
+		t.Fatalf("config saved failed hosts before state commit: %+v tailscale=%+v", cfg, cfg.TailscaleSync)
+	}
+	if err := os.Chmod(featuresDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	progress, err := h.enable("--role", "primary", "--hosts", "replica-b,replica-c", "--yes")
+	if err != nil {
+		t.Fatalf("retry after restoring state dir: %v\n%s", err, progress)
+	}
+	wantService := tailscaleServiceUnit([]string{"replica-b", "replica-c"}, paths)
+	if got, err := os.ReadFile(paths.serviceUnit); err != nil || !bytes.Equal(got, wantService) {
+		t.Fatalf("retry did not update service unit: err=%v\n%s", err, got)
+	}
+	stateFinal, err := loadFeatureState("tailscale-sync")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range initialPaths {
+		raw, readErr := os.ReadFile(p)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if stateFinal.Files[p] != bytesSHA256(raw) {
+			t.Fatalf("final state hash for %s did not match file bytes", p)
+		}
+	}
+	cfg, err = loadConfig()
+	if err != nil || cfg.TailscaleSync == nil || len(cfg.TailscaleSync.Hosts) != 2 ||
+		cfg.TailscaleSync.Hosts[0] != "replica-b" || cfg.TailscaleSync.Hosts[1] != "replica-c" {
+		t.Fatalf("retry config hosts = %+v err=%v", cfg.TailscaleSync, err)
+	}
+}
+
+func TestTailscaleManagedSymlinkSafety(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires Unix semantics")
+	}
+	t.Run("ancestor symlink rejected before preflight and adds", func(t *testing.T) {
+		h := newPrimaryHarness(t)
+		h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+		binDir := filepath.Dir(h.env.paths.script)
+		if err := os.MkdirAll(filepath.Dir(binDir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		extBin := filepath.Join(t.TempDir(), "external-bin")
+		if err := os.MkdirAll(extBin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(extBin, binDir); err != nil {
+			t.Fatal(err)
+		}
+		_, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "traverses symlink") {
+			t.Fatalf("enable with symlinked ancestor: err=%v", err)
+		}
+		if len(h.adds) != 0 || len(h.calls) != 0 {
+			t.Fatalf("enable mutated before rejecting ancestor symlink: adds=%+v calls=%v", h.adds, h.calls)
+		}
+		if entries, err := os.ReadDir(extBin); err != nil || len(entries) != 0 {
+			t.Fatalf("external bin was modified: entries=%v err=%v", entries, err)
+		}
+		if _, err := os.Stat(featureStatePath("tailscale-sync")); !os.IsNotExist(err) {
+			t.Fatalf("state created despite symlinked ancestor: %v", err)
+		}
+		cfg, err := loadConfig()
+		if err != nil || cfg.Replica || cfg.TailscaleSync != nil {
+			t.Fatalf("config changed despite symlinked ancestor: cfg=%+v err=%v", cfg, err)
+		}
+	})
+
+	t.Run("replaced script symlink refused and left on disable", func(t *testing.T) {
+		h := newPrimaryHarness(t)
+		h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+		if _, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes"); err != nil {
+			t.Fatalf("enable: %v", err)
+		}
+		paths := h.env.paths
+		extDir := t.TempDir()
+		extScript := filepath.Join(extDir, "omaseal-sync")
+		if err := os.WriteFile(extScript, tailscaleSyncScript, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(paths.script); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(extScript, paths.script); err != nil {
+			t.Fatal(err)
+		}
+		h.adds = nil
+		h.calls = nil
+		_, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "traverses symlink") {
+			t.Fatalf("re-enable with symlinked script: err=%v", err)
+		}
+		if len(h.adds) != 0 || len(h.calls) != 0 {
+			t.Fatalf("re-enable mutated before rejecting script symlink: adds=%+v calls=%v", h.adds, h.calls)
+		}
+		status := h.status(true)
+		if status.State != "degraded" {
+			t.Fatalf("status with symlinked script = %+v", status)
+		}
+		if c := checkMap(status)["sync-script"]; c.OK || !strings.Contains(c.Detail, "traverses symlink") {
+			t.Fatalf("sync-script check = %+v", c)
+		}
+		progress, err := h.disable("--yes")
+		if err != nil {
+			t.Fatalf("disable with symlinked script: %v\n%s", err, progress)
+		}
+		if !strings.Contains(progress, "left "+paths.script+" in place") {
+			t.Fatalf("disable did not report leaving symlink:\n%s", progress)
+		}
+		if info, err := os.Lstat(paths.script); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("script symlink was changed/removed: info=%v err=%v", info, err)
+		}
+		got, err := os.ReadFile(extScript)
+		if err != nil || !bytes.Equal(got, tailscaleSyncScript) {
+			t.Fatalf("external script target changed: err=%v", err)
+		}
+		if _, err := os.Stat(featureStatePath("tailscale-sync")); !os.IsNotExist(err) {
+			t.Fatalf("state should be removed: %v", err)
+		}
+		cfg, err := loadConfig()
+		if err != nil || cfg.TailscaleSync != nil {
+			t.Fatalf("config not cleared: cfg=%+v err=%v", cfg, err)
+		}
+	})
+}
+
+func TestTailscaleConcurrentEnableSerializes(t *testing.T) {
+	h := newPrimaryHarness(t)
+	replicaPub := testRecipientPub(t)
+	h.sshDocs["replica-b"] = remoteDocJSON(t, replicaPub, true, nil)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h.onAdd = func(name, pub string) error {
+		close(entered)
+		<-release
+		if err := h.ns.addRecipient(name, pub); err != nil {
+			return err
+		}
+		return syncRecipientsConfig(h.ns)
+	}
+	type enableResult struct {
+		progress string
+		err      error
+	}
+	primaryDone := make(chan enableResult, 1)
+	go func() {
+		progress, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes")
+		primaryDone <- enableResult{progress: progress, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("primary did not reach recipient registration")
+	}
+	ns := newNativeStoreAt(h.env.paths.storeDir, h.env.runtimeDir)
+	replicaRT := newReplicaRuntime(h.env, ns, false, nil)
+	replicaDone := make(chan error, 1)
+	replicaStarted := make(chan struct{})
+	go func() {
+		close(replicaStarted)
+		var buf bytes.Buffer
+		replicaDone <- enableTailscaleSyncWithRuntime(replicaRT, []string{"--role", "replica"}, &buf)
+	}()
+	<-replicaStarted
+	select {
+	case err := <-replicaDone:
+		close(release)
+		t.Fatalf("replica enable completed while primary held operation lock: %v", err)
+	case <-time.After(400 * time.Millisecond):
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	if cfg.Replica || cfg.TailscaleSync != nil {
+		close(release)
+		t.Fatalf("replica wrote config while primary held lock: %+v", cfg)
+	}
+	close(release)
+	var primary enableResult
+	select {
+	case primary = <-primaryDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("primary enable did not finish after release")
+	}
+	if primary.err != nil {
+		t.Fatalf("primary enable: %v\n%s", primary.err, primary.progress)
+	}
+	select {
+	case err := <-replicaDone:
+		if err == nil || !strings.Contains(err.Error(), "disable tailscale-sync") {
+			t.Fatalf("replica error after primary commit = %v, want disable-first guidance", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("replica enable did not return after primary released lock")
+	}
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Replica || cfg.TailscaleSync == nil || cfg.TailscaleSync.Role != "primary" ||
+		len(cfg.TailscaleSync.Hosts) != 1 || cfg.TailscaleSync.Hosts[0] != "replica-b" {
+		t.Fatalf("final config = %+v tailscale=%+v", cfg, cfg.TailscaleSync)
+	}
+	if len(cfg.Recipients) != 1 || cfg.Recipients[0].Name != "replica-b" || cfg.Recipients[0].Pubkey != replicaPub {
+		t.Fatalf("final recipients = %+v", cfg.Recipients)
+	}
+	state, err := loadFeatureState("tailscale-sync")
+	if err != nil || len(state.Files) != 4 {
+		t.Fatalf("final feature state = %+v err=%v", state, err)
 	}
 }

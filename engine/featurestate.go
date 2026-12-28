@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"syscall"
 )
 
 // featureOwnedState records which files OmaSeal wrote for an optional feature.
@@ -30,6 +32,9 @@ func featureStatePath(name string) string {
 func loadFeatureState(name string) (featureOwnedState, error) {
 	st := featureOwnedState{Files: map[string]string{}}
 	path := featureStatePath(name)
+	if err := rejectManagedSymlink(path); err != nil {
+		return st, err
+	}
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return st, nil
@@ -46,12 +51,69 @@ func loadFeatureState(name string) (featureOwnedState, error) {
 	return st, nil
 }
 
+// featureOperationLock serializes read-modify-write feature operations across
+// processes. It is acquired before the first role/config guard so two commands
+// cannot both decide a role is unset and then persist conflicting state.
+type featureOperationLock struct {
+	file *os.File
+}
+
+func acquireFeatureOperationLock(name string) (*featureOperationLock, error) {
+	dir := featureStateDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, name+".lock")
+	if err := rejectManagedSymlink(path); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectManagedSymlink(path); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("locking %s: %w", path, err)
+	}
+	return &featureOperationLock{file: f}, nil
+}
+
+func (l *featureOperationLock) Close() error {
+	if l == nil || l.file == nil {
+		return nil
+	}
+	unlockErr := syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	closeErr := l.file.Close()
+	l.file = nil
+	return errors.Join(unlockErr, closeErr)
+}
+
+func closeFeatureOperationLock(lock *featureOperationLock, retErr *error) {
+	if err := lock.Close(); err != nil {
+		if *retErr == nil {
+			*retErr = fmt.Errorf("release feature operation lock: %w", err)
+		} else {
+			*retErr = errors.Join(*retErr, fmt.Errorf("release feature operation lock: %w", err))
+		}
+	}
+}
+
 func saveFeatureState(name string, st featureOwnedState) error {
 	if st.Files == nil {
 		st.Files = map[string]string{}
 	}
 	path := featureStatePath(name)
+	if err := rejectManagedSymlink(path); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	if err := rejectManagedSymlink(path); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
@@ -63,7 +125,11 @@ func saveFeatureState(name string, st featureOwnedState) error {
 }
 
 func removeFeatureState(name string) error {
-	err := os.Remove(featureStatePath(name))
+	path := featureStatePath(name)
+	if err := rejectManagedSymlink(path); err != nil {
+		return err
+	}
+	err := os.Remove(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -79,6 +145,9 @@ func bytesSHA256(data []byte) string {
 // other changes. Preflighting this lets callers fail before mutating stores or
 // registering recipients.
 func validateManagedTarget(st featureOwnedState, path string, data []byte, allowAdopt bool) error {
+	if err := rejectManagedSymlink(path); err != nil {
+		return err
+	}
 	hash := bytesSHA256(data)
 	if recorded, owned := st.Files[path]; owned {
 		existing, err := os.ReadFile(path)
@@ -117,6 +186,9 @@ func writeManagedFile(st *featureOwnedState, path string, data []byte, mode os.F
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
+	if err := rejectManagedSymlink(path); err != nil {
+		return err
+	}
 	if err := writeFileMode(path, data, mode); err != nil {
 		return err
 	}
@@ -136,6 +208,16 @@ func removeManagedFiles(st *featureOwnedState, paths []string) (left []string, e
 		seen[p] = true
 		hash, ok := st.Files[p]
 		if !ok {
+			continue
+		}
+		link, linkErr := managedPathSymlink(p)
+		if linkErr != nil {
+			errs = append(errs, linkErr)
+			left = append(left, p)
+			continue
+		}
+		if link != "" {
+			left = append(left, p)
 			continue
 		}
 		data, err := os.ReadFile(p)
@@ -160,6 +242,156 @@ func removeManagedFiles(st *featureOwnedState, paths []string) (left []string, e
 		delete(st.Files, p)
 	}
 	return left, errs
+}
+
+// managedPathAnchor returns the user-owned base whose descendants must not be
+// symlinked. The base itself may be a symlink (a dotfiles-managed home, for
+// example), so only components below it are checked.
+func managedPathAnchor(path string) string {
+	clean := filepath.Clean(path)
+	home, _ := os.UserHomeDir()
+	candidates := []string{}
+	add := func(v string) {
+		if strings.TrimSpace(v) != "" {
+			candidates = append(candidates, filepath.Clean(v))
+		}
+	}
+	add(home)
+	if v := os.Getenv("XDG_CONFIG_HOME"); v != "" {
+		add(v)
+	} else if home != "" {
+		add(filepath.Join(home, ".config"))
+	}
+	if v := os.Getenv("XDG_STATE_HOME"); v != "" {
+		add(v)
+	} else if home != "" {
+		add(filepath.Join(home, ".local", "state"))
+	}
+	if v := os.Getenv("HERMES_HOME"); v != "" {
+		add(v)
+	} else if home != "" {
+		add(filepath.Join(home, ".hermes"))
+	}
+	best := ""
+	for _, c := range candidates {
+		rel, err := filepath.Rel(c, clean)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			continue
+		}
+		if len(c) > len(best) {
+			best = c
+		}
+	}
+	if best != "" {
+		return best
+	}
+	return filepath.Dir(clean)
+}
+
+// firstSymlinkBelow walks path components below root without following links.
+// It returns the first symlink component, or "" when none exists yet.
+func firstSymlinkBelow(root, target string) (string, error) {
+	root = filepath.Clean(root)
+	target = filepath.Clean(target)
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." {
+		return "", nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		root = filepath.Dir(target)
+		rel = filepath.Base(target)
+	}
+	cur := root
+	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return cur, nil
+		}
+	}
+	return "", nil
+}
+
+// managedPathSymlink reports the first symlink component in a managed path.
+func managedPathSymlink(path string) (string, error) {
+	return firstSymlinkBelow(managedPathAnchor(path), path)
+}
+
+func rejectManagedSymlink(path string) error {
+	link, err := managedPathSymlink(path)
+	if err != nil {
+		return err
+	}
+	if link != "" {
+		return fmt.Errorf("managed path %s traverses symlink %s; refusing to write or delete through it", path, link)
+	}
+	return nil
+}
+
+// managedFileSnapshot captures one file before a multi-file update so a later
+// failure can restore the exact previous bytes and mode.
+type managedFileSnapshot struct {
+	Path    string
+	Existed bool
+	Data    []byte
+	Mode    os.FileMode
+}
+
+func snapshotManagedFile(path string) (managedFileSnapshot, error) {
+	if err := rejectManagedSymlink(path); err != nil {
+		return managedFileSnapshot{}, err
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return managedFileSnapshot{Path: path}, nil
+	}
+	if err != nil {
+		return managedFileSnapshot{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return managedFileSnapshot{}, fmt.Errorf("%s is not a regular file", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return managedFileSnapshot{}, err
+	}
+	return managedFileSnapshot{Path: path, Existed: true, Data: data, Mode: info.Mode().Perm()}, nil
+}
+
+func restoreManagedFileSnapshot(snap managedFileSnapshot) error {
+	if err := rejectManagedSymlink(snap.Path); err != nil {
+		return err
+	}
+	if snap.Existed {
+		return writeFileMode(snap.Path, snap.Data, snap.Mode)
+	}
+	err := os.Remove(snap.Path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func restoreManagedFileSnapshots(snaps []managedFileSnapshot) error {
+	var errs []error
+	for i := len(snaps) - 1; i >= 0; i-- {
+		if err := restoreManagedFileSnapshot(snaps[i]); err != nil {
+			errs = append(errs, fmt.Errorf("restore %s: %w", snaps[i].Path, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func ownedPaths(st featureOwnedState) []string {

@@ -219,6 +219,9 @@ func enableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progres
 		return err
 	}
 	if role == "" {
+		if yes {
+			return errors.New("--role is required with --yes (primary or replica)")
+		}
 		if !rt.IsTTY() {
 			return errors.New("--role is required when not running in a terminal (primary or replica)")
 		}
@@ -250,7 +253,12 @@ func enableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progres
 	}
 }
 
-func enableTailscaleReplica(rt *tailscaleRuntime, progress io.Writer) error {
+func enableTailscaleReplica(rt *tailscaleRuntime, progress io.Writer) (retErr error) {
+	lock, err := acquireFeatureOperationLock("tailscale-sync")
+	if err != nil {
+		return err
+	}
+	defer closeFeatureOperationLock(lock, &retErr)
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -405,7 +413,12 @@ func requireTool(rt *tailscaleRuntime, name, role string) error {
 	return nil
 }
 
-func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, progress io.Writer) error {
+func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, progress io.Writer) (retErr error) {
+	lock, err := acquireFeatureOperationLock("tailscale-sync")
+	if err != nil {
+		return err
+	}
+	defer closeFeatureOperationLock(lock, &retErr)
 	ns, err := rt.NativeStore()
 	if err != nil {
 		return err
@@ -505,18 +518,36 @@ func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, prog
 	if err != nil {
 		return err
 	}
+	if freshCfg.Replica {
+		return errors.New("primary cannot be enabled while replica mode is configured; disable the replica feature first")
+	}
 	cfg = freshCfg
 	if st.ReplicaBefore == nil {
 		prior := cfg.Replica
 		st.ReplicaBefore = &prior
 	}
+	snapshots := make([]managedFileSnapshot, 0, len(files))
+	for _, f := range files {
+		if err := validateManagedTarget(st, f.path, f.data, true); err != nil {
+			return err
+		}
+		snap, err := snapshotManagedFile(f.path)
+		if err != nil {
+			return err
+		}
+		snapshots = append(snapshots, snap)
+	}
 	for _, f := range files {
 		if err := writeManagedFile(&st, f.path, f.data, f.mode, true); err != nil {
-			return err
+			return errors.Join(err, restoreManagedFileSnapshots(snapshots))
 		}
 	}
 	if err := saveFeatureState("tailscale-sync", st); err != nil {
-		return fmt.Errorf("save feature state: %w", err)
+		saveErr := fmt.Errorf("save feature state: %w", err)
+		if restoreErr := restoreManagedFileSnapshots(snapshots); restoreErr != nil {
+			return errors.Join(saveErr, fmt.Errorf("roll back managed files: %w", restoreErr))
+		}
+		return saveErr
 	}
 	cfg.TailscaleSync = &tailscaleSyncConfig{Role: "primary", Hosts: append([]string{}, hosts...)}
 	if err := saveConfig(cfg); err != nil {
@@ -882,19 +913,27 @@ func tailscaleSyncStatusWithRuntime(rt *tailscaleRuntime, detailed bool) feature
 		if detailed {
 			serviceHealth := true
 			healthDetail := "omaseal-sync.path and omaseal-sync.timer active"
+			workersOK := true
 			if _, err := rt.LookPath("systemctl"); err != nil {
 				serviceHealth = false
+				workersOK = false
 				healthDetail = "systemctl not found on PATH"
 			} else {
 				pOK, pDetail := tailscaleUnitActive(rt, "omaseal-sync.path")
 				tOK, tDetail := tailscaleUnitActive(rt, "omaseal-sync.timer")
+				wOK, wDetail := tailscaleWorkerHealth(rt)
 				serviceHealth = pOK && tOK
-				healthDetail = pDetail + "; " + tDetail
+				workersOK = wOK
+				healthDetail = pDetail + "; " + tDetail + "; " + wDetail
 			}
-			add("service-health", serviceHealth, healthDetail)
+			add("service-health", serviceHealth && workersOK, healthDetail)
 			if !serviceHealth {
 				requiredOK = false
 				reasons = append(reasons, "sync service is not active")
+			}
+			if !workersOK {
+				requiredOK = false
+				reasons = append(reasons, "sync worker service has failed")
 			}
 			for _, tool := range []string{"tailscale", "ssh", "scp", "python3", "systemctl"} {
 				ok := toolAvailable(rt, tool)
@@ -942,6 +981,13 @@ func tailscaleReplicaIdentity(paths tailscalePaths) (bool, string) {
 }
 
 func managedFileStatus(path string, expected []byte, st featureOwnedState) (bool, string) {
+	link, err := managedPathSymlink(path)
+	if err != nil {
+		return false, fmt.Sprintf("cannot inspect: %v", err)
+	}
+	if link != "" {
+		return false, fmt.Sprintf("traverses symlink %s (left untouched)", link)
+	}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, "not installed"
@@ -980,6 +1026,35 @@ func tailscaleUnitActive(rt *tailscaleRuntime, unit string) (bool, string) {
 	return false, unit + " " + status
 }
 
+func tailscaleWorkerHealth(rt *tailscaleRuntime) (bool, string) {
+	stdout, stderr, err := rt.Run("systemctl", "--user", "show", "omaseal-sync.service",
+		"--property=LoadState", "--property=ActiveState", "--property=Result", "--property=ExecMainStatus")
+	if err != nil {
+		detail := strings.TrimSpace(string(stderr))
+		if detail == "" {
+			detail = err.Error()
+		}
+		return false, "omaseal-sync.service health check failed: " + detail
+	}
+	props := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(stdout)), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			props[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	load := orText(props["LoadState"], "unknown")
+	active := orText(props["ActiveState"], "unknown")
+	result := orText(props["Result"], "unknown")
+	exit := orText(props["ExecMainStatus"], "unknown")
+	healthy := load == "loaded" && active != "failed" &&
+		(result == "success") && (exit == "0" || exit == "")
+	detail := fmt.Sprintf("omaseal-sync.service %s (result=%s, exit=%s)", active, result, exit)
+	if load != "loaded" {
+		detail = fmt.Sprintf("omaseal-sync.service load state %s (result=%s, exit=%s)", load, result, exit)
+	}
+	return healthy, detail
+}
+
 func toolAvailable(rt *tailscaleRuntime, name string) bool {
 	_, err := rt.LookPath(name)
 	return err == nil
@@ -997,7 +1072,7 @@ func disableTailscaleSyncFeature(args []string, progress io.Writer) error {
 	return disableTailscaleSyncWithRuntime(defaultTailscaleRuntime(), args, progress)
 }
 
-func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progress io.Writer) error {
+func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progress io.Writer) (retErr error) {
 	for _, a := range args {
 		switch a {
 		case "-h", "--help":
@@ -1008,6 +1083,11 @@ func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progre
 			return fmt.Errorf("unknown flag %q", a)
 		}
 	}
+	lock, err := acquireFeatureOperationLock("tailscale-sync")
+	if err != nil {
+		return err
+	}
+	defer closeFeatureOperationLock(lock, &retErr)
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -1028,17 +1108,27 @@ func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progre
 	if err != nil {
 		return err
 	}
-	unitPresent := false
+	triggerPresent := false
 	for _, p := range []string{paths.pathUnit, paths.timerUnit} {
 		if _, err := os.Lstat(p); err == nil {
-			unitPresent = true
+			triggerPresent = true
 		}
 	}
-	if unitPresent && rt.GOOS == "linux" {
+	servicePresent := false
+	if _, err := os.Lstat(paths.serviceUnit); err == nil {
+		servicePresent = true
+	}
+	if triggerPresent && rt.GOOS == "linux" {
 		if _, _, err := rt.Run("systemctl", "--user", "disable", "--now", "omaseal-sync.path", "omaseal-sync.timer"); err != nil {
 			return fmt.Errorf("stop omaseal-sync units: %w (no files were removed)", err)
 		}
 		fmt.Fprintln(progress, "  stopped omaseal-sync.path and omaseal-sync.timer")
+	}
+	if servicePresent && rt.GOOS == "linux" {
+		if _, _, err := rt.Run("systemctl", "--user", "stop", "omaseal-sync.service"); err != nil {
+			return fmt.Errorf("stop omaseal-sync.service: %w (no files were removed)", err)
+		}
+		fmt.Fprintln(progress, "  stopped omaseal-sync.service")
 	}
 	retained := append([]namedRecipient{}, cfg.Recipients...)
 	managedBefore := len(st.Files)

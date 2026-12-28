@@ -96,6 +96,96 @@ func TestHermesYAMLInlineListRoundTrip(t *testing.T) {
 	}
 }
 
+func TestHermesYAMLQuotedKeys(t *testing.T) {
+	baseline := `# head
+"plugins":
+  "enabled": [herdr-agent-state]
+"secrets":
+  "openai":
+    "enabled": true
+    "env":
+      "OPENAI_API_KEY": "keychain/openai"
+# tail
+`
+	enabled, err := enableHermesYAML([]byte(baseline), []hermesEnvMapping{{Name: "API_KEY", Ref: "svc/acct"}})
+	if err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	text := string(enabled)
+	for _, want := range []string{
+		`"plugins":`,
+		`"secrets":`,
+		`  "enabled": [herdr-agent-state, omaseal]`,
+		`  "openai":`,
+		`      "OPENAI_API_KEY": "keychain/openai"`,
+		`      API_KEY: "svc/acct"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("enabled YAML missing %q:\n%s", want, text)
+		}
+	}
+	view, err := parseHermesSecretView(enabled)
+	if err != nil {
+		t.Fatalf("parse enabled: %v", err)
+	}
+	if !view.PluginEnabled || !view.SecretEnabled || view.Env["API_KEY"] != "svc/acct" {
+		t.Fatalf("unexpected view: %+v", view)
+	}
+	again, err := enableHermesYAML(enabled, []hermesEnvMapping{{Name: "API_KEY", Ref: "svc/acct"}})
+	if err != nil || string(again) != text {
+		t.Fatalf("re-enable not idempotent: err=%v\n%s", err, again)
+	}
+	disabled, err := disableHermesYAML(enabled)
+	if err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if string(disabled) != baseline {
+		t.Fatalf("disable did not restore quoted-key baseline byte-for-byte:\n--- got ---\n%s\n--- want ---\n%s", disabled, baseline)
+	}
+}
+
+func TestHermesYAMLIndentlessSequence(t *testing.T) {
+	baseline := `# head
+plugins:
+  enabled:
+  - other-plugin
+  other: true
+secrets:
+  existing:
+    enabled: true
+# tail
+`
+	enabled, err := enableHermesYAML([]byte(baseline), []hermesEnvMapping{{Name: "API_KEY", Ref: "svc/acct"}})
+	if err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	text := string(enabled)
+	if !strings.Contains(text, "  enabled:\n  - other-plugin\n  - omaseal\n") {
+		t.Fatalf("indentless sequence was not preserved:\n%s", text)
+	}
+	if strings.Contains(text, "\n    - omaseal") {
+		t.Fatalf("enable mixed indentation into indentless sequence:\n%s", text)
+	}
+	view, err := parseHermesSecretView(enabled)
+	if err != nil {
+		t.Fatalf("parse enabled: %v", err)
+	}
+	if !view.PluginEnabled || !view.SecretEnabled || view.Env["API_KEY"] != "svc/acct" {
+		t.Fatalf("unexpected view: %+v", view)
+	}
+	again, err := enableHermesYAML(enabled, []hermesEnvMapping{{Name: "API_KEY", Ref: "svc/acct"}})
+	if err != nil || string(again) != text {
+		t.Fatalf("re-enable not idempotent: err=%v\n%s", err, again)
+	}
+	disabled, err := disableHermesYAML(enabled)
+	if err != nil {
+		t.Fatalf("disable: %v", err)
+	}
+	if string(disabled) != baseline {
+		t.Fatalf("disable did not restore indentless baseline byte-for-byte:\n--- got ---\n%s\n--- want ---\n%s", disabled, baseline)
+	}
+}
+
 func TestHermesYAMLMergesExistingBlock(t *testing.T) {
 	input := `model: x
 plugins:
@@ -1072,6 +1162,302 @@ func TestHermesFeaturePreservesExternalSymlink(t *testing.T) {
 	}
 }
 
+func TestHermesFeatureExternalSymlinkMissingFilesUnhealthy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires Unix semantics")
+	}
+	configured := `plugins:
+  enabled:
+    - omaseal
+secrets:
+  omaseal:
+    enabled: true
+    override_existing: true
+    env:
+      API_KEY: "svc/acct"
+`
+	t.Run("empty external target", func(t *testing.T) {
+		env := newHermesTestEnv(t)
+		env.writeConfig(t, configured, 0o644)
+		ext := t.TempDir()
+		if err := os.MkdirAll(filepath.Dir(env.pluginDir()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ext, env.pluginDir()); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runFeatureCLI("status", "hermes", "--json")
+		st := decodeFeatureStatus(t, stdout)
+		if code != 0 || st.State != "degraded" || !strings.Contains(st.Summary, "plugin files need attention") {
+			t.Fatalf("status = %+v code=%d", st, code)
+		}
+		if c := checkMap(st)["plugin-files"]; c.OK || !strings.Contains(c.Detail, "missing plugin files") {
+			t.Fatalf("plugin-files check = %+v", c)
+		}
+		code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 1 || !strings.Contains(stderr, "missing plugin files") {
+			t.Fatalf("enable missing files: code=%d stderr=%s", code, stderr)
+		}
+		raw, err := os.ReadFile(env.configPath)
+		if err != nil || string(raw) != configured {
+			t.Fatalf("config changed on rejected enable: err=%v\n%s", err, raw)
+		}
+		if info, err := os.Lstat(env.pluginDir()); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("external symlink was changed/removed: info=%v err=%v", info, err)
+		}
+		if _, err := os.Stat(featureStatePath("hermes")); !os.IsNotExist(err) {
+			t.Fatalf("state created on rejected enable: %v", err)
+		}
+		entries, err := os.ReadDir(ext)
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("external target was modified: entries=%v err=%v", entries, err)
+		}
+	})
+
+	t.Run("dangling external target", func(t *testing.T) {
+		env := newHermesTestEnv(t)
+		env.writeConfig(t, configured, 0o644)
+		if err := os.MkdirAll(filepath.Dir(env.pluginDir()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		missingTarget := filepath.Join(t.TempDir(), "absent-plugin")
+		if err := os.Symlink(missingTarget, env.pluginDir()); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := runFeatureCLI("status", "hermes", "--json")
+		st := decodeFeatureStatus(t, stdout)
+		if code != 0 || st.State != "degraded" {
+			t.Fatalf("status = %+v code=%d", st, code)
+		}
+		if c := checkMap(st)["plugin-files"]; c.OK || !strings.Contains(c.Detail, "cannot be resolved") {
+			t.Fatalf("plugin-files check = %+v", c)
+		}
+		code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 1 || !strings.Contains(stderr, "cannot be resolved") {
+			t.Fatalf("enable dangling symlink: code=%d stderr=%s", code, stderr)
+		}
+		if _, err := os.Lstat(missingTarget); !os.IsNotExist(err) {
+			t.Fatalf("enable created dangling symlink target: %v", err)
+		}
+	})
+}
+
+func TestHermesFeatureStateSaveFailureRollsBackAndRetries(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission-based failure injection requires a non-root Unix user")
+	}
+	t.Run("new files rolled back and retry records ownership", func(t *testing.T) {
+		env := newHermesTestEnv(t)
+		env.writeConfig(t, hermesTestBaseline, 0o644)
+		featuresDir := featureStateDir()
+		if err := os.MkdirAll(featuresDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(featuresDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(featuresDir, 0o700) })
+		code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 1 || !strings.Contains(stderr, "permission denied") {
+			t.Fatalf("enable with unwritable state dir: code=%d stderr=%s", code, stderr)
+		}
+		names, err := hermesEmbeddedNames()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			if _, err := os.Stat(filepath.Join(env.pluginDir(), name)); !os.IsNotExist(err) {
+				t.Fatalf("new plugin file %s was not rolled back: %v", name, err)
+			}
+		}
+		raw, err := os.ReadFile(env.configPath)
+		if err != nil || string(raw) != hermesTestBaseline {
+			t.Fatalf("config changed on failed state save: err=%v\n%s", err, raw)
+		}
+		if err := os.Chmod(featuresDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 0 {
+			t.Fatalf("retry after state dir restored failed: code=%d stderr=%s", code, stderr)
+		}
+		st, err := loadFeatureState("hermes")
+		if err != nil || len(st.Files) != len(names) {
+			t.Fatalf("retry did not record ownership: state=%+v err=%v", st, err)
+		}
+		code, _, stderr = runFeatureCLI("disable", "hermes")
+		if code != 0 {
+			t.Fatalf("disable after retry failed: code=%d stderr=%s", code, stderr)
+		}
+		for _, name := range names {
+			if _, err := os.Stat(filepath.Join(env.pluginDir(), name)); !os.IsNotExist(err) {
+				t.Fatalf("disable left managed plugin file %s: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("owned upgrade files restored", func(t *testing.T) {
+		env := newHermesTestEnv(t)
+		env.writeConfig(t, hermesTestBaseline, 0o644)
+		code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 0 {
+			t.Fatalf("initial enable failed: code=%d stderr=%s", code, stderr)
+		}
+		names, err := hermesEmbeddedNames()
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := loadFeatureState("hermes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldBytes := map[string][]byte{}
+		for _, name := range names {
+			path := filepath.Join(env.pluginDir(), name)
+			old := []byte("old-plugin-" + name + "\n")
+			if err := os.WriteFile(path, old, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			oldBytes[path] = old
+			st.Files[path] = bytesSHA256(old)
+		}
+		if err := saveFeatureState("hermes", st); err != nil {
+			t.Fatal(err)
+		}
+		featuresDir := featureStateDir()
+		if err := os.Chmod(featuresDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(featuresDir, 0o700) })
+		code, _, stderr = runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 1 || !strings.Contains(stderr, "permission denied") {
+			t.Fatalf("upgrade with unwritable state dir: code=%d stderr=%s", code, stderr)
+		}
+		for path, want := range oldBytes {
+			got, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("upgrade rollback did not restore %s: err=%v got=%q want=%q", path, err, got, want)
+			}
+		}
+		if err := os.Chmod(featuresDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 0 {
+			t.Fatalf("retry upgrade failed: code=%d stderr=%s", code, stderr)
+		}
+		for _, name := range names {
+			want, err := hermesEmbeddedFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(env.pluginDir(), name))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("retry did not upgrade %s: err=%v", name, err)
+			}
+		}
+	})
+}
+
+func TestHermesFeatureSymlinkSafety(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires Unix semantics")
+	}
+	t.Run("enable refuses symlinked plugin file before writing", func(t *testing.T) {
+		env := newHermesTestEnv(t)
+		env.writeConfig(t, hermesTestBaseline, 0o644)
+		if err := os.MkdirAll(env.pluginDir(), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		names, err := hermesEmbeddedNames()
+		if err != nil {
+			t.Fatal(err)
+		}
+		linkedName := names[len(names)-1]
+		sentinel := []byte("external sentinel\n")
+		extTarget := filepath.Join(t.TempDir(), "external-"+linkedName)
+		if err := os.WriteFile(extTarget, sentinel, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(extTarget, filepath.Join(env.pluginDir(), linkedName)); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 1 || !strings.Contains(stderr, "traverses symlink") {
+			t.Fatalf("enable symlinked file: code=%d stderr=%s", code, stderr)
+		}
+		got, err := os.ReadFile(extTarget)
+		if err != nil || !bytes.Equal(got, sentinel) {
+			t.Fatalf("external target changed: err=%v got=%q", err, got)
+		}
+		for _, name := range names {
+			if name == linkedName {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(env.pluginDir(), name)); !os.IsNotExist(err) {
+				t.Fatalf("enable wrote %s before rejecting symlink: %v", name, err)
+			}
+		}
+		if _, err := os.Stat(featureStatePath("hermes")); !os.IsNotExist(err) {
+			t.Fatalf("state created on rejected symlink: %v", err)
+		}
+		raw, err := os.ReadFile(env.configPath)
+		if err != nil || string(raw) != hermesTestBaseline {
+			t.Fatalf("config changed on rejected symlink: err=%v\n%s", err, raw)
+		}
+	})
+
+	t.Run("disable leaves plugin directory replaced by external symlink", func(t *testing.T) {
+		env := newHermesTestEnv(t)
+		env.writeConfig(t, hermesTestBaseline, 0o644)
+		code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
+		if code != 0 {
+			t.Fatalf("enable failed: code=%d stderr=%s", code, stderr)
+		}
+		names, err := hermesEmbeddedNames()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ext := t.TempDir()
+		for _, name := range names {
+			want, err := hermesEmbeddedFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ext, name), want, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.RemoveAll(env.pluginDir()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(ext, env.pluginDir()); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = runFeatureCLI("disable", "hermes", "--json")
+		if code != 0 || !strings.Contains(stderr, "left external plugin symlink") {
+			t.Fatalf("disable symlink: code=%d stderr=%s", code, stderr)
+		}
+		if info, err := os.Lstat(env.pluginDir()); err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("external plugin symlink was changed/removed: info=%v err=%v", info, err)
+		}
+		for _, name := range names {
+			want, err := hermesEmbeddedFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(ext, name))
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("external plugin file %s was changed/removed: err=%v", name, err)
+			}
+		}
+		raw, err := os.ReadFile(env.configPath)
+		if err != nil || string(raw) != hermesTestBaseline {
+			t.Fatalf("disable did not restore control baseline: err=%v\n%s", err, raw)
+		}
+	})
+}
+
 func TestFeatureCLISurface(t *testing.T) {
 	code, stdout, _ := runFeatureCLI("--help")
 	if code != 0 || !strings.Contains(stdout, "omaseal features enable <name>") || !strings.Contains(stdout, "hermes") || !strings.Contains(stdout, "tailscale-sync") {
@@ -1108,6 +1494,20 @@ func TestFeatureCLISurface(t *testing.T) {
 				t.Fatalf("code=%d stderr=%s, want substring %q", code, stderr, tc.want)
 			}
 		})
+	}
+	for _, verb := range []string{"enable", "disable"} {
+		t.Run("missing feature name "+verb, func(t *testing.T) {
+			code, stdout, stderr := runFeatureCLI(verb)
+			if code != 1 || stdout != "" || !strings.Contains(stderr, "missing feature name") || !strings.Contains(stderr, "Usage: omaseal features "+verb) {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+		})
+	}
+	for _, verb := range []string{"enable", "disable"} {
+		code, stdout, stderr := runFeatureCLI(verb, "--help")
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "Usage: omaseal features "+verb+" <name>") {
+			t.Fatalf("%s --help unexpected: code=%d stdout=%q stderr=%q", verb, code, stdout, stderr)
+		}
 	}
 	code, stdout, _ = runFeatureCLI("status", "--help")
 	if code != 0 || !strings.Contains(stdout, "Usage: omaseal features status") {

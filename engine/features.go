@@ -182,7 +182,16 @@ func featureStatusCmd(args []string, stdout, stderr io.Writer) int {
 
 func featureToggle(verb string, args []string, stdout, stderr io.Writer) int {
 	rest, jsonOut := splitJSONFlag(args)
-	if len(rest) == 0 || rest[0] == "-h" || rest[0] == "--help" {
+	if len(rest) == 0 {
+		fmt.Fprintf(stderr, "omaseal features %s: missing feature name (available: %s)\n", verb, featureNames())
+		if verb == "enable" {
+			fmt.Fprintln(stderr, "Usage: omaseal features enable <name> [flags]")
+		} else {
+			fmt.Fprintln(stderr, "Usage: omaseal features disable <name>")
+		}
+		return 1
+	}
+	if rest[0] == "-h" || rest[0] == "--help" {
 		if verb == "enable" {
 			fmt.Fprintln(stdout, "Usage: omaseal features enable <name> [flags]")
 			fmt.Fprintln(stdout, "  hermes          Install and configure the Hermes secret source")

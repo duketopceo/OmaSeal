@@ -72,8 +72,59 @@ func hermesEmbeddedFile(name string) ([]byte, error) {
 	return hermesPluginFS.ReadFile(hermesPluginAssetRoot + "/" + name)
 }
 
+func hermesExternalPluginMissing(target string) ([]string, error) {
+	info, err := os.Stat(target)
+	if err != nil {
+		return nil, fmt.Errorf("external symlink target %s cannot be read: %w", target, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("external symlink target %s is not a directory", target)
+	}
+	names, err := hermesEmbeddedNames()
+	if err != nil {
+		return nil, err
+	}
+	var missing []string
+	for _, name := range names {
+		path := filepath.Join(target, name)
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			missing = append(missing, name)
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("inspect external plugin file %s: %w", path, err)
+		}
+		if info.IsDir() {
+			missing = append(missing, name)
+		}
+	}
+	return missing, nil
+}
+
 func hermesPluginCheck(home string, st featureOwnedState) (ok bool, detail string) {
 	dir := hermesPluginPathAt(home)
+	link, linkErr := managedPathSymlink(dir)
+	if linkErr != nil {
+		return false, fmt.Sprintf("cannot inspect %s: %v", dir, linkErr)
+	}
+	if link != "" {
+		if link != dir {
+			return false, fmt.Sprintf("plugin path traverses symlink %s (left unmanaged)", link)
+		}
+		target, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return false, fmt.Sprintf("external symlink cannot be resolved: %v", err)
+		}
+		missing, err := hermesExternalPluginMissing(target)
+		if err != nil {
+			return false, err.Error()
+		}
+		if len(missing) > 0 {
+			return false, fmt.Sprintf("external symlink -> %s missing plugin files: %s", target, strings.Join(missing, ", "))
+		}
+		return true, "external symlink -> " + target + " (left unmanaged)"
+	}
 	info, err := os.Lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, "plugin not installed at " + dir
@@ -82,11 +133,7 @@ func hermesPluginCheck(home string, st featureOwnedState) (ok bool, detail strin
 		return false, fmt.Sprintf("cannot inspect %s: %v", dir, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			return false, fmt.Sprintf("external symlink cannot be resolved: %v", err)
-		}
-		return true, "external symlink -> " + target + " (left unmanaged)"
+		return false, fmt.Sprintf("plugin symlink %s appeared during inspection; retry enable", dir)
 	}
 	if !info.IsDir() {
 		return false, dir + " is not a directory"
@@ -102,6 +149,13 @@ func hermesPluginCheck(home string, st featureOwnedState) (ok bool, detail strin
 			return false, err.Error()
 		}
 		path := filepath.Join(dir, name)
+		fileLink, linkErr := firstSymlinkBelow(dir, path)
+		if linkErr != nil {
+			return false, fmt.Sprintf("cannot inspect %s: %v", path, linkErr)
+		}
+		if fileLink != "" {
+			return false, fmt.Sprintf("plugin file %s traverses symlink %s; left untouched", path, fileLink)
+		}
 		got, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			missing = append(missing, name)
@@ -410,11 +464,16 @@ func enableHermesFeature(args []string, progress io.Writer) error {
 	if err != nil {
 		return err
 	}
-	externalPlugin, err := installHermesPlugin(home, &st, progress)
+	externalPlugin, rollback, err := installHermesPlugin(home, &st, progress)
 	if err != nil {
 		return err
 	}
 	if err := saveFeatureState("hermes", st); err != nil {
+		if rollback != nil {
+			if rollbackErr := rollback(); rollbackErr != nil {
+				return errors.Join(err, fmt.Errorf("roll back Hermes plugin files: %w", rollbackErr))
+			}
+		}
 		return err
 	}
 	// Write the YAML after the plugin is ready, so a failed install never
@@ -456,27 +515,49 @@ func enableHermesFeature(args []string, progress io.Writer) error {
 }
 
 // installHermesPlugin installs or upgrades the embedded plugin while refusing
-// to overwrite a non-managed or user-edited copy.
-func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer) (external bool, err error) {
+// to overwrite a non-managed or user-edited copy. It returns a rollback that
+// restores files if persisting ownership state fails after the writes.
+func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer) (external bool, rollback func() error, err error) {
 	dir := hermesPluginPathAt(home)
+	link, err := managedPathSymlink(dir)
+	if err != nil {
+		return false, nil, err
+	}
+	if link != "" {
+		if link != dir {
+			return false, nil, fmt.Errorf("plugin path %s traverses symlink %s; refusing to write through it", dir, link)
+		}
+		target, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return false, nil, fmt.Errorf("plugin symlink %s cannot be resolved: %w (move it aside before enabling)", dir, err)
+		}
+		missing, err := hermesExternalPluginMissing(target)
+		if err != nil {
+			return false, nil, err
+		}
+		if len(missing) > 0 {
+			return false, nil, fmt.Errorf("plugin symlink %s -> %s is missing plugin files: %s (update the external plugin and retry)", dir, target, strings.Join(missing, ", "))
+		}
+		return true, nil, nil
+	}
 	info, statErr := os.Lstat(dir)
 	if errors.Is(statErr, os.ErrNotExist) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return false, fmt.Errorf("create plugin directory: %w", err)
+			return false, nil, fmt.Errorf("create plugin directory: %w", err)
+		}
+		if err := rejectManagedSymlink(dir); err != nil {
+			return false, nil, err
 		}
 	} else if statErr != nil {
-		return false, statErr
+		return false, nil, statErr
 	} else if info.Mode()&os.ModeSymlink != 0 {
-		if _, err := filepath.EvalSymlinks(dir); err != nil {
-			return false, fmt.Errorf("plugin symlink %s cannot be resolved: %w (move it aside before enabling)", dir, err)
-		}
-		return true, nil
+		return false, nil, fmt.Errorf("plugin symlink %s appeared during installation; retry enable", dir)
 	} else if !info.IsDir() {
-		return false, fmt.Errorf("%s is not a directory; move it aside before enabling", dir)
+		return false, nil, fmt.Errorf("%s is not a directory; move it aside before enabling", dir)
 	}
 	names, err := hermesEmbeddedNames()
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	type pendingFile struct {
 		path string
@@ -486,9 +567,16 @@ func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer)
 	for _, name := range names {
 		want, err := hermesEmbeddedFile(name)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		path := filepath.Join(dir, name)
+		fileLink, linkErr := firstSymlinkBelow(dir, path)
+		if linkErr != nil {
+			return false, nil, fmt.Errorf("inspect %s: %w", path, linkErr)
+		}
+		if fileLink != "" {
+			return false, nil, fmt.Errorf("plugin file %s traverses symlink %s; refusing to write through it", path, fileLink)
+		}
 		got, readErr := os.ReadFile(path)
 		recorded, owned := st.Files[path]
 		if errors.Is(readErr, os.ErrNotExist) {
@@ -496,7 +584,7 @@ func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer)
 			continue
 		}
 		if readErr != nil {
-			return false, fmt.Errorf("read %s: %w", path, readErr)
+			return false, nil, fmt.Errorf("read %s: %w", path, readErr)
 		}
 		gotHash, wantHash := bytesSHA256(got), bytesSHA256(want)
 		if gotHash == wantHash {
@@ -514,17 +602,28 @@ func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer)
 			continue
 		}
 		if owned {
-			return false, fmt.Errorf("%s was edited after OmaSeal installed it; refusing to overwrite it", path)
+			return false, nil, fmt.Errorf("%s was edited after OmaSeal installed it; refusing to overwrite it", path)
 		}
-		return false, fmt.Errorf("%s already exists and is not managed by OmaSeal; move it aside or keep using the manual setup", path)
+		return false, nil, fmt.Errorf("%s already exists and is not managed by OmaSeal; move it aside or keep using the manual setup", path)
 	}
+	snapshots := make([]managedFileSnapshot, 0, len(pending))
 	for _, p := range pending {
+		snap, err := snapshotManagedFile(p.path)
+		if err != nil {
+			return false, nil, err
+		}
+		snapshots = append(snapshots, snap)
+	}
+	for i, p := range pending {
 		if err := writeFileMode(p.path, p.data, 0o644); err != nil {
-			return false, fmt.Errorf("install plugin file: %w", err)
+			restoreErr := restoreManagedFileSnapshots(snapshots[:i+1])
+			return false, nil, errors.Join(fmt.Errorf("install plugin file: %w", err), restoreErr)
 		}
 		st.Files[p.path] = bytesSHA256(p.data)
 	}
-	return false, nil
+	return false, func() error {
+		return restoreManagedFileSnapshots(snapshots)
+	}, nil
 }
 
 func disableHermesFeature(args []string, progress io.Writer) error {
@@ -575,7 +674,17 @@ func disableHermesFeature(args []string, progress io.Writer) error {
 		return errors.Join(errs...)
 	}
 	dir := hermesPluginPathAt(home)
-	if info, err := os.Lstat(dir); err == nil && info.IsDir() {
+	dirLink, linkErr := managedPathSymlink(dir)
+	if linkErr != nil {
+		return linkErr
+	}
+	if dirLink != "" {
+		if dirLink == dir {
+			fmt.Fprintf(progress, "  left external plugin symlink %s in place\n", dir)
+		} else {
+			fmt.Fprintf(progress, "  left plugin path %s in place (%s is a symlink)\n", dir, dirLink)
+		}
+	} else if info, err := os.Lstat(dir); err == nil && info.IsDir() {
 		// Only removes an empty directory; unrelated files keep it alive.
 		_ = os.Remove(dir)
 	} else if err == nil && info.Mode()&os.ModeSymlink != 0 {

@@ -90,6 +90,58 @@ func stripYAMLScalar(s string) string {
 	return s
 }
 
+// normalizeYAMLKey accepts bare keys and simple quoted keys. Quoted keys are
+// valid YAML and must match the same named block instead of looking absent.
+func normalizeYAMLKey(raw string) (string, bool) {
+	k := strings.TrimSpace(raw)
+	if k == "" {
+		return "", false
+	}
+	switch k[0] {
+	case '"':
+		if len(k) < 2 || k[len(k)-1] != '"' {
+			return "", false
+		}
+		u, err := strconv.Unquote(k)
+		if err != nil {
+			return "", false
+		}
+		k = u
+	case '\'':
+		if len(k) < 2 || k[len(k)-1] != '\'' {
+			return "", false
+		}
+		k = strings.ReplaceAll(k[1:len(k)-1], "''", "'")
+	default:
+		if strings.ContainsAny(k, "\"' \t") {
+			return "", false
+		}
+	}
+	if k == "" || strings.ContainsAny(k, " \t") {
+		return "", false
+	}
+	return k, true
+}
+
+// yamlKeyToken returns the original key spelling (bare or quoted) so edits
+// to an existing key preserve the user's YAML style.
+func yamlKeyToken(raw, key string) (string, bool) {
+	t := strings.TrimSpace(raw)
+	if strings.HasPrefix(t, "#") || strings.HasPrefix(t, "-") {
+		return "", false
+	}
+	idx := strings.IndexByte(t, ':')
+	if idx < 0 {
+		return "", false
+	}
+	token := strings.TrimSpace(t[:idx])
+	k, valid := normalizeYAMLKey(token)
+	if !valid || k != key {
+		return "", false
+	}
+	return token, true
+}
+
 func yamlKeyLine(raw, key string) (inline string, ok bool, err error) {
 	t := strings.TrimSpace(raw)
 	if strings.HasPrefix(t, "#") || strings.HasPrefix(t, "-") {
@@ -99,13 +151,8 @@ func yamlKeyLine(raw, key string) (inline string, ok bool, err error) {
 	if idx < 0 {
 		return "", false, nil
 	}
-	k := strings.TrimSpace(t[:idx])
-	if k != key {
-		return "", false, nil
-	}
-	// Quotes around keys are valid YAML but unusual in these files; do not
-	// silently rewrite an unfamiliar shape.
-	if k == "" || strings.ContainsAny(k, "\"' ") {
+	k, valid := normalizeYAMLKey(t[:idx])
+	if !valid || k != key {
 		return "", false, nil
 	}
 	return strings.TrimSpace(t[idx+1:]), true, nil
@@ -120,8 +167,8 @@ func yamlLineKey(raw string) (key, rest string, ok bool) {
 	if idx <= 0 {
 		return "", "", false
 	}
-	key = strings.TrimSpace(t[:idx])
-	if key == "" || strings.ContainsAny(key, "\"' ") {
+	key, valid := normalizeYAMLKey(t[:idx])
+	if !valid {
 		return "", "", false
 	}
 	rest = strings.TrimSpace(t[idx+1:])
@@ -200,6 +247,10 @@ func childKeyRange(lines []string, start, end, base int, key string) (idx, child
 	if idx < 0 {
 		return 0, 0, "", "", false, nil
 	}
+	// YAML allows a block sequence under a key to use the key's own indent
+	// ("enabled:\n- other"). Include those entries in this key's range so an
+	// edit cannot append mixed indentation or duplicate the key.
+	indentlessSequence := inline == ""
 	childEnd = idx + 1
 	for i := idx + 1; i < end; i++ {
 		raw := lines[i]
@@ -210,7 +261,14 @@ func childKeyRange(lines []string, start, end, base int, key string) (idx, child
 		if e != nil {
 			return 0, 0, "", "", false, e
 		}
-		if ind <= base {
+		if ind < base {
+			break
+		}
+		if ind == base {
+			if indentlessSequence && strings.HasPrefix(strings.TrimSpace(raw), "-") {
+				childEnd = i + 1
+				continue
+			}
 			break
 		}
 		childEnd = i + 1
@@ -589,7 +647,11 @@ func enableHermesPlugin(lines []string) ([]string, error) {
 			}
 		}
 		items = append(items, "omaseal")
-		lines[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+"enabled: "+formatInlineYAMLList(items), eComment)
+		keyToken := "enabled"
+		if tok, ok := yamlKeyToken(lines[eIdx], "enabled"); ok {
+			keyToken = tok
+		}
+		lines[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+keyToken+": "+formatInlineYAMLList(items), eComment)
 		return lines, nil
 	}
 	// `enabled:` with a nested list (or no items yet).
@@ -843,7 +905,11 @@ func removeHermesEnabledPlugin(lines []string) ([]string, error) {
 				kept = append(kept, item)
 			}
 		}
-		lines[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+"enabled: "+formatInlineYAMLList(kept), eComment)
+		keyToken := "enabled"
+		if tok, ok := yamlKeyToken(lines[eIdx], "enabled"); ok {
+			keyToken = tok
+		}
+		lines[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+keyToken+": "+formatInlineYAMLList(kept), eComment)
 		return lines, nil
 	}
 	if strings.TrimSpace(eInline) != "" {
@@ -881,7 +947,11 @@ func removeHermesEnabledPlugin(lines []string) ([]string, error) {
 		out = append(out, line)
 	}
 	if !remaining {
-		out[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+"enabled: []", eComment)
+		keyToken := "enabled"
+		if tok, ok := yamlKeyToken(out[eIdx], "enabled"); ok {
+			keyToken = tok
+		}
+		out[eIdx] = appendYAMLComment(strings.Repeat(" ", base)+keyToken+": []", eComment)
 	}
 	return out, nil
 }
