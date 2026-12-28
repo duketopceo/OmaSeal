@@ -78,6 +78,7 @@ func doctorChecks() []checkResult {
 		checkLogChain,
 		checkFilePerms,
 		checkBackup,
+		checkAPIKeyHealth,
 	}
 	results := make([]checkResult, len(checks))
 	var wg sync.WaitGroup
@@ -696,4 +697,70 @@ func dirOnPATH(dir string) bool {
 func commandExists(name string) bool {
 	_, err := exec.LookPath(name)
 	return err == nil
+}
+
+// checkAPIKeyHealth reports labeled API keys whose validation verdict is
+// missing, stale, or invalid. It reads sidecar metadata only — no store
+// decrypt and no provider egress — so a locked vault or offline machine can
+// still surface keys that need attention. Optional so an overdue recheck
+// warns without breaking the doctor exit status.
+func checkAPIKeyHealth() checkResult {
+	labels, err := loadLabels()
+	if err != nil {
+		return checkResult{name: "api-key health", ok: false, optional: true,
+			message: fmt.Sprintf("cannot read labels sidecar: %v", err)}
+	}
+	results, err := loadTestResults()
+	if err != nil {
+		return checkResult{name: "api-key health", ok: false, optional: true,
+			message: fmt.Sprintf("cannot read tests sidecar: %v", err)}
+	}
+	m, merr := LoadManifest()
+	if merr != nil {
+		return checkResult{name: "api-key health", ok: false, optional: true,
+			message: fmt.Sprintf("cannot evaluate manifest: %v", merr)}
+	}
+	now := time.Now().UTC()
+	var total, valid, invalid, couldNot, untested, stale int
+	for key, lbl := range labels {
+		if lbl.Type != "api-key" {
+			continue
+		}
+		if _, ok := providerRegistry[lbl.Provider]; !ok {
+			continue
+		}
+		if m != nil && manifestDeniesPayload(m, key) {
+			continue
+		}
+		total++
+		r, ok := results[key]
+		if !ok || r.Verdict == "" {
+			untested++
+			continue
+		}
+		switch r.Verdict {
+		case verdictValid:
+			valid++
+		case verdictInvalid:
+			invalid++
+		case verdictCouldNotTest:
+			couldNot++
+		}
+		if testResultDue(&r, lbl.Provider, now) {
+			stale++
+		}
+	}
+	if total == 0 {
+		return checkResult{name: "api-key health", ok: true, optional: true,
+			message: "no labeled API keys — label one with `omaseal label <service> <account> --provider <provider>`"}
+	}
+	msg := fmt.Sprintf("%d labeled API key(s): %d valid, %d invalid, %d could_not_test, %d untested, %d stale",
+		total, valid, invalid, couldNot, untested, stale)
+	due := untested + stale
+	if due > 0 || invalid > 0 {
+		msg += " — run `omaseal test --all --stale` to recheck; replace invalid keys"
+		return checkResult{name: "api-key health", ok: false, optional: true, message: msg}
+	}
+	msg += " — all current"
+	return checkResult{name: "api-key health", ok: true, optional: true, message: msg}
 }

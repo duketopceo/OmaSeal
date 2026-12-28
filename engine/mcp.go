@@ -123,10 +123,13 @@ const mcpInstructions = `OmaSeal is the system keyring on this Omarchy machine �
 	`To check whether a stored API key still works WITHOUT receiving it, call omaseal_test — it returns a ` +
 	`verdict object (verdict: valid | invalid | could_not_test, plus provider, reason_class, retry_after_ms, ` +
 	`tested_at, cached), never key material. valid means the key authenticated at the provider's pinned ` +
-	`endpoint — scopes and permissions are not verified. Verdicts are cached for a few minutes and surface ` +
-	`as last_test_* fields in omaseal_list; omaseal_test_all sweeps every labeled api-key (optional provider ` +
-	`filter) and requires an unlocked session — an interrupted run resumes on re-invocation. Prefer ` +
-	`omaseal_test over omaseal_get whenever you only need to know a key works. ` +
+	`endpoint — scopes and permissions are not verified. A successful verdict expires after 7 days (or sooner ` +
+	`if the provider reports key_expiry); each result carries expires_at/stale and surfaces as last_test_* ` +
+	`fields in omaseal_list. Saving a value for an already-labeled api-key runs this test automatically and ` +
+	`returns a key test notice. omaseal_test_all sweeps every labeled api-key (optional provider filter); ` +
+	`omaseal_test_all with stale:true retests only untested or expired verdicts and skips invalid ones. Both ` +
+	`require an unlocked session — an interrupted run resumes on re-invocation. Prefer omaseal_test over ` +
+	`omaseal_get whenever you only need to know a key works. ` +
 	`Per-secret access is governed by ~/.config/omaseal/ai-manifest.txt: ALLOW secrets read freely, ` +
 	`ASK secrets need an unlocked session, DENY secrets are refused with code manifest_denied. ` +
 	`If a call fails with code agent_unauthorized or locked, ask the user to unlock once (the OmaSeal panel or "omaseal agent unlock") — ` +
@@ -174,7 +177,7 @@ var mcpToolsResult = map[string]any{
 		},
 		{
 			"name":        "omaseal_set",
-			"description": "Store a secret in the local OmaSeal keyring. Use this as the default, safe place to store API keys and credentials for the user. The secret is passed in this tool call; it is never written to a shell command or dotfile.",
+			"description": "Store a secret in the local OmaSeal keyring. Use this as the default, safe place to store API keys and credentials for the user. The secret is passed in this tool call; it is never written to a shell command or dotfile. When the item is already labeled as an api-key with a known provider, saving also validates the new value and returns a key test notice after ok.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -243,7 +246,7 @@ var mcpToolsResult = map[string]any{
 		},
 		{
 			"name":        "omaseal_test",
-			"description": "Test a stored API key against its provider's pinned endpoint and return a verdict object — verdict (valid|invalid|could_not_test), provider, reason_class, retry_after_ms, tested_at, cached, flagged, key_expiry. No key material and no provider response bodies ever leave the engine. The item must carry a provider label; valid means the key authenticates at the endpoint (scopes are not verified). Repeat calls inside the freshness window return the cached verdict. A stored omaseal://<service>/<account> reference may be passed verbatim in the service field.",
+			"description": "Test a stored API key against its provider's pinned endpoint and return a verdict object — verdict (valid|invalid|could_not_test), provider, reason_class, retry_after_ms, tested_at, cached, flagged, key_expiry, expires_at, stale. No key material and no provider response bodies ever leave the engine. The item must carry a provider label; valid means the key authenticates at the endpoint (scopes are not verified). A valid verdict expires after 7 days, capped by provider-reported key_expiry; stale means revalidation is due. Repeat calls inside the 5-minute freshness window return the cached verdict. A stored omaseal://<service>/<account> reference may be passed verbatim in the service field.",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{"service": map[string]string{"type": "string"}, "account": map[string]string{"type": "string"}},
@@ -252,11 +255,14 @@ var mcpToolsResult = map[string]any{
 		},
 		{
 			"name":        "omaseal_test_all",
-			"description": "Test every api-key-labeled item with a known provider; optionally narrow to one provider. Runs a bounded synchronous sweep — per-item verdicts persist as they complete and surface as last_test_* in omaseal_list. Requires an unlocked agent session. Returns {completed, total, interrupted, counts_by_verdict}; an interrupted run resumes on re-invocation since fresh verdicts are served cached.",
+			"description": "Test every api-key-labeled item with a known provider; optionally narrow to one provider. Set stale:true to retest only never-tested keys and verdicts past expires_at (invalid verdicts are skipped until replaced). Runs a bounded synchronous sweep — per-item verdicts persist as they complete and surface as last_test_* in omaseal_list. Requires an unlocked agent session. Returns {completed, total, interrupted, stale?, counts_by_verdict}; an interrupted run resumes on re-invocation since fresh verdicts are served cached.",
 			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": map[string]any{"provider": map[string]string{"type": "string"}},
-				"required":   []string{},
+				"type": "object",
+				"properties": map[string]any{
+					"provider": map[string]string{"type": "string"},
+					"stale":    map[string]string{"type": "boolean", "description": "only untested or expired verdicts; skip invalid"},
+				},
+				"required": []string{},
 			},
 		},
 		{
@@ -519,6 +525,9 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 			r.Content = append(r.Content, map[string]any{"type": "text", "text": fmt.Sprintf("warning: value stored but cached verdict may be stale: %v", err)})
 		}
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": "ok"})
+		if res := autoTestAfterSave(service, account, "mcp"); res != nil {
+			r.Content = append(r.Content, map[string]any{"type": "text", "text": autoTestNotice(service, account, res)})
+		}
 
 	case "omaseal_ask_save":
 		var a struct {
@@ -543,6 +552,9 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		}
 		WriteLog("ask-save %s/%s", service, account)
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": "ok"})
+		if res := autoTestAfterSave(service, account, "mcp"); res != nil {
+			r.Content = append(r.Content, map[string]any{"type": "text", "text": autoTestNotice(service, account, res)})
+		}
 
 	case "omaseal_delete":
 		var a struct {
@@ -671,6 +683,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 	case "omaseal_test_all":
 		var a struct {
 			Provider string `json:"provider"`
+			Stale    bool   `json:"stale"`
 		}
 		if len(req.Arguments) > 0 {
 			if err := json.Unmarshal(req.Arguments, &a); err != nil {
@@ -696,6 +709,9 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 			return toolErrorResp(req, err)
 		}
 		cands := enumerateTestable(items, m, a.Provider)
+		if a.Stale {
+			cands = filterStaleTestable(cands)
+		}
 		counts := map[string]int{}
 		completed := 0
 		var interrupted atomic.Bool
@@ -713,6 +729,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 			Completed:       completed,
 			Total:           len(cands),
 			Interrupted:     interrupted.Load(),
+			Stale:           a.Stale,
 			CountsByVerdict: counts,
 		})
 		if err != nil {

@@ -90,6 +90,8 @@ Item {
     var provider = res.provider || ""
     var reason = res.reason_class || ""
     var expiry = res.key_expiry || ""
+    var expires = res.expires_at || ""
+    var stale = res.stale === true
     var key = model.secretKey(service, account)
     var it = model.allByKey[key]
     if (it) {
@@ -98,6 +100,8 @@ Item {
       it.last_test_provider = provider
       it.last_test_reason = reason
       it.last_test_key_expiry = expiry
+      it.last_test_expires_at = expires
+      it.last_test_stale = stale
     }
     var r = model.rowByKey[key]
     if (r !== undefined) {
@@ -106,6 +110,8 @@ Item {
       secretsModel.setProperty(r, "lastTestProvider", provider)
       secretsModel.setProperty(r, "lastTestReason", reason)
       secretsModel.setProperty(r, "lastTestKeyExpiry", expiry)
+      secretsModel.setProperty(r, "lastTestExpiresAt", expires)
+      secretsModel.setProperty(r, "lastTestStale", stale)
     }
   }
 
@@ -229,7 +235,9 @@ Item {
         lastTestReason: shown[r].last_test_reason || "",
         lastTestAt: shown[r].last_test_at || "",
         lastTestProvider: shown[r].last_test_provider || "",
-        lastTestKeyExpiry: shown[r].last_test_key_expiry || ""
+        lastTestKeyExpiry: shown[r].last_test_key_expiry || "",
+        lastTestExpiresAt: shown[r].last_test_expires_at || "",
+        lastTestStale: shown[r].last_test_stale === true
       }
       secretsModel.append(row)
       var rowKey = model.secretKey(row.service, row.account)

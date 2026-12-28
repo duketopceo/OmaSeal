@@ -65,6 +65,8 @@ type Item struct {
 	LastTestAt        *time.Time `json:"last_test_at,omitempty"`
 	LastTestProvider  string     `json:"last_test_provider,omitempty"`
 	LastTestKeyExpiry *time.Time `json:"last_test_key_expiry,omitempty"`
+	LastTestExpiresAt *time.Time `json:"last_test_expires_at,omitempty"`
+	LastTestStale     bool       `json:"last_test_stale,omitempty"`
 }
 
 // keyringError wraps keyring failures with actionable context.

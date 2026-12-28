@@ -37,10 +37,79 @@ type TestResult struct {
 	RetryAfterMS int64      `json:"retry_after_ms,omitempty"`
 	TestedAt     time.Time  `json:"tested_at"`
 	KeyExpiry    *time.Time `json:"key_expiry,omitempty"`
+	// ExpiresAt is when this validation verdict needs a fresh test. It is a
+	// revalidation expiry, distinct from the provider-reported KeyExpiry.
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	// Stale is computed at read time from ExpiresAt; it is never persisted.
+	Stale bool `json:"stale,omitempty"`
 	// Flagged marks [ROTATE]-flagged items — they still test.
 	Flagged bool `json:"flagged,omitempty"`
 	// Cached marks a verdict served from tests.json inside the freshness TTL.
 	Cached bool `json:"cached,omitempty"`
+}
+
+// apiKeyValidationTTL is how long a successful API-key verdict remains fresh.
+// It is intentionally much longer than testFreshnessTTL: that TTL only stops
+// repeated manual tests from egressing, while this TTL answers "when should a
+// stored key be validated again?".
+const apiKeyValidationTTL = 7 * 24 * time.Hour
+
+// validationExpiresAt computes the effective revalidation deadline for a
+// verdict. Existing tests.json files have no expires_at field, so the deadline
+// is derived from tested_at using the same rules for backward compatibility.
+func validationExpiresAt(r TestResult) *time.Time {
+	if r.ExpiresAt != nil {
+		t := *r.ExpiresAt
+		return &t
+	}
+	switch r.Verdict {
+	case verdictValid:
+		exp := r.TestedAt.Add(apiKeyValidationTTL)
+		// A provider-reported key lifetime can end before the normal TTL.
+		if r.KeyExpiry != nil && r.KeyExpiry.Before(exp) {
+			exp = *r.KeyExpiry
+		}
+		return &exp
+	case verdictCouldNotTest:
+		ttl := testFreshnessTTL
+		if retry := time.Duration(r.RetryAfterMS) * time.Millisecond; retry > ttl {
+			ttl = retry
+		}
+		exp := r.TestedAt.Add(ttl)
+		return &exp
+	default:
+		// Invalid verdicts remain actionable until the value or label changes.
+		// Expiry would only cause repeated egress against a rejected key.
+		return nil
+	}
+}
+
+// isStaleAt reports whether a verdict is due for revalidation.
+func (r TestResult) isStaleAt(now time.Time) bool {
+	if r.Verdict == verdictInvalid {
+		return false
+	}
+	exp := validationExpiresAt(r)
+	return exp != nil && !now.Before(*exp)
+}
+
+// testResultDue reports whether a stored verdict should be included in a
+// stale-only sweep. Missing, empty, or mismatched-provider verdicts are due.
+func testResultDue(r *TestResult, provider string, now time.Time) bool {
+	if r == nil || r.Verdict == "" || r.Provider != provider {
+		return true
+	}
+	if r.Verdict == verdictInvalid {
+		return false
+	}
+	return r.isStaleAt(now)
+}
+
+// stampValidationExpiry populates the persisted deadline and the live stale
+// marker on a result before it is returned to a caller.
+func stampValidationExpiry(res *TestResult) {
+	res.ExpiresAt = validationExpiresAt(*res)
+	res.Stale = res.isStaleAt(time.Now().UTC())
 }
 
 // Verdicts — only provider auth rejection means invalid; everything else is
@@ -484,9 +553,11 @@ func classifyTransportError(err error) (string, string) {
 // persistTestResult writes the verdict to tests.json — Cached/Flagged are
 // live-call state and are stripped before persisting.
 func persistTestResult(service, account string, res TestResult) {
+	stampValidationExpiry(&res)
 	keep := res
 	keep.Cached = false
 	keep.Flagged = false
+	keep.Stale = false
 	if err := saveTestResult(service, account, keep); err != nil {
 		WriteLog("test %s/%s: verdict persist failed: %v", service, account, err)
 	}
@@ -532,6 +603,7 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 	// when a verdict is produced; refused attempts log no fake access.
 	defer func() {
 		if err == nil {
+			stampValidationExpiry(&res)
 			WriteLog("access %s/%s caller=%s op=test", service, account, caller)
 		}
 	}()
@@ -570,7 +642,7 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 	} else {
 		prev = TestResultFor(service, account)
 	}
-	if prev != nil && time.Since(prev.TestedAt) < testFreshnessTTL {
+	if prev != nil && prev.Provider == provider && time.Since(prev.TestedAt) < testFreshnessTTL {
 		out := *prev
 		out.Cached = true
 		out.Flagged = res.Flagged

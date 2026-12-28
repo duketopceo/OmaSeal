@@ -531,6 +531,7 @@ func TestSetPassthroughLabels(t *testing.T) {
 	fs := &cliFakeStore{items: map[string]string{}}
 	swapTestStore(t, fs)
 	tempXDG(t)
+	disableAutoTest(t)
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -1237,6 +1238,7 @@ func TestTestAllBinaryMixedVerdicts(t *testing.T) {
 	// Usage errors.
 	for _, args := range [][]string{
 		{"test"},
+		{"test", "--stale", "svc", "acct"},
 		{"test", "--all", "svc", "acct"},
 		{"test", "svc", "acct", "--provider", "github"},
 		{"test", "--all", "--limit", "0"},
@@ -1304,7 +1306,9 @@ func TestDeleteClearsSidecarsBinary(t *testing.T) {
 func TestSetProviderWritesLabelBinary(t *testing.T) {
 	home := t.TempDir()
 	seedNativeStoreHome(t, home, nil)
-	r := runBinaryHome(t, home, "ghp_settok\n", nil, "set", "svc", "acct", "--provider", "github")
+	// Not a GitHub token prefix: the auto-test returns format_mismatch with
+	// no network egress while still exercising save-time validation.
+	r := runBinaryHome(t, home, "not-a-gh-token\n", nil, "set", "svc", "acct", "--provider", "github")
 	if r.code != 0 {
 		t.Fatalf("set: code=%d stderr=%q", r.code, r.stderr)
 	}

@@ -350,7 +350,8 @@ Item {
     proc.command = cmd
     proc.exited.connect(function(exitCode) {
       if (exitCode === 0) {
-        jobs.noticeSet("Saved")
+        var testDetail = jobs.keyTestLine(proc.stderr.text)
+        jobs.noticeSet(testDetail !== "" ? "Saved — " + testDetail : "Saved")
         jobs.saved()
         jobs.refresh()
         jobs.dataChanged()
@@ -384,6 +385,17 @@ Item {
     for (var i = 0; i < lines.length; i++) {
       var l = lines[i].trim()
       if (l.indexOf("error:") === 0) return l
+    }
+    return ""
+  }
+
+  // Auto-test after a labeled save reports on stderr so stdout stays `ok`.
+  // Surface the verdict as part of "Saved" without treating it as an error.
+  function keyTestLine(stderrText) {
+    var lines = (stderrText || "").split("\n")
+    for (var i = 0; i < lines.length; i++) {
+      var l = lines[i].trim()
+      if (l.indexOf("key test:") === 0) return l.slice("key test:".length).trim()
     }
     return ""
   }

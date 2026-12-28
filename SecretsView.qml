@@ -108,6 +108,8 @@ ColumnLayout {
           required property string itemType
           required property string lastTestVerdict
           required property string lastTestAt
+          required property string lastTestExpiresAt
+          required property bool lastTestStale
           width: secretsCol.width
           implicitHeight: Style.space(42)
           radius: Style.cornerRadius
@@ -173,6 +175,7 @@ ColumnLayout {
                   if (lastTestVerdict !== "") {
                     var v = lastTestVerdict === "valid" ? "valid" : (lastTestVerdict === "invalid" ? "invalid" : "unreachable")
                     parts.push("[" + v + (lastTestAt !== "" ? " " + view.store.ago(lastTestAt) : "") + "]")
+                    if (lastTestStale) parts.push("[STALE]")
                   }
                   return parts.join(" · ")
                 }

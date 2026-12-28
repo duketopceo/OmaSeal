@@ -289,8 +289,9 @@ terminal the log lines that used to mirror to stderr are left to the log file
 colour off. Confirmations default to **No**; `-y`/`--yes` skips them.
 
 One note on `omaseal test`: it is the only OmaSeal feature that makes
-outbound network requests, and only when you run it. The labeled key is read
-in-process and sent once to that provider's pinned check endpoint (e.g.
+outbound network requests. It runs when you invoke it, or automatically right
+after saving a new value for an already-labeled API key. The labeled key
+is read in-process and sent once to that provider's pinned check endpoint (e.g.
 `openrouter.ai`, `api.github.com`); nothing else is transmitted and only the
 verdict is stored. Cloudflare global-key tests are the one exception: they
 also send `X-Auth-Email`, taken from the `cf_email` label or the item's
@@ -300,6 +301,15 @@ your network can see *that* a provider was contacted — never the key itself.
 Ambient `HTTP_PROXY`/`HTTPS_PROXY` are ignored on purpose so a hostile
 middlebox cannot sit under an Authorization-bearing request; to route tests
 through a proxy, set `OMASEAL_PROXY` explicitly.
+
+A valid verdict stays current for 7 days, capped by any shorter provider
+`key_expiry`. An unreachable result stays current for the larger of 5 minutes
+and its retry hint; an invalid result stays actionable until the value or label
+changes. `expires_at` and `stale` appear on test results and as
+`last_test_expires_at` / `last_test_stale` in list metadata. Nothing is
+deleted automatically: `omaseal test --all --stale` rechecks only untested or
+expired keys (and skips invalid ones), while `omaseal doctor` reports counts
+for labeled keys without decrypting the store or making requests.
 
 
 ```sh
@@ -333,11 +343,12 @@ omaseal rm openrouter default
 omaseal flag openrouter default "token printed in agent transcript"
 omaseal unflag openrouter default
 
-# Label an API key and check it against its provider — the only feature that
-# makes an outbound request, and only when you run it (see the note above).
+# Label an API key and check it against its provider — saving a labeled key
+# also validates it immediately (see the note above).
 omaseal label openrouter default --type api-key --provider openrouter
 omaseal test openrouter default          # exit 0 valid / 1 invalid / 2 could-not-test
 omaseal test --all --json                # sweep every labeled key, NDJSON progress
+omaseal test --all --stale               # only never-tested or expired keys
 omaseal label --suggest                  # propose providers by key prefix; --apply writes
 
 # List metadata (no secrets)
