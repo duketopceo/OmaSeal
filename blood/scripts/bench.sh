@@ -146,10 +146,18 @@ bench 'store-get-go' \
   "$GO_PREFIX \"$GO_CLI\" get bench acct >/dev/null 2>&1"
 bench 'store-get-blood' \
   "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
-bench 'store-get-blood-cold' \
+bench 'store-cold-unlock-get-go' \
+  "$GO_PREFIX \"$GO_CLI\" agent lock >/dev/null 2>&1; printf '%s' \"$PASS\" | $GO_PREFIX \"$GO_CLI\" agent unlock --passphrase-stdin >/dev/null 2>&1; $GO_PREFIX \"$GO_CLI\" get bench acct >/dev/null 2>&1"
+bench 'store-cold-unlock-get-blood' \
+  "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent lock >/dev/null; printf '%s' \"$PASS\" | $BLOOD_PREFIX \"$BLOOD_CLI\" agent unlock --passphrase-stdin >/dev/null; $BLOOD_WARM_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
+bench 'store-get-blood-cold-env' \
   "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent lock >/dev/null; $BLOOD_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
+bench 'agent-unlock-go' \
+  "printf '%s' \"$PASS\" | $GO_PREFIX \"$GO_CLI\" agent unlock --passphrase-stdin >/dev/null 2>&1"
 bench 'agent-unlock-blood' \
   "printf '%s' \"$PASS\" | $BLOOD_PREFIX \"$BLOOD_CLI\" agent unlock --passphrase-stdin >/dev/null"
+bench 'agent-status-go' \
+  "$GO_PREFIX \"$GO_CLI\" agent status --json >/dev/null 2>&1"
 bench 'agent-status-blood' \
   "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent status --json >/dev/null"
 bench 'store-list-json-go' \

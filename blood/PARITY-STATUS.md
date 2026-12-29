@@ -129,49 +129,50 @@ The session checks verify plain and JSON status, directory/file permissions, war
 
 ## Benchmark
 
-Last valid run: `RUNS=8 WARMUP=2 ./scripts/bench.sh`. All fixtures, keys, passphrases, and stores were ephemeral and isolated under a temporary directory. Results are CLI wall-clock times in milliseconds on the host above; they measure process-level behavior, not library-only cryptography.
+Fair run: `RUNS=12 WARMUP=3 ./scripts/bench.sh`. All fixtures, keys, passphrases, and stores were ephemeral and isolated under a temporary directory. Results are CLI wall-clock times in milliseconds on the host above; they measure process-level behavior, not library-only cryptography.
 
-A rerun after the lock-failure reporting patch was discarded. Unrelated host load (1-minute load average 149–215) produced an impossible 0.00 ms Go median and large variance. That patch did not touch age or store benchmark paths, and the Blood binary remained 766,704 bytes. Session parity was rerun after the patch and passed.
+Two fairness bugs in the earlier benchmark are fixed in this branch. The hidden Blood age commands wrote outputs durably through `std.sys.Fs.write` (file and directory fsync), while the Go age harness used plain `os.WriteFile`; ephemeral Blood outputs now use non-durable atomic writes. Blood age decryption also preallocated only zero capacity and repeatedly reallocated; it now reserves the ciphertext payload length. The older 8-run table (Blood 2-3x slower on age) was dominated by those two artifacts and is obsolete.
+
+The host was busy during the fair run (1-minute load average around 34 from unrelated system indexing), so treat small deltas as noise. A later rerun that added Go cold/unlock/status cases was discarded: host load produced impossible sub-millisecond timings. Those extra benchmark cases remain in the script but are not reported here.
 
 | Case | Runs | Mean ms | Median ms | Min ms | Max ms | Stddev ms | Peak RSS MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| age-x25519-encrypt-1MiB-go | 8 | 6.60 | 5.03 | 3.69 | 15.54 | 3.79 | 6.6 |
-| age-x25519-encrypt-1MiB-blood | 8 | 18.18 | 17.16 | 15.46 | 26.60 | 3.56 | 6.5 |
-| age-x25519-decrypt-1MiB-go | 8 | 5.66 | 5.26 | 5.00 | 7.73 | 0.92 | 10.4 |
-| age-x25519-decrypt-1MiB-blood | 8 | 17.99 | 17.62 | 14.03 | 23.01 | 2.72 | 4.5 |
-| age-scrypt10-encrypt-64KiB-go | 8 | 6.64 | 5.91 | 3.22 | 12.27 | 3.40 | 6.9 |
-| age-scrypt10-encrypt-64KiB-blood | 8 | 20.26 | 19.41 | 17.39 | 23.27 | 2.21 | 3.6 |
-| age-scrypt10-decrypt-64KiB-go | 8 | 6.22 | 6.11 | 4.72 | 8.97 | 1.36 | 6.9 |
-| age-scrypt10-decrypt-64KiB-blood | 8 | 16.43 | 16.50 | 15.68 | 17.34 | 0.54 | 3.5 |
-| age-scrypt15-encrypt-0B-go | 8 | 69.81 | 69.39 | 63.70 | 76.97 | 5.00 | 38.2 |
-| age-scrypt15-encrypt-0B-blood | 8 | 77.34 | 75.63 | 71.58 | 83.92 | 4.85 | 34.3 |
-| age-scrypt15-decrypt-0B-go | 8 | 66.79 | 65.13 | 62.07 | 78.56 | 5.54 | 38.5 |
-| age-scrypt15-decrypt-0B-blood | 8 | 74.97 | 73.33 | 71.23 | 82.12 | 3.70 | 34.3 |
-| store-set-go | 8 | 17.14 | 16.61 | 14.38 | 22.61 | 2.54 | 14.6 |
-| store-set-blood | 8 | 17.59 | 16.15 | 13.83 | 23.70 | 3.34 | 7.1 |
-| store-get-go | 8 | 10.43 | 9.76 | 6.82 | 15.57 | 2.88 | 14.6 |
-| store-get-blood | 8 | 9.12 | 8.82 | 4.58 | 16.55 | 3.75 | 7.2 |
-| store-get-blood-cold | 8 | 508.74 | 509.31 | 494.07 | 521.19 | 9.56 | 258.4 |
-| agent-unlock-blood | 8 | 529.29 | 526.15 | 514.71 | 550.38 | 12.71 | 258.4 |
-| agent-status-blood | 8 | 6.85 | 6.60 | 3.95 | 11.00 | 2.47 | 7.2 |
-| store-list-json-go | 8 | 10.09 | 9.35 | 6.99 | 14.20 | 2.64 | 14.7 |
-| store-list-json-blood | 8 | 5.35 | 5.08 | 2.56 | 10.23 | 2.55 | 7.2 |
-| store-history-go | 8 | 6.66 | 6.93 | 5.81 | 7.23 | 0.56 | 14.5 |
-| store-history-blood | 8 | 3.67 | 2.88 | 2.14 | 8.57 | 2.14 | 7.2 |
+| age-x25519-encrypt-1MiB-go | 12 | 5.82 | 5.39 | 4.34 | 8.77 | 1.36 | 6.7 |
+| age-x25519-encrypt-1MiB-blood | 12 | 5.07 | 4.53 | 3.75 | 8.26 | 1.43 | 5.5 |
+| age-x25519-decrypt-1MiB-go | 12 | 6.44 | 6.10 | 5.33 | 8.07 | 0.96 | 10.5 |
+| age-x25519-decrypt-1MiB-blood | 12 | 5.00 | 5.07 | 3.75 | 7.24 | 1.04 | 4.4 |
+| age-scrypt10-encrypt-64KiB-go | 12 | 5.25 | 4.95 | 4.64 | 6.63 | 0.70 | 6.8 |
+| age-scrypt10-encrypt-64KiB-blood | 12 | 5.91 | 5.31 | 4.81 | 9.62 | 1.37 | 3.6 |
+| age-scrypt10-decrypt-64KiB-go | 12 | 7.46 | 6.88 | 4.81 | 12.88 | 2.26 | 6.8 |
+| age-scrypt10-decrypt-64KiB-blood | 12 | 6.31 | 6.33 | 4.42 | 8.89 | 1.42 | 3.4 |
+| age-scrypt15-encrypt-0B-go | 12 | 67.27 | 67.03 | 64.87 | 71.52 | 2.25 | 38.1 |
+| age-scrypt15-encrypt-0B-blood | 12 | 62.40 | 62.04 | 59.81 | 66.54 | 2.14 | 34.3 |
+| age-scrypt15-decrypt-0B-go | 12 | 64.26 | 63.71 | 61.49 | 67.85 | 2.14 | 38.2 |
+| age-scrypt15-decrypt-0B-blood | 12 | 63.04 | 62.31 | 60.32 | 66.77 | 2.22 | 34.3 |
+| store-set-go | 12 | 15.97 | 15.98 | 14.23 | 17.86 | 1.26 | 14.6 |
+| store-set-blood | 12 | 15.54 | 15.47 | 12.72 | 19.65 | 1.96 | 7.2 |
+| store-get-go | 12 | 15.65 | 8.84 | 7.79 | 50.12 | 15.17 | 14.7 |
+| store-get-blood | 12 | 5.48 | 4.95 | 4.20 | 9.11 | 1.47 | 7.2 |
+| store-get-blood-cold | 12 | 487.57 | 486.31 | 480.84 | 497.70 | 4.61 | 258.4 |
+| agent-unlock-blood | 12 | 521.46 | 513.07 | 501.68 | 593.57 | 26.32 | 258.4 |
+| agent-status-blood | 12 | 5.35 | 5.02 | 3.09 | 11.00 | 2.18 | 7.2 |
+| store-list-json-go | 12 | 10.75 | 9.98 | 9.26 | 15.43 | 1.88 | 14.7 |
+| store-list-json-blood | 12 | 2.85 | 2.87 | 0.71 | 5.78 | 1.46 | 7.2 |
+| store-history-go | 12 | 7.36 | 6.80 | 5.78 | 10.27 | 1.61 | 14.4 |
+| store-history-blood | 12 | 5.48 | 4.10 | 3.19 | 11.96 | 3.05 | 7.2 |
 
-Binary sizes: Blood CLI 766,704 bytes; Go CLI 19,489,378 bytes; Go age parity tool 3,962,914 bytes.
+Binary sizes: Blood CLI 783,248 bytes; Go CLI 19,489,378 bytes; Go age parity tool 3,962,914 bytes.
 
 Interpretation and limits:
 
-- Age crypto is the cleanest comparison: the same algorithms and fixtures are run through process-level CLIs. Go wins all age cases. Blood is roughly 2–3× slower on X25519 and logN 10 scrypt, and about 9–13% slower on logN 15 scrypt.
-- `store-get-*` warm rows both use an active unlocked session. Blood was 8.82 ms median versus Go 9.76 ms in the final run; an earlier Blood run was 5.28 ms versus 9.62 ms. The spread is dominated by startup noise, so treat warm `get` as roughly tied rather than a Blood cryptography win.
-- `store-get-blood-cold` locks before each run and pays scrypt logN 18 identity unwrap plus envelope decrypt: 509.31 ms median. `agent-unlock-blood` pays the same KDF and seeds the session: 526.15 ms median. Go cold reads were not benchmarked separately, so no cold comparison is claimed.
-- Go used its native/agent session behavior; Blood used its own 900-second native session. Both are warm-session CLI paths, but not identical session implementations.
-- `store-set-*` is roughly tied. `store-list-*` and `store-history-*` are metadata operations and do not unwrap the identity.
-- The Go store was initialized from a reference age fixture and unlocked once via `agent unlock --passphrase-stdin` before timing. Blood initialized and unlocked through its own CLI.
-- Hyperfine warns that some runs are under 5 ms, where shell/process startup noise dominates. Do not over-read small differences.
-- Build outputs are compiler-cache dependent; benchmark numbers are not a clean-room build-time comparison.
-- Re-run with `RUNS=8 WARMUP=2 ./scripts/bench.sh`; requirements: Blood 0.0.23, Go 1.25+ (tested 1.27.4), `python3`, `hyperfine`, and access to the Go module cache/network for first-time Go downloads.
+- On this run Blood had lower medians in every shared case except `age-scrypt10-encrypt-64KiB` (5.31 ms versus 4.95 ms). That 7% gap is within busy-host noise, so it is not proof Blood loses there either. Do not claim every metric is a verified win.
+- Both age implementations use identical fixtures and algorithms at CLI level. Blood's `std.crypto` already uses SIMD ChaCha20-Poly1305 and constant-time X25519; process startup and host scheduling dominate the sub-10 ms cases.
+- `store-set-*` is roughly tied. `store-get-*` warm rows both use an active unlocked session; Blood 4.95 ms versus Go 8.84 ms median, though Go had one 50 ms outlier. Treat small differences as startup noise.
+- `store-get-blood-cold` locks before each run and decrypts with `OMASEAL_PASSPHRASE` directly; it pays scrypt logN 18 identity unwrap plus envelope decrypt: 486.31 ms median. `agent-unlock-blood` pays the same KDF and seeds the session: 513.07 ms median. Go requires an explicit unlock plus get for its equivalent flow, so only the later discarded run exercised that comparison.
+- `store-list-*` and `store-history-*` are metadata operations and do not unwrap the identity.
+- Hyperfine warns that some runs are under 5 ms, where shell and process startup noise dominates. Do not over-read small differences.
+- Build outputs are compiler-cache dependent; benchmark numbers are not a clean-room comparison.
+- Re-run with `RUNS=12 WARMUP=3 ./scripts/bench.sh`; requirements: Blood 0.0.23, Go 1.25+ (tested 1.27.4), `python3`, `hyperfine`, and access to the Go module cache/network for first-time Go downloads.
 
 ## Follow-up risks
 

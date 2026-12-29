@@ -758,7 +758,7 @@ fn decrypt_payload(file_key: [u8; 16], data: [u8], start: u64) -> Vec<u8> fails 
     let payload_nonce: [u8] = data[start..(start + 16u64)]
     let stream_key: [u8; 32] = hkdf_32(file_key, payload_nonce, "payload")?
     let pos: u64 = start + 16u64
-    let plain: Vec<u8> = Vec.new()
+    let plain: Vec<u8> = Vec.with_capacity(data.len() - start)
     let ctr: u64 = 0u64
     let done: bool = false
     while !done {
