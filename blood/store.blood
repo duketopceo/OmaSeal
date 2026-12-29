@@ -7,6 +7,8 @@ pub enum Error {
     Code { code: str, msg: str },
 }
 
+const SESSION_TTL_SECONDS: i64 = 900i64
+
 pub struct Version {
     v: u64,
     ct: str,
@@ -151,7 +153,7 @@ fn passphrase() -> str needs { std.sys.Env } fails { Error } {
     let p: Option<str> = std.sys.Env.var_non_empty("OMASEAL_PASSPHRASE")
     match p {
         .Some(v) => v,
-        .None => fail .Code { code: "passphrase_required", msg: "set OMASEAL_PASSPHRASE or run agent unlock in the Go build" },
+        .None => fail .Code { code: "passphrase_required", msg: "set OMASEAL_PASSPHRASE or run omaseal-blood agent unlock" },
     }
 }
 
@@ -642,9 +644,174 @@ fn unwrap_identity_with(pass: str) -> omaseal.age.Identity needs { std.sys.Fs, s
     omaseal.age.Identity { secret: secret, public: public }
 }
 
-pub fn unwrap_identity() -> omaseal.age.Identity needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let pass: str = passphrase()?
-    unwrap_identity_with(pass)?
+pub fn runtime_dir() -> str needs { std.sys.Env } fails { Error } {
+    let xdg: Option<str> = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")
+    let tmp: Option<str> = std.sys.Env.var_non_empty("TMPDIR")
+    let home: Option<str> = std.sys.Env.var_non_empty("HOME")
+    match xdg {
+        .Some(v) => "${v}/omaseal-blood",
+        .None => match tmp {
+            .Some(v) => match std.os.current_euid() {
+                .Some(uid) => "${v}/omaseal-blood-${uid}",
+                .None => "${v}/omaseal-blood",
+            },
+            .None => match home {
+                .Some(v) => "${v}/.run/omaseal-blood",
+                .None => fail .Code { code: "no_home", msg: "XDG_RUNTIME_DIR, TMPDIR, and HOME are unset" },
+            },
+        },
+    }
+}
+
+fn session_json_path() -> str needs { std.sys.Env } fails { Error } {
+    "${runtime_dir()?}/native-session.json"
+}
+
+fn session_start_path() -> str needs { std.sys.Env } fails { Error } {
+    "${runtime_dir()?}/session-start"
+}
+
+fn remove_session_file(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+        }
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot remove session file" },
+    }
+}
+
+fn clear_session_files() needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let d: str = runtime_dir()?
+    remove_session_file("${d}/native-session.json")?
+    remove_session_file("${d}/native-session.age")?
+    remove_session_file("${d}/session-start")?
+}
+
+struct SessionHeader {
+    key: str,
+    expires: i64,
+    ct: str,
+}
+
+fn read_session_header() -> Option<SessionHeader> needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let json_path: str = session_json_path()?
+        if !std.sys.Fs.exists(json_path)? { return .None }
+        let txt: str = std.sys.Fs.read_text(json_path)?
+        let doc: std.json.Doc = std.json.Doc.parse(txt)?
+        let root: std.json.DocNode = doc.root()
+        let key: str = req_str(root, "key", "bad_session")?
+        let exp: i64 = req_i64(root, "expires", "bad_session")?
+        let ct: str = req_str(root, "ct", "bad_session")?
+        .Some(SessionHeader { key: key, expires: exp, ct: ct })
+    } catch {
+        _ => .None,
+    }
+}
+
+fn write_atomic_secure(path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let rnd: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        _ => fail .Code { code: "random_failed", msg: "cannot generate session temp name" },
+    }
+    let tmp: str = "${path}.tmp-${std.text.to_hex(rnd)}"
+    write_secure(tmp, bytes)?
+    try {
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        _ => {
+            let _ = try {
+                remove_session_file(tmp)?
+                true
+            } catch {
+                _ => false,
+            }
+            fail .Code { code: "io_error", msg: "cannot replace session file" }
+        },
+    }
+}
+
+fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let header: SessionHeader = match read_session_header() {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if now_unix() > header.expires {
+        let _ = try {
+            clear_session_files()?
+            true
+        } catch {
+            _ => false,
+        }
+        return .None
+    }
+    try {
+        let ct: Vec<u8> = omaseal.age.base64_standard_decode(header.ct)?
+        let eph_secret: [u8; 32] = omaseal.age.identity_from_string(header.key)?
+        let eph_public: [u8; 32] = omaseal.age.identity_public(eph_secret)
+        let ids: Vec<omaseal.age.Identity> = Vec.with_capacity(1u64)
+        ids.push(omaseal.age.Identity { secret: eph_secret, public: eph_public })
+        let plain: Vec<u8> = omaseal.age.decrypt_x25519(ct.view_of(), ids.view_of())?
+        let secret_s: str = std.text.from_utf8_slice(plain.view_of())?
+        let secret: [u8; 32] = omaseal.age.identity_from_string(secret_s.trim())?
+        let public: [u8; 32] = omaseal.age.identity_public(secret)
+        .Some(omaseal.age.Identity { secret: secret, public: public })
+    } catch {
+        _ => .None,
+    }
+}
+
+fn seed_session(id: omaseal.age.Identity) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error } {
+    let d: str = runtime_dir()?
+    ensure_dir(d)?
+    let eph: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail age_err("session key generation failed") }
+    let recs: Vec<omaseal.age.Recipient> = Vec.with_capacity(1u64)
+    recs.push(omaseal.age.Recipient { public: eph.public })
+    let secret_s: str = omaseal.age.identity_string(id.secret) catch { _ => fail age_err("identity encode failed") }
+    let plain: Vec<u8> = std.bytes.of_str(secret_s)
+    let ct: Vec<u8> = omaseal.age.encrypt_x25519(recs.view_of(), plain.view_of()) catch { _ => fail age_err("session encryption failed") }
+    let now: i64 = now_unix()
+    let exp: i64 = now + SESSION_TTL_SECONDS
+    let eph_s: str = omaseal.age.identity_string(eph.secret) catch { _ => fail age_err("session key encode failed") }
+    let ct_s: str = omaseal.age.base64_standard_encode(ct.view_of())
+    let raw: str = "{\"key\":${json_escape(eph_s)},\"expires\":${exp},\"ct\":${json_escape(ct_s)}}"
+    write_atomic_secure(session_start_path()?, std.bytes.of_str("${now}"))?
+    write_atomic_secure(session_json_path()?, std.bytes.of_str(raw))?
+    exp
+}
+
+pub fn unlock_session(pass: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error } {
+    if pass.len() == 0u64 {
+        fail .Code { code: "passphrase_required", msg: "passphrase cannot be empty" }
+    }
+    let id: omaseal.age.Identity = unwrap_identity_with(pass)?
+    seed_session(id)?
+}
+
+pub fn lock_session() needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    clear_session_files()?
+}
+
+pub fn session_status() -> Option<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match load_session_identity() {
+        .Some(_) => match read_session_header() {
+            .Some(h) => .Some(h.expires),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn resolve_identity() -> omaseal.age.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+    match load_session_identity() {
+        .Some(id) => id,
+        .None => {
+            let pass: str = passphrase()?
+            unwrap_identity_with(pass)?
+        },
+    }
 }
 
 fn read_local_public() -> [u8; 32] needs { std.sys.Fs, std.sys.Env } fails { Error } {
@@ -928,7 +1095,7 @@ fn sort_items(mut store: Store) {
     }
 }
 
-pub fn get_secret(service: str, account: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn get_secret(service: str, account: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
     if service.len() == 0u64 || account.len() == 0u64 {
         fail .Code { code: "invalid_name", msg: "service and account must be non-empty" }
     }
@@ -946,7 +1113,7 @@ pub fn get_secret(service: str, account: str) -> str needs { std.sys.Fs, std.sys
     if ct.len() == 0u64 {
         fail .Code { code: "not_found", msg: "secret has no ciphertext" }
     }
-    let id: omaseal.age.Identity = unwrap_identity()?
+    let id: omaseal.age.Identity = resolve_identity()?
     decrypt_envelope(service, account, ct, id)?
 }
 
@@ -1062,7 +1229,7 @@ pub fn history(service: str, account: str) -> (Vec<VersionInfo>, bool) needs { s
     (out, it.tomb)
 }
 
-pub fn get_version(service: str, account: str, n: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
+pub fn get_version(service: str, account: str, n: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
     let store: Store = read_store_unlocked("bad_store")?
     let key: str = item_key(service, account)
     let idx: u64 = match find_item(store, key) {
@@ -1074,7 +1241,7 @@ pub fn get_version(service: str, account: str, n: u64) -> str needs { std.sys.Fs
     if ct.len() == 0u64 {
         fail .Code { code: "not_found", msg: "secret version not found" }
     }
-    let id: omaseal.age.Identity = unwrap_identity()?
+    let id: omaseal.age.Identity = resolve_identity()?
     decrypt_envelope(service, account, ct, id)?
 }
 

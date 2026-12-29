@@ -195,6 +195,97 @@ expect_fail "unknown store format refused" "$BLOOD_CLI" get cross account2
 cp "$TMP/store-v2.json" "$STORE_JSON"
 echo "ok legacy read/upgrade and unknown-format refusal"
 
+echo "== blood agent session =="
+BLOOD_RUN="$XDG_RUNTIME_DIR/omaseal-blood"
+cp -R "$XDG_RUNTIME_DIR/omaseal" "$TMP/go-runtime-before"
+env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status --json)" = '{"session_active":false}' ]
+expect_fail "blood get without passphrase or session" env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1
+expect_fail "blood unlock without passphrase" env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock
+printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin | grep -q '^unlocked until '
+env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status | grep -q '^session active;'
+env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status --json > "$TMP/session-status.json"
+python3 - "$TMP/session-status.json" "$BLOOD_RUN" <<'PY'
+import json,os,stat,sys
+d=json.load(open(sys.argv[1])); run=sys.argv[2]
+assert d['session_active'] is True
+assert isinstance(d['expires'], int) and 0 < d['remaining_seconds'] <= 900
+assert d['expires_at'].endswith('Z')
+assert stat.S_IMODE(os.stat(run).st_mode) == 0o700
+assert not os.path.exists(os.path.join(run,'native-session.age'))
+for name in ('native-session.json','session-start'):
+    p=os.path.join(run,name)
+    assert os.path.isfile(p), p
+    assert stat.S_IMODE(os.stat(p).st_mode) == 0o600, p
+PY
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1)" = "go-v3" ]
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get --version 2 cross account1)" = "blood-v2" ]
+SESSION_BEFORE="$(cat "$BLOOD_RUN/native-session.json")"
+if printf 'wrong-passphrase\n' | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null 2>&1; then
+  echo "FAIL expected rejection: blood unlock wrong passphrase"; FAILS=$((FAILS+1))
+else
+  echo "ok reject: blood unlock wrong passphrase"
+fi
+[ "$(cat "$BLOOD_RUN/native-session.json")" = "$SESSION_BEFORE" ]
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status --json)" != '{"session_active":false}' ]
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1)" = "go-v3" ]
+env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status --json)" = '{"session_active":false}' ]
+for name in native-session.json native-session.age session-start; do
+  [ ! -e "$BLOOD_RUN/$name" ] || { echo "FAIL session file survived lock: $name"; exit 1; }
+done
+expect_fail "blood get after lock" env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1
+[ "$(OMASEAL_PASSPHRASE="$PASS" "$BLOOD_CLI" get cross account2)" = "go-v1-account2" ]
+expect_fail "blood get with env does not mint session" env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account2
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status --json)" = '{"session_active":false}' ]
+printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null
+python3 - "$BLOOD_RUN/native-session.json" <<'PY'
+import json,sys
+p=sys.argv[1]; d=json.load(open(p)); d['expires']=1; open(p,'w').write(json.dumps(d,separators=(',',':')))
+PY
+expect_fail "blood expired session ignored" env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1
+for name in native-session.json native-session.age session-start; do
+  [ ! -e "$BLOOD_RUN/$name" ] || { echo "FAIL expired session file survived: $name"; exit 1; }
+done
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status --json)" = '{"session_active":false}' ]
+printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null
+python3 - "$BLOOD_RUN/native-session.json" <<'PY'
+import json,sys
+p=sys.argv[1]; d=json.load(open(p)); d['ct']='AAAA'; open(p,'w').write(json.dumps(d,separators=(',',':')))
+PY
+expect_fail "blood corrupt session ignored without passphrase" env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1
+[ "$(OMASEAL_PASSPHRASE="$PASS" "$BLOOD_CLI" get cross account1)" = "go-v3" ]
+expect_fail "blood corrupt session not replaced by env get" env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1
+printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1)" = "go-v3" ]
+env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
+for i in 1 2 3 4 5; do
+  (printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null) &
+  (printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null) &
+  wait
+  [ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1)" = "go-v3" ] || { echo "FAIL concurrent unlock left invalid session"; exit 1; }
+  env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
+done
+mkdir -p "$TMP/tmp-runtime"
+env -u OMASEAL_PASSPHRASE -u XDG_RUNTIME_DIR TMPDIR="$TMP/tmp-runtime" "$BLOOD_CLI" agent lock >/dev/null
+printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE -u XDG_RUNTIME_DIR TMPDIR="$TMP/tmp-runtime" "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null
+[ -d "$TMP/tmp-runtime/omaseal-blood-$(id -u)" ] || { echo "FAIL TMPDIR fallback missing uid suffix"; exit 1; }
+[ "$(env -u OMASEAL_PASSPHRASE -u XDG_RUNTIME_DIR TMPDIR="$TMP/tmp-runtime" "$BLOOD_CLI" get cross account1)" = "go-v3" ]
+env -u OMASEAL_PASSPHRASE -u XDG_RUNTIME_DIR TMPDIR="$TMP/tmp-runtime" "$BLOOD_CLI" agent lock >/dev/null
+printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null
+chmod 500 "$BLOOD_RUN"
+if env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null 2>&1; then
+  chmod 700 "$BLOOD_RUN"
+  echo "FAIL: blood lock removal failure was not reported"; exit 1
+else
+  chmod 700 "$BLOOD_RUN"
+  echo "ok reject: blood lock removal failure reported"
+fi
+[ -f "$BLOOD_RUN/native-session.json" ]
+env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
+diff -r "$TMP/go-runtime-before" "$XDG_RUNTIME_DIR/omaseal"
+echo "ok agent unlock/status/lock, expiry, wrong passphrase, corrupt session, concurrent unlock, TMPDIR fallback, lock failure, Go runtime isolation"
+
 echo "== result =="
 if [ "$FAILS" -ne 0 ]; then echo "negative failures: $FAILS"; exit 1; fi
 echo "parity checks passed; failures: $FAILS"

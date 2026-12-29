@@ -32,7 +32,7 @@ fn tail(args: Vec<str>, start: u64) -> Vec<str> {
 }
 
 fn usage() needs { std.sys.Stdio } {
-    let text: str = "omaseal-blood 0.1.0 (pre-alpha, unaudited, not for production)\nusage:\n  omaseal-blood init\n  omaseal-blood set <service> <account>        secret on stdin\n  omaseal-blood set omaseal://<service>/<account>\n  omaseal-blood get <service> <account>\n  omaseal-blood get --version <N> <service> <account>\n  omaseal-blood getver <N> <service> <account>\n  omaseal-blood history <service> <account>\n  omaseal-blood del <service> <account>\n  omaseal-blood purge <service> <account>\n  omaseal-blood list [service] [--json]\n  omaseal-blood recipients local\n  omaseal-blood recipients list [--json]\n  omaseal-blood recipients add <age1...> --name <name>\n  omaseal-blood recipients rm <name|age1...>\n  omaseal-blood version\n"
+    let text: str = "omaseal-blood 0.1.0 (pre-alpha, unaudited, not for production)\nusage:\n  omaseal-blood init\n  omaseal-blood set <service> <account>        secret on stdin\n  omaseal-blood set omaseal://<service>/<account>\n  omaseal-blood get <service> <account>\n  omaseal-blood get --version <N> <service> <account>\n  omaseal-blood getver <N> <service> <account>\n  omaseal-blood history <service> <account>\n  omaseal-blood del <service> <account>\n  omaseal-blood purge <service> <account>\n  omaseal-blood list [service] [--json]\n  omaseal-blood recipients local\n  omaseal-blood recipients list [--json]\n  omaseal-blood recipients add <age1...> --name <name>\n  omaseal-blood recipients rm <name|age1...>\n  omaseal-blood agent unlock [--passphrase-stdin]\n  omaseal-blood agent lock\n  omaseal-blood agent status [--json]\n  omaseal-blood version\n"
     out(text)
 }
 
@@ -331,6 +331,68 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
             return 0u8
         }
         fail err("unknown recipients command; want local|list|add|rm")
+    }
+    if cmd == "agent" {
+        if rest.len() < 1u64 {
+            fail err("want agent unlock|lock|status")
+        }
+        let sub: str = rest[0].clone()
+        let aargs: Vec<str> = tail(rest, 1u64)
+        if sub == "unlock" {
+            let use_stdin: bool = false
+            for i: u64 in 0u64..aargs.len() {
+                if aargs[i] == "--passphrase-stdin" {
+                    use_stdin = true
+                } else {
+                    fail err("unknown agent unlock flag")
+                }
+            }
+            let pass: str = if use_stdin { read_stdin_secret()? } else { required_pass()? }
+            if pass.len() == 0u64 {
+                fail err("passphrase cannot be empty")
+            }
+            let exp: i64 = omaseal.store.unlock_session(pass)?
+            out("unlocked until ${omaseal.store.fmt_unix(exp)}\n")
+            return 0u8
+        }
+        if sub == "lock" {
+            if aargs.len() != 0u64 { fail err("agent lock takes no arguments") }
+            omaseal.store.lock_session()?
+            out("ok agent locked\n")
+            return 0u8
+        }
+        if sub == "status" {
+            let mjw: bool = false
+            for i: u64 in 0u64..aargs.len() {
+                if aargs[i] == "--json" {
+                    mjw = true
+                } else {
+                    fail err("unknown agent status flag")
+                }
+            }
+            let status: Option<i64> = omaseal.store.session_status()
+            if mjw {
+                match status {
+                    .Some(exp) => {
+                        let rem: i64 = exp - omaseal.store.now_unix()
+                        let left: i64 = if rem > 0i64 { rem } else { 0i64 }
+                        out("{\"session_active\":true,\"expires\":${exp},\"expires_at\":${omaseal.store.json_escape(omaseal.store.fmt_unix(exp))},\"remaining_seconds\":${left}}\n")
+                    },
+                    .None => out("{\"session_active\":false}\n"),
+                }
+                return 0u8
+            }
+            match status {
+                .Some(exp) => {
+                    let rem: i64 = exp - omaseal.store.now_unix()
+                    let left: i64 = if rem > 0i64 { rem } else { 0i64 }
+                    out("session active; expires ${omaseal.store.fmt_unix(exp)} (${left}s remaining, ${exp})\n")
+                },
+                .None => out("session inactive\n"),
+            }
+            return 0u8
+        }
+        fail err("unknown agent command; want unlock|lock|status")
     }
     if cmd == "age-keygen" {
         if rest.len() != 2u64 {

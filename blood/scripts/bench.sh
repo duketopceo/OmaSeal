@@ -54,8 +54,9 @@ export XDG_RUNTIME_DIR="$TMP/run"
 export OMASEAL_PASSPHRASE="$PASS"
 mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$TMP/results" "$TMP/age" "$TMP/go-rounds" "$TMP/blood-rounds"
 
-# Separate stores per implementation. Go unlocks once via its session mechanism;
-# Blood invokes the scrypt KDF per process from OMASEAL_PASSPHRASE.
+# Separate stores per implementation. Go unlocks once before timing. Blood
+# unlocks once for warm session cases; a separate cold case locks per run.
+# Env-passphrase gets do not mint a session; only explicit unlock does.
 GO_STATE="$TMP/state-go"; GO_CONFIG="$TMP/config-go"; GO_RUNTIME="$TMP/run-go"
 BLOOD_STATE="$TMP/state-blood"; BLOOD_CONFIG="$TMP/config-blood"; BLOOD_RUNTIME="$TMP/run-blood"
 mkdir -p "$GO_STATE" "$GO_CONFIG" "$GO_RUNTIME" "$BLOOD_STATE" "$BLOOD_CONFIG" "$BLOOD_RUNTIME"
@@ -76,6 +77,8 @@ chmod 600 "$GO_STATE/omaseal/native/identity.age" "$GO_STATE/omaseal/native/iden
 printf '%s' "$PASS" | "${GOENV[@]}" "$GO_CLI" agent unlock --passphrase-stdin >/dev/null 2>&1
 printf 'warmup-secret' | "${GOENV[@]}" "$GO_CLI" set bench acct >/dev/null 2>&1
 printf 'warmup-secret' | "${BLOODENV[@]}" "$BLOOD_CLI" set bench acct >/dev/null
+printf '%s' "$PASS" | "${BLOODENV[@]}" "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null
+[ "$(env -u OMASEAL_PASSPHRASE XDG_STATE_HOME="$BLOOD_STATE" XDG_CONFIG_HOME="$BLOOD_CONFIG" XDG_RUNTIME_DIR="$BLOOD_RUNTIME" HOME="$HOME" "$BLOOD_CLI" get bench acct)" = "warmup-secret" ]
 
 # age fixtures
 AGE_TMP="$TMP/age"
@@ -134,6 +137,7 @@ bench 'age-scrypt15-decrypt-0B-blood' \
 
 GO_PREFIX="XDG_STATE_HOME=\"$GO_STATE\" XDG_CONFIG_HOME=\"$GO_CONFIG\" XDG_RUNTIME_DIR=\"$GO_RUNTIME\" HOME=\"$HOME\" OMASEAL_PASSPHRASE=\"$PASS\""
 BLOOD_PREFIX="XDG_STATE_HOME=\"$BLOOD_STATE\" XDG_CONFIG_HOME=\"$BLOOD_CONFIG\" XDG_RUNTIME_DIR=\"$BLOOD_RUNTIME\" HOME=\"$HOME\" OMASEAL_PASSPHRASE=\"$PASS\""
+BLOOD_WARM_PREFIX="env -u OMASEAL_PASSPHRASE XDG_STATE_HOME=\"$BLOOD_STATE\" XDG_CONFIG_HOME=\"$BLOOD_CONFIG\" XDG_RUNTIME_DIR=\"$BLOOD_RUNTIME\" HOME=\"$HOME\""
 bench 'store-set-go' \
   "printf 'bench-secret' | $GO_PREFIX \"$GO_CLI\" set bench acct >/dev/null 2>&1"
 bench 'store-set-blood' \
@@ -141,7 +145,13 @@ bench 'store-set-blood' \
 bench 'store-get-go' \
   "$GO_PREFIX \"$GO_CLI\" get bench acct >/dev/null 2>&1"
 bench 'store-get-blood' \
-  "$BLOOD_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
+  "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
+bench 'store-get-blood-cold' \
+  "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent lock >/dev/null; $BLOOD_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
+bench 'agent-unlock-blood' \
+  "printf '%s' \"$PASS\" | $BLOOD_PREFIX \"$BLOOD_CLI\" agent unlock --passphrase-stdin >/dev/null"
+bench 'agent-status-blood' \
+  "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent status --json >/dev/null"
 bench 'store-list-json-go' \
   "$GO_PREFIX \"$GO_CLI\" list --json >/dev/null 2>&1"
 bench 'store-list-json-blood' \

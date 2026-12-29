@@ -23,12 +23,23 @@ This branch is a bounded Blood rewrite of OmaSeal's cryptographic and native-sto
 - Secure directory/file permissions (`0700` directory, `0600` files where supported), exclusive `flock`, atomic durable replacement through `std.sys.Fs.write`.
 - Encrypted secret envelopes (`s`, `a`, `v` binding), version history, tombstones, purge, version retrieval, metadata listing, key escaping, replica read-only refusal.
 - Additional age recipients stored in `recipients.json` are read and included in new envelope encryption; recipient changes are refused on replica stores.
-- Passphrase supplied through `OMASEAL_PASSPHRASE`; there is no interactive TTY or keychain unlock.
+- Passphrase supplied through `OMASEAL_PASSPHRASE`, or via an active Blood session.
+
+### Agent session (`store.blood`, `cli.blood`)
+- Explicit `agent unlock` verifies the passphrase before writing a session. `get` and `get --version` with `OMASEAL_PASSPHRASE` decrypt in memory and never mint a session.
+- Fixed 900-second TTL. Expired sessions are ignored and cleaned up; corrupt sessions are ignored and left untouched until lock or a successful explicit unlock.
+- Runtime directory order: `$XDG_RUNTIME_DIR/omaseal-blood`, else `$TMPDIR/omaseal-blood-<uid>` (or `omaseal-blood` if the effective UID is unavailable), else `$HOME/.run/omaseal-blood`.
+- Runtime directory is `0700`; files are `0600`. `native-session.json` is one atomically replaced file containing the ephemeral age key, expiry, and base64 age ciphertext. `session-start` records the unlock time.
+- Session runtime is deliberately separate from Go OmaSeal's `omaseal` runtime directory. Blood does not read or write Go agent policy or Go agent session files.
+- `agent lock` deletes Blood session files and reports an error if removal fails; it does not claim success while a session file remains. Concurrent unlocks converge on one complete session file.
+- The session JSON contains the ephemeral key needed to decrypt the identity. It protects against offline storage reads, not against another process running as the same user. This is the same local threat model as Go's native session pair; it is not a keychain or presence boundary.
+- No keychain, biometric gate, TTY prompt, Go-compatible agent policy mode, separate agent grant file, keep-alive renewal, or sliding expiry.
 
 ### CLI (`cli.blood`, built as `blood/cli`)
 - `init`, `set`, `get`, `get --version N`, `getver N`, `history`, `del`/`delete`, `purge`.
 - `list [service] [--json]`.
 - `recipients local`, `recipients list [--json]`, `recipients add <age1...> --name <name>`, `recipients rm <name|age1...>`.
+- `agent unlock [--passphrase-stdin]`, `agent lock`, `agent status [--json]`.
 - Hidden differential test commands: `age-keygen`, `age-encrypt-x25519`, `age-decrypt-x25519`, `age-encrypt-scrypt`, `age-decrypt-scrypt`.
 - Errors use `error [code]: message` and exit status 1; usage errors exit 2.
 
@@ -41,15 +52,16 @@ This branch is a bounded Blood rewrite of OmaSeal's cryptographic and native-sto
 This list is intentional scope, not a claim of completeness:
 
 - No GUI: no QML/Qt, Swift/macOS app, menubar, TUI, or desktop integration.
-- No daemon or IPC: no Unix socket protocol, D-Bus Secret Service, platform keychain, biometric unlock, or agent session runtime.
-- No interactive passphrase prompt or keychain-backed unlock; `OMASEAL_PASSPHRASE` is required for every Blood invocation that needs the identity.
+- No daemon or IPC: no Unix socket protocol, D-Bus Secret Service, platform keychain, biometric unlock, or separate agent runtime.
+- No interactive passphrase prompt; use `OMASEAL_PASSPHRASE` or `agent unlock --passphrase-stdin`/env. No keychain-backed unlock.
+- No Go-compatible agent policy (`open`/`ask`/`lock`), separate agent grant file, keep-alive renewal, or sliding session window.
 - No Tailscale device sync, file sync, conflict resolution, backup/restore, import/migrate, doctor, selftest, logs, setup wizard, or MCP server.
 - No Hermes-native plugin packaging, API-key health sweep/expiry lifecycle, or provider integrations.
 - No flags, labels, hit counters, sort modes, tests sidecar, external-store backend, audit logging, telemetry, or full configuration parity.
 - No cross-platform validation beyond the tested arm64 macOS host; no Windows/Linux D-Bus verification.
 - Go `getver` is not a registered command; `get --version N` is the supported Go equivalent. Blood supports both.
 
-The branch therefore provides a tested cryptographic/store/CLI slice, not a feature-complete OmaSeal rewrite. It must not replace `main` or ship to users without an independent security review, remaining feature work, and release sign-off.
+The branch therefore provides a tested cryptographic/store/CLI/session slice, not a feature-complete OmaSeal rewrite. It must not replace `main` or ship to users without an independent security review, remaining feature work, and release sign-off.
 
 ## Validation evidence
 
@@ -81,18 +93,7 @@ ok: built omaseal.cli.main -> cli
 == age cross-language positive checks ==
 age positive checks: 51
 == age negative checks ==
-ok reject: go x25519 wrong identity
-ok reject: blood x25519 wrong identity
-ok reject: go scrypt wrong passphrase
-ok reject: blood scrypt wrong passphrase
-ok reject: go decrypt blood x25519 tampered payload
-ok reject: blood decrypt go x25519 tampered payload
-ok reject: go decrypt blood scrypt tampered payload
-ok reject: blood decrypt go scrypt tampered payload
-ok reject: go decrypt blood x25519 tampered mac
-ok reject: blood decrypt go x25519 tampered mac
-ok reject: go decrypt blood scrypt tampered mac
-ok reject: blood decrypt go scrypt tampered mac
+... 12 age rejection checks passed ...
 == native store interop ==
 ok cross-language set/get/history/list
 == recipients interop ==
@@ -103,7 +104,19 @@ ok reject: blood replica recipients add refused
 ok reject: blood replica recipients rm refused
 ok replica mutations refused, reads allowed, recipients rm works
 == legacy format 1 upgrade and unknown format refusal ==
+ok reject: unknown store format refused
 ok legacy read/upgrade and unknown-format refusal
+== blood agent session ==
+ok reject: blood get without passphrase or session
+ok reject: blood unlock without passphrase
+ok reject: blood unlock wrong passphrase
+ok reject: blood get after lock
+ok reject: blood get with env does not mint session
+ok reject: blood expired session ignored
+ok reject: blood corrupt session ignored without passphrase
+ok reject: blood corrupt session not replaced by env get
+ok reject: blood lock removal failure reported
+ok agent unlock/status/lock, expiry, wrong passphrase, corrupt session, concurrent unlock, TMPDIR fallback, lock failure, Go runtime isolation
 == result ==
 parity checks passed; failures: 0
 ```
@@ -112,40 +125,48 @@ The 51 positive age checks cover binary plaintext sizes 0, 1, 63, 64, 65, 65,535
 
 The native-store checks verify Blood-created versions read by Go, Go-written versions read by Blood, cross-language history, JSON list parsing, recipient add/list/rm read by Go, replica mutation refusal with reads still allowed, legacy format 1 readability and upgrade, and unknown-format refusal.
 
+The session checks verify plain and JSON status, directory/file permissions, warm `get` and `get --version`, wrong-passphrase refusal without replacing an existing session, explicit lock cleanup, environment-passphrase reads not minting a session, expired-session cleanup, corrupt embedded ciphertext rejection, replacement by explicit unlock, concurrent double unlock leaving a usable session, `$TMPDIR` fallback using the UID suffix, and lock failure reporting when the runtime directory is read-only while the session file remains. A recursive diff confirms Blood does not modify Go's runtime directory.
+
 ## Benchmark
 
 Final run: `RUNS=8 WARMUP=2 ./scripts/bench.sh`. All fixtures, keys, passphrases, and stores were ephemeral and isolated under a temporary directory. Results are CLI wall-clock times in milliseconds on the host above; they measure process-level behavior, not library-only cryptography.
 
 | Case | Runs | Mean ms | Median ms | Min ms | Max ms | Stddev ms | Peak RSS MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| age-x25519-encrypt-1MiB-go | 8 | 7.47 | 6.78 | 5.80 | 12.46 | 2.19 | 6.6 |
-| age-x25519-encrypt-1MiB-blood | 8 | 20.02 | 16.96 | 15.51 | 37.01 | 7.23 | 5.5 |
-| age-x25519-decrypt-1MiB-go | 8 | 6.19 | 6.07 | 5.06 | 8.37 | 1.03 | 10.4 |
-| age-x25519-decrypt-1MiB-blood | 8 | 19.55 | 18.64 | 15.41 | 28.69 | 4.41 | 4.5 |
-| age-scrypt10-encrypt-64KiB-go | 8 | 6.08 | 5.12 | 4.75 | 12.12 | 2.47 | 6.7 |
-| age-scrypt10-encrypt-64KiB-blood | 8 | 15.58 | 14.49 | 13.06 | 23.59 | 3.41 | 3.5 |
-| age-scrypt10-decrypt-64KiB-go | 8 | 6.54 | 6.41 | 4.62 | 9.02 | 1.69 | 6.8 |
-| age-scrypt10-decrypt-64KiB-blood | 8 | 17.54 | 16.68 | 15.04 | 23.82 | 2.72 | 3.3 |
-| age-scrypt15-encrypt-0B-go | 8 | 67.86 | 64.99 | 63.38 | 80.61 | 6.27 | 38.2 |
-| age-scrypt15-encrypt-0B-blood | 8 | 76.60 | 76.88 | 74.79 | 78.50 | 1.39 | 34.3 |
-| age-scrypt15-decrypt-0B-go | 8 | 78.91 | 66.68 | 64.24 | 168.05 | 36.05 | 38.3 |
-| age-scrypt15-decrypt-0B-blood | 8 | 79.69 | 75.78 | 70.95 | 100.26 | 10.65 | 34.3 |
-| store-set-go | 8 | 15.43 | 15.37 | 13.71 | 19.06 | 1.66 | 14.7 |
-| store-set-blood | 8 | 15.23 | 15.42 | 12.91 | 17.44 | 1.44 | 7.1 |
-| store-get-go | 8 | 9.92 | 9.61 | 8.21 | 13.58 | 1.66 | 14.6 |
-| store-get-blood | 8 | 505.96 | 506.20 | 500.86 | 509.57 | 3.00 | 258.4 |
-| store-list-json-go | 8 | 8.92 | 8.21 | 7.15 | 15.41 | 2.68 | 14.5 |
-| store-list-json-blood | 8 | 4.91 | 4.86 | 3.36 | 6.14 | 1.08 | 7.2 |
-| store-history-go | 8 | 9.42 | 9.26 | 7.90 | 11.49 | 1.18 | 14.4 |
-| store-history-blood | 8 | 3.73 | 3.48 | 2.71 | 5.14 | 0.82 | 7.2 |
+| age-x25519-encrypt-1MiB-go | 8 | 6.60 | 5.03 | 3.69 | 15.54 | 3.79 | 6.6 |
+| age-x25519-encrypt-1MiB-blood | 8 | 18.18 | 17.16 | 15.46 | 26.60 | 3.56 | 6.5 |
+| age-x25519-decrypt-1MiB-go | 8 | 5.66 | 5.26 | 5.00 | 7.73 | 0.92 | 10.4 |
+| age-x25519-decrypt-1MiB-blood | 8 | 17.99 | 17.62 | 14.03 | 23.01 | 2.72 | 4.5 |
+| age-scrypt10-encrypt-64KiB-go | 8 | 6.64 | 5.91 | 3.22 | 12.27 | 3.40 | 6.9 |
+| age-scrypt10-encrypt-64KiB-blood | 8 | 20.26 | 19.41 | 17.39 | 23.27 | 2.21 | 3.6 |
+| age-scrypt10-decrypt-64KiB-go | 8 | 6.22 | 6.11 | 4.72 | 8.97 | 1.36 | 6.9 |
+| age-scrypt10-decrypt-64KiB-blood | 8 | 16.43 | 16.50 | 15.68 | 17.34 | 0.54 | 3.5 |
+| age-scrypt15-encrypt-0B-go | 8 | 69.81 | 69.39 | 63.70 | 76.97 | 5.00 | 38.2 |
+| age-scrypt15-encrypt-0B-blood | 8 | 77.34 | 75.63 | 71.58 | 83.92 | 4.85 | 34.3 |
+| age-scrypt15-decrypt-0B-go | 8 | 66.79 | 65.13 | 62.07 | 78.56 | 5.54 | 38.5 |
+| age-scrypt15-decrypt-0B-blood | 8 | 74.97 | 73.33 | 71.23 | 82.12 | 3.70 | 34.3 |
+| store-set-go | 8 | 17.14 | 16.61 | 14.38 | 22.61 | 2.54 | 14.6 |
+| store-set-blood | 8 | 17.59 | 16.15 | 13.83 | 23.70 | 3.34 | 7.1 |
+| store-get-go | 8 | 10.43 | 9.76 | 6.82 | 15.57 | 2.88 | 14.6 |
+| store-get-blood | 8 | 9.12 | 8.82 | 4.58 | 16.55 | 3.75 | 7.2 |
+| store-get-blood-cold | 8 | 508.74 | 509.31 | 494.07 | 521.19 | 9.56 | 258.4 |
+| agent-unlock-blood | 8 | 529.29 | 526.15 | 514.71 | 550.38 | 12.71 | 258.4 |
+| agent-status-blood | 8 | 6.85 | 6.60 | 3.95 | 11.00 | 2.47 | 7.2 |
+| store-list-json-go | 8 | 10.09 | 9.35 | 6.99 | 14.20 | 2.64 | 14.7 |
+| store-list-json-blood | 8 | 5.35 | 5.08 | 2.56 | 10.23 | 2.55 | 7.2 |
+| store-history-go | 8 | 6.66 | 6.93 | 5.81 | 7.23 | 0.56 | 14.5 |
+| store-history-blood | 8 | 3.67 | 2.88 | 2.14 | 8.57 | 2.14 | 7.2 |
 
-Binary sizes: Blood CLI 750,016 bytes; Go CLI 19,489,378 bytes; Go age parity tool 3,962,914 bytes.
+Binary sizes: Blood CLI 766,704 bytes; Go CLI 19,489,378 bytes; Go age parity tool 3,962,914 bytes.
 
 Interpretation and limits:
 
-- Blood X25519 encrypt/decrypt and low-cost scrypt paths are slower in these CLI runs. scrypt logN 15 is close to Go; logN 18 `store-get-blood` is about 506 ms because Blood runs the KDF on every process invocation, while Go reuses an unlocked agent session.
-- The Go store was initialized from a reference age fixture and unlocked once via `agent unlock --passphrase-stdin` before timing. Blood had no session and used `OMASEAL_PASSPHRASE` per invocation. This is a real feature gap, not an apples-to-apples crypto library comparison.
-- `store-set-*` includes durable file writes and version growth; Blood varied between runs (one earlier run had a 49 ms mean due to outliers, this run was 15 ms). `store-list-*` and `store-history-*` are metadata operations and do not unwrap the identity.
+- Age crypto is the cleanest comparison: the same algorithms and fixtures are run through process-level CLIs. Go wins all age cases. Blood is roughly 2–3× slower on X25519 and logN 10 scrypt, and about 9–13% slower on logN 15 scrypt.
+- `store-get-*` warm rows both use an active unlocked session. Blood was 8.82 ms median versus Go 9.76 ms in the final run; an earlier Blood run was 5.28 ms versus 9.62 ms. The spread is dominated by startup noise, so treat warm `get` as roughly tied rather than a Blood cryptography win.
+- `store-get-blood-cold` locks before each run and pays scrypt logN 18 identity unwrap plus envelope decrypt: 509.31 ms median. `agent-unlock-blood` pays the same KDF and seeds the session: 526.15 ms median. Go cold reads were not benchmarked separately, so no cold comparison is claimed.
+- Go used its native/agent session behavior; Blood used its own 900-second native session. Both are warm-session CLI paths, but not identical session implementations.
+- `store-set-*` is roughly tied. `store-list-*` and `store-history-*` are metadata operations and do not unwrap the identity.
+- The Go store was initialized from a reference age fixture and unlocked once via `agent unlock --passphrase-stdin` before timing. Blood initialized and unlocked through its own CLI.
 - Hyperfine warns that some runs are under 5 ms, where shell/process startup noise dominates. Do not over-read small differences.
 - Build outputs are compiler-cache dependent; benchmark numbers are not a clean-room build-time comparison.
 - Re-run with `RUNS=8 WARMUP=2 ./scripts/bench.sh`; requirements: Blood 0.0.23, Go 1.25+ (tested 1.27.4), `python3`, `hyperfine`, and access to the Go module cache/network for first-time Go downloads.
@@ -153,7 +174,7 @@ Interpretation and limits:
 ## Follow-up risks
 
 1. Independent cryptographic review is mandatory before any production use. `std.crypto` itself is documented by Blood as pre-alpha/unaudited.
-2. Add an agent/session unlock path or reduce identity-unwrap cost; otherwise every `get` pays the scrypt KDF.
-3. Expand unit tests for store serialization, escaping, tombstones, purge, recipient edge cases, and malformed headers beyond the current differential coverage.
-4. Implement or explicitly decide against the cut feature list, especially transport sync, keychain/TTY unlock, health sweeps, and Hermes packaging.
+2. Harden the session design: validate runtime-directory ownership/trust, add keychain or presence-gated unlock, and decide whether to support Go agent policy, separate agent grants, keep-alive renewal, and sliding expiry. The current session JSON is same-UID key material, not a security boundary against same-user processes.
+3. Expand unit tests for store serialization, escaping, tombstones, purge, recipient edge cases, malformed headers, and session edge cases beyond the current differential coverage.
+4. Implement or explicitly decide against the cut feature list, especially transport sync, TTY/keychain unlock, health sweeps, and Hermes packaging.
 5. Validate on Linux and Windows if cross-platform release is intended.
