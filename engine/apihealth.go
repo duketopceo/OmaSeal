@@ -70,7 +70,7 @@ func filterStaleTestable(cands []Item) []Item {
 	now := time.Now().UTC()
 	out := make([]Item, 0, len(cands))
 	for _, it := range cands {
-		r, ok := results[statKey(it.Service, it.Account)]
+		r, ok := lookupStatEntry(results, it.Service, it.Account)
 		if !ok {
 			out = append(out, it)
 			continue
