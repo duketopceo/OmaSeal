@@ -129,7 +129,9 @@ The session checks verify plain and JSON status, directory/file permissions, war
 
 ## Benchmark
 
-Final run: `RUNS=8 WARMUP=2 ./scripts/bench.sh`. All fixtures, keys, passphrases, and stores were ephemeral and isolated under a temporary directory. Results are CLI wall-clock times in milliseconds on the host above; they measure process-level behavior, not library-only cryptography.
+Last valid run: `RUNS=8 WARMUP=2 ./scripts/bench.sh`. All fixtures, keys, passphrases, and stores were ephemeral and isolated under a temporary directory. Results are CLI wall-clock times in milliseconds on the host above; they measure process-level behavior, not library-only cryptography.
+
+A rerun after the lock-failure reporting patch was discarded. Unrelated host load (1-minute load average 149–215) produced an impossible 0.00 ms Go median and large variance. That patch did not touch age or store benchmark paths, and the Blood binary remained 766,704 bytes. Session parity was rerun after the patch and passed.
 
 | Case | Runs | Mean ms | Median ms | Min ms | Max ms | Stddev ms | Peak RSS MiB |
 |---|---:|---:|---:|---:|---:|---:|---:|
