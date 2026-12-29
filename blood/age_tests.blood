@@ -4,7 +4,8 @@ test "bech32 identity roundtrip" {
     provide { std.sys.Host } {
         let id = omaseal.age.generate_identity()?
         let secret_text = omaseal.age.identity_string(id.secret)?
-        assert secret_text.starts_with("AGE-SECRET-KEY-1")
+        assert secret_text.starts_with("AGE-SECRET-KEY-")
+        assert secret_text.len() == 74u64
         let parsed = omaseal.age.identity_from_string(secret_text)?
         assert parsed == id.secret
         let pub_text = omaseal.age.recipient_string(id.public)?
