@@ -110,7 +110,7 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 		if err != nil {
 			return fail(err, helpFromError(err))
 		}
-		WriteLog("access %s/%s caller=ipc", service, account)
+		WriteLog("access %s caller=ipc", statKey(service, account))
 		resp.Secret = secret
 
 	case "set":
@@ -208,7 +208,7 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 		if err != nil {
 			return fail(err, helpFromError(err))
 		}
-		WriteLog("access %s/%s caller=ipc", service, account)
+		WriteLog("access %s caller=ipc", statKey(service, account))
 		resp.Secret = secret
 
 	case "test":

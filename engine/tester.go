@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -46,6 +48,10 @@ type TestResult struct {
 	Flagged bool `json:"flagged,omitempty"`
 	// Cached marks a verdict served from tests.json inside the freshness TTL.
 	Cached bool `json:"cached,omitempty"`
+	// CredentialFingerprint binds a cached verdict to the exact stored value
+	// without persisting the value itself. A replaced key must never reuse
+	// the old verdict or let an in-flight test overwrite the new key's state.
+	CredentialFingerprint string `json:"credential_fingerprint,omitempty"`
 }
 
 // apiKeyValidationTTL is how long a successful API-key verdict remains fresh.
@@ -132,6 +138,7 @@ const (
 	reasonFormatMismatch      = "format_mismatch"
 	reasonItemMissing         = "item_missing"
 	reasonTimeout             = "timeout"
+	reasonCredentialChanged   = "credential_changed"
 )
 
 // testFreshnessTTL is how long a persisted verdict is trusted before a
@@ -463,25 +470,23 @@ func classifyCloudflare(resp *http.Response, body []byte, lbl *ItemLabels) (stri
 		return "", "", nil
 	}
 	// /user/tokens/verify: the token's own health endpoint — a 200 body
-	// carries the verdict inside success/result.status.
+	// carries the verdict inside success/result.status. A false envelope
+	// without an explicit disabled/expired status is not proof the key is
+	// bad; upstream errors must stay could_not_test.
 	switch resp.StatusCode {
 	case 200:
 		if err := json.Unmarshal(body, &payload); err != nil {
 			return verdictCouldNotTest, reasonProviderError, nil
 		}
-		// A disabled/expired token reports its status inside a
-		// success:false envelope — check the status before the envelope.
 		switch payload.Result.Status {
 		case "disabled":
 			return verdictInvalid, reasonDisabled, nil
 		case "expired":
 			return verdictInvalid, reasonExpired, nil
-		}
-		if !payload.Success {
-			return verdictInvalid, reasonAuthRejected, nil
-		}
-		if payload.Result.Status == "active" {
-			return verdictValid, "", nil
+		case "active":
+			if payload.Success {
+				return verdictValid, "", nil
+			}
 		}
 		return verdictCouldNotTest, reasonProviderError, nil
 	case 400, 401, 403:
@@ -579,16 +584,58 @@ func loadTestMeta() *testMeta {
 	return &testMeta{labels: labels, results: results, flags: flags}
 }
 
+func credentialFingerprint(key string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("omaseal-test-credential-fingerprint-v1\x00"))
+	_, _ = h.Write([]byte(key))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func stampTestResult(res *TestResult) {
+	stampValidationExpiry(res)
+}
+
+// commitTestResult verifies the stored value still matches the one that was
+// tested before persisting. An in-flight test must not overwrite a newer key's
+// verdict or leave a stale verdict behind after a replacement.
+func commitTestResult(service, account, fingerprint string, res TestResult) (TestResult, error) {
+	current, err := storeGet(service, account)
+	if err != nil {
+		if errors.Is(err, errNativeLocked) {
+			return res, lockedOrUnreachable()
+		}
+		if isNotFound(err) {
+			res.Verdict = verdictCouldNotTest
+			res.ReasonClass = reasonCredentialChanged
+			res.KeyExpiry = nil
+			res.RetryAfterMS = 0
+			res.CredentialFingerprint = ""
+			return res, nil
+		}
+		return res, err
+	}
+	if credentialFingerprint(current) != fingerprint {
+		res.Verdict = verdictCouldNotTest
+		res.ReasonClass = reasonCredentialChanged
+		res.KeyExpiry = nil
+		res.RetryAfterMS = 0
+		res.CredentialFingerprint = ""
+		return res, nil
+	}
+	persistTestResult(service, account, res)
+	return res, nil
+}
+
 // TestSecret validates the stored key for service/account against the
 // provider named by its labels.json entry. It returns a verdict-only
 // TestResult — never key material, never provider bodies.
 //
 // Dispatch order: labels lookup (absent/unknown → provider_unsupported, no
-// egress) → tests.json freshness check (cached verdict, no egress) →
-// storeGet (not-found → item_missing) → prefix allowlist (format_mismatch,
-// no egress) → shared per-provider pacing → egress → classify → persist.
-// Lock errors map to code=locked / session_unreachable via
-// lockedOrUnreachable. The caller tag lands on the op=test audit line.
+// egress) → manifest gate → storeGet (not-found → item_missing; locked →
+// code=locked) → op=test verification audit → prefix allowlist → freshness
+// cache bound to the credential fingerprint → shared per-provider pacing →
+// last-moment policy check → egress → classify → re-check credential before
+// persisting. Lock errors map to code=locked / session_unreachable.
 func TestSecret(service, account, caller string) (res TestResult, err error) {
 	return testSecretMeta(service, account, caller, nil)
 }
@@ -599,20 +646,17 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 	default:
 		caller = "cli"
 	}
-	// Audit the internal read as verification, not disclosure (KTD7) — only
-	// when a verdict is produced; refused attempts log no fake access.
 	defer func() {
 		if err == nil {
-			stampValidationExpiry(&res)
-			WriteLog("access %s/%s caller=%s op=test", service, account, caller)
+			stampTestResult(&res)
 		}
 	}()
 
 	res.TestedAt = time.Now().UTC()
 	var labels *ItemLabels
 	if meta != nil {
-		_, res.Flagged = meta.flags[statKey(service, account)]
-		if l, ok := meta.labels[statKey(service, account)]; ok {
+		_, res.Flagged = lookupStatEntry(meta.flags, service, account)
+		if l, ok := lookupStatEntry(meta.labels, service, account); ok {
 			l := l
 			labels = &l
 		}
@@ -632,21 +676,10 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 		return res, nil
 	}
 
-	// Freshness check: a verdict inside the TTL is served cached — no egress.
-	var prev *TestResult
-	if meta != nil {
-		if r, ok := meta.results[statKey(service, account)]; ok {
-			r := r
-			prev = &r
-		}
-	} else {
-		prev = TestResultFor(service, account)
-	}
-	if prev != nil && prev.Provider == provider && time.Since(prev.TestedAt) < testFreshnessTTL {
-		out := *prev
-		out.Cached = true
-		out.Flagged = res.Flagged
-		return out, nil
+	// Policy is checked before any store read or audit line: a denied
+	// attempt must not reveal existence and must not log a fake read.
+	if err := checkManifestPolicyForTest(service, account); err != nil {
+		return res, err
 	}
 
 	key, serr := storeGet(service, account)
@@ -663,7 +696,11 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 		return res, serr
 	}
 
-	// Key-prefix allowlist BEFORE any egress.
+	// The store read succeeded: record the verification read (KTD7).
+	WriteLog("access %s caller=%s op=test", statKey(service, account), caller)
+	fingerprint := credentialFingerprint(key)
+
+	// Key-prefix allowlist BEFORE any egress or cached verdict.
 	if len(v.prefixes) > 0 && !(v.prefixExempt != nil && v.prefixExempt(labels)) {
 		if !v.matchesPrefix(key) {
 			res.Verdict = verdictCouldNotTest
@@ -671,6 +708,26 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 			persistTestResult(service, account, res)
 			return res, nil
 		}
+	}
+
+	// Freshness check runs after the store read so a locked/missing store
+	// cannot be masked by a cached verdict, and only when the cached result
+	// was earned by this exact credential.
+	var prev *TestResult
+	if meta != nil {
+		if r, ok := lookupStatEntry(meta.results, service, account); ok {
+			r := r
+			prev = &r
+		}
+	} else {
+		prev = TestResultFor(service, account)
+	}
+	if prev != nil && prev.Provider == provider && prev.CredentialFingerprint != "" &&
+		prev.CredentialFingerprint == fingerprint && time.Since(prev.TestedAt) < testFreshnessTTL {
+		out := *prev
+		out.Cached = true
+		out.Flagged = res.Flagged
+		return out, nil
 	}
 
 	paceProvider(provider)
@@ -688,8 +745,8 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 	resp, err := testHTTPClient().Do(req)
 	if err != nil {
 		res.Verdict, res.ReasonClass = classifyTransportError(err)
-		persistTestResult(service, account, res)
-		return res, nil
+		res.CredentialFingerprint = fingerprint
+		return commitTestResult(service, account, fingerprint, res)
 	}
 	// Bodies are parsed into typed structs only — never stored verbatim;
 	// they can echo request headers including the key.
@@ -707,6 +764,6 @@ func testSecretMeta(service, account, caller string, meta *testMeta) (res TestRe
 		noteProviderBackoff(provider, backoff)
 		res.RetryAfterMS = backoff.Milliseconds()
 	}
-	persistTestResult(service, account, res)
-	return res, nil
+	res.CredentialFingerprint = fingerprint
+	return commitTestResult(service, account, fingerprint, res)
 }

@@ -1,8 +1,6 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,18 +39,7 @@ func loadFlags() (map[string]RotationFlag, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return map[string]RotationFlag{}, nil
-		}
-		return nil, err
-	}
-	flags := map[string]RotationFlag{}
-	if err := json.Unmarshal(b, &flags); err != nil {
-		return nil, fmt.Errorf("flags file corrupt: %w", err)
-	}
-	return flags, nil
+	return loadMapFile[RotationFlag](path, true, false)
 }
 
 func saveFlags(flags map[string]RotationFlag) error {
@@ -60,15 +47,7 @@ func saveFlags(flags map[string]RotationFlag) error {
 	if err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(flags, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return saveMapFile(path, flags)
 }
 
 // updateFlags serializes a load-modify-save cycle behind a flock on
@@ -76,30 +55,7 @@ func saveFlags(flags map[string]RotationFlag) error {
 // concurrent flag/unflag commands each save a full replacement map and the
 // later writer silently discards the earlier one's change.
 func updateFlags(mut func(map[string]RotationFlag)) error {
-	path, err := flagsFile()
-	if err != nil {
-		return err
-	}
-	lf, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return err
-	}
-	defer lf.Close()
-	if err := lockFile(lf, lockExclusive); err != nil {
-		return fmt.Errorf("locking flags file: %w", err)
-	}
-	defer func() { _ = unlockFile(lf) }()
-	flags, err := loadFlags()
-	if err != nil {
-		return err
-	}
-	mut(flags)
-	if len(flags) == 0 {
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			return nil // don't create an empty flags file
-		}
-	}
-	return saveFlags(flags)
+	return updateLockedMap(flagsFile, true, "flags file", mut)
 }
 
 // FlagRotation marks a secret for rotation. The secret must exist — flagging
@@ -124,11 +80,11 @@ func FlagRotation(service, account, reason, flaggedBy string) error {
 			fmt.Errorf("no secret stored for %s/%s", service, account))
 	}
 	return updateFlags(func(flags map[string]RotationFlag) {
-		flags[statKey(service, account)] = RotationFlag{
+		setStatEntry(flags, service, account, RotationFlag{
 			Reason:    reason,
 			FlaggedAt: time.Now().UTC(),
 			FlaggedBy: flaggedBy,
-		}
+		})
 	})
 }
 
@@ -136,7 +92,7 @@ func FlagRotation(service, account, reason, flaggedBy string) error {
 // the end state is identical.
 func UnflagRotation(service, account string) error {
 	return updateFlags(func(flags map[string]RotationFlag) {
-		delete(flags, statKey(service, account))
+		deleteStatEntry(flags, service, account)
 	})
 }
 
@@ -146,7 +102,7 @@ func RotationFlagFor(service, account string) *RotationFlag {
 	if err != nil {
 		return nil
 	}
-	if f, ok := flags[statKey(service, account)]; ok {
+	if f, ok := lookupStatEntry(flags, service, account); ok {
 		flag := f
 		return &flag
 	}

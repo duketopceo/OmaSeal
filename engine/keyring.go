@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -493,6 +495,7 @@ func (ssStore) List(service string) ([]Item, error) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var failures int
+	var fatalErr error
 	sem := make(chan struct{}, 64)
 	for _, p := range paths {
 		wg.Add(1)
@@ -504,8 +507,11 @@ func (ssStore) List(service string) ([]Item, error) {
 			if err != nil {
 				mu.Lock()
 				failures++
+				if fatalErr == nil && fatalListMetadataError(err) {
+					fatalErr = err
+				}
 				mu.Unlock()
-				return // locked or unreadable item; skip rather than fail the list
+				return // locked, vanished, or foreign item; skip it
 			}
 			if item.Service == "" || item.Account == "" {
 				return
@@ -517,10 +523,14 @@ func (ssStore) List(service string) ([]Item, error) {
 	}
 	wg.Wait()
 
-	// A total failure means the daemon died mid-list or the connection is
-	// broken — report that instead of masquerading as an empty keyring.
-	if len(paths) > 0 && len(items) == 0 && failures > 0 {
-		return nil, keyringError(fmt.Errorf("all %d item metadata reads failed", failures))
+	// A vanished or malformed foreign item is normal collection churn. Only a
+	// dead/timed-out daemon makes the result untrustworthy — otherwise report
+	// the good items and skip the rest instead of failing the whole listing.
+	if fatalErr != nil {
+		if errors.Is(fatalErr, context.DeadlineExceeded) && !errors.Is(fatalErr, errKeyringTimeout) {
+			fatalErr = fmt.Errorf("%w: item metadata: %v", errKeyringTimeout, fatalErr)
+		}
+		return nil, keyringError(fmt.Errorf("item metadata: %w", fatalErr))
 	}
 	if failures > 0 {
 		WriteLog("list: %d of %d items skipped (metadata read failed)", failures, len(paths))
@@ -537,6 +547,18 @@ func (ssStore) List(service string) ([]Item, error) {
 // single list for seconds, not forever — wg.Wait() would otherwise never
 // return, wedging the panel refresh and the sequential MCP server loop.
 const itemAttrTimeout = 10 * time.Second
+
+// fatalListMetadataError distinguishes daemon-level failures (the listing is
+// incomplete and unsafe to trust) from per-item churn such as a foreign key
+// disappearing between enumerating paths and reading properties.
+func fatalListMetadataError(err error) bool {
+	return errors.Is(err, errKeyringTimeout) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, dbus.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
+}
 
 // itemAttributes fetches just the Attributes property of an item.
 func itemAttributes(svc *ss.SecretService, path dbus.ObjectPath) (map[string]string, error) {

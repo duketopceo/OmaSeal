@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,27 +39,100 @@ type OpTelemetry struct {
 }
 
 // AccessStat records the usage frequency and recency for a given secret.
+// VerificationCount tracks internal op=test reads separately: health checks
+// prove a key still works, but they are not disclosures to a caller.
 type AccessStat struct {
-	Service      string    `json:"service"`
-	Account      string    `json:"account"`
-	Count        int       `json:"access_count"`
-	LastAccessed time.Time `json:"last_accessed"`
+	Service           string    `json:"service"`
+	Account           string    `json:"account"`
+	Count             int       `json:"access_count"`
+	VerificationCount int       `json:"verification_count,omitempty"`
+	LastAccessed      time.Time `json:"last_accessed"`
 }
 
 // AnalyticsReport is the top-level summary of keyring usage.
 type AnalyticsReport struct {
-	TotalAccesses int          `json:"total_accesses"`
-	UniqueSecrets int          `json:"unique_secrets"`
-	Stats         []AccessStat `json:"stats"`
-	Telemetry     *OpTelemetry `json:"telemetry,omitempty"`
+	TotalAccesses      int          `json:"total_accesses"`
+	TotalVerifications int          `json:"total_verifications,omitempty"`
+	UniqueSecrets      int          `json:"unique_secrets"`
+	Stats              []AccessStat `json:"stats"`
+	Telemetry          *OpTelemetry `json:"telemetry,omitempty"`
 }
 
-// statKey is the canonical map key for a credential: the exact
-// "service/account" payload as logged. It is deliberately case-sensitive
-// (Secret Service attribute matching is case-sensitive) and unsplit — items
-// whose service or account contains "/" still match their own log lines.
+// encodedStatKeyPrefix marks keys whose service or account needed escaping.
+// Plain "service/account" keys stay byte-identical for existing sidecars and
+// logs; names containing "/" or "%" switch to percent-escaped parts so
+// (a/b, c) and (a, b/c) can never collide.
+const encodedStatKeyPrefix = "%"
+
+// statKey is the canonical, collision-free map key for a credential. It stays
+// case-sensitive and backward-compatible for ordinary names.
 func statKey(service, account string) string {
+	if !strings.ContainsAny(service, "/%") && !strings.ContainsAny(account, "/%") {
+		return service + "/" + account
+	}
+	return encodedStatKeyPrefix + url.PathEscape(service) + "/" + url.PathEscape(account)
+}
+
+// parseStatKey decodes a canonical key back into its service/account pair.
+func parseStatKey(k string) (service, account string, ok bool) {
+	if strings.HasPrefix(k, encodedStatKeyPrefix) {
+		parts := strings.SplitN(k[1:], "/", 2)
+		if len(parts) != 2 {
+			return "", "", false
+		}
+		service, err1 := url.PathUnescape(parts[0])
+		account, err2 := url.PathUnescape(parts[1])
+		if err1 != nil || err2 != nil || service == "" || account == "" {
+			return "", "", false
+		}
+		return service, account, true
+	}
+	return strings.Cut(k, "/")
+}
+
+// legacyStatKey is the pre-escaping format still present in sidecar files.
+// Reads fall back to it so existing labels/tests/flags survive the upgrade.
+func legacyStatKey(service, account string) string {
 	return service + "/" + account
+}
+
+// statKeyCandidates lists the canonical key first and the legacy key second
+// when they differ.
+func statKeyCandidates(service, account string) []string {
+	k := statKey(service, account)
+	legacy := legacyStatKey(service, account)
+	if legacy == k {
+		return []string{k}
+	}
+	return []string{k, legacy}
+}
+
+// lookupStatEntry checks the canonical key before the legacy spelling.
+func lookupStatEntry[T any](m map[string]T, service, account string) (T, bool) {
+	for _, k := range statKeyCandidates(service, account) {
+		if v, ok := m[k]; ok {
+			return v, true
+		}
+	}
+	var zero T
+	return zero, false
+}
+
+// setStatEntry writes the canonical key and drops a stale legacy alias.
+func setStatEntry[T any](m map[string]T, service, account string, v T) {
+	k := statKey(service, account)
+	m[k] = v
+	if legacy := legacyStatKey(service, account); legacy != k {
+		delete(m, legacy)
+	}
+}
+
+// deleteStatEntry removes both canonical and legacy spellings.
+func deleteStatEntry[T any](m map[string]T, service, account string) {
+	delete(m, statKey(service, account))
+	if legacy := legacyStatKey(service, account); legacy != statKey(service, account) {
+		delete(m, legacy)
+	}
 }
 
 // logHistory returns the live log path preceded by its rotated siblings
@@ -141,30 +215,28 @@ func ParseAccessLogsFromFile(path string) (map[string]AccessStat, error) {
 			continue
 		}
 
-		// Key by the exact logged payload so services containing "/" match
-		// their items. The stored Service/Account split is display-only —
-		// first-"/" is always correct for OmaSeal-written items.
-		service, account, ok := strings.Cut(m[2], "/")
+		// New producers emit canonical escaped keys. Legacy raw lines split at
+		// the first slash, then re-canonicalize, so ambiguous legacy lines stay
+		// readable without letting new keys collide.
+		service, account, ok := parseStatKey(m[2])
 		if !ok {
 			continue
 		}
-		k := m[2]
-
-		cur, ok := stats[k]
-		if !ok {
-			stats[k] = AccessStat{
-				Service:      service,
-				Account:      account,
-				Count:        1,
-				LastAccessed: ts,
-			}
-		} else {
-			cur.Count++
-			if ts.After(cur.LastAccessed) {
-				cur.LastAccessed = ts
-			}
-			stats[k] = cur
+		k := statKey(service, account)
+		cur := stats[k]
+		if cur.Service == "" {
+			cur.Service, cur.Account = service, account
 		}
+		if m[3] == "test" {
+			cur.VerificationCount++
+			stats[k] = cur
+			continue
+		}
+		cur.Count++
+		if ts.After(cur.LastAccessed) {
+			cur.LastAccessed = ts
+		}
+		stats[k] = cur
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -242,34 +314,42 @@ func GetAnalyticsReport() (*AnalyticsReport, error) {
 // map, sorted most-used first. Consumers slice the prefix they want.
 func BuildAnalyticsReport(statsMap map[string]AccessStat) *AnalyticsReport {
 	var statsList []AccessStat
-	total := 0
+	total, verifications := 0, 0
 	for _, s := range statsMap {
 		statsList = append(statsList, s)
 		total += s.Count
+		verifications += s.VerificationCount
 	}
 
 	sort.Slice(statsList, func(i, j int) bool {
 		if statsList[i].Count != statsList[j].Count {
 			return statsList[i].Count > statsList[j].Count
 		}
+		if statsList[i].VerificationCount != statsList[j].VerificationCount {
+			return statsList[i].VerificationCount > statsList[j].VerificationCount
+		}
 		return statsList[i].LastAccessed.After(statsList[j].LastAccessed)
 	})
 
 	return &AnalyticsReport{
-		TotalAccesses: total,
-		UniqueSecrets: len(statsList),
-		Stats:         statsList,
+		TotalAccesses:      total,
+		TotalVerifications: verifications,
+		UniqueSecrets:      len(statsList),
+		Stats:              statsList,
 	}
 }
 
 // EnrichItemsWithStats decorates Item structs with access count and last accessed time.
 func EnrichItemsWithStats(items []Item, stats map[string]AccessStat) []Item {
 	for i := range items {
-		k := statKey(items[i].Service, items[i].Account)
-		if stat, ok := stats[k]; ok {
+		if stat, ok := lookupStatEntry(stats, items[i].Service, items[i].Account); ok {
 			items[i].AccessCount = stat.Count
-			t := stat.LastAccessed
-			items[i].LastAccessed = &t
+			// Test-only entries have no disclosure timestamp; don't turn the
+			// zero time into a fake recency marker.
+			if !stat.LastAccessed.IsZero() {
+				t := stat.LastAccessed
+				items[i].LastAccessed = &t
+			}
 		}
 	}
 	return items
@@ -286,7 +366,7 @@ func EnrichItemsWithFlags(items []Item) []Item {
 		return items
 	}
 	for i := range items {
-		if f, ok := flags[statKey(items[i].Service, items[i].Account)]; ok {
+		if f, ok := lookupStatEntry(flags, items[i].Service, items[i].Account); ok {
 			items[i].RotationFlagged = true
 			items[i].RotationReason = f.Reason
 		}
@@ -306,7 +386,7 @@ func EnrichItemsWithLabels(items []Item) []Item {
 		return items
 	}
 	for i := range items {
-		if l, ok := labels[statKey(items[i].Service, items[i].Account)]; ok {
+		if l, ok := lookupStatEntry(labels, items[i].Service, items[i].Account); ok {
 			items[i].Type = l.Type
 			items[i].Provider = l.Provider
 		}
@@ -334,7 +414,7 @@ func EnrichItemsWithTestResults(items []Item) []Item {
 	suppress := askVerdictSuppressor()
 	now := time.Now().UTC()
 	for i := range items {
-		r, ok := results[statKey(items[i].Service, items[i].Account)]
+		r, ok := lookupStatEntry(results, items[i].Service, items[i].Account)
 		if !ok || suppress(items[i]) {
 			continue
 		}
