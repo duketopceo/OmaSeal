@@ -99,6 +99,8 @@ func (s *tuiUpdate) check(u *updater) tea.Cmd {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded) || ctx.Err() == context.DeadlineExceeded:
 			msg.status = "Update check timed out"
+		case errors.Is(err, errUnpinnedRelease):
+			msg.status = "Unpinned release · install blocked"
 		case err != nil || ctx.Err() != nil || !tuiStableTag(plan.Tag):
 			// Raw transport errors can include URLs and untrusted response text.
 			msg.status = "Could not verify release"

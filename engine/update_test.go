@@ -18,6 +18,7 @@ import (
 )
 
 type fakeRelease struct {
+	unpinned     bool
 	ciConclusion string
 	tagSHA       string
 	tag          string
@@ -129,9 +130,13 @@ func newFakeGitHub(t *testing.T, fr *fakeRelease) *httptest.Server {
 					"browser_download_url": srv.URL + "/download/" + updateSumsAsset,
 				})
 			}
+			target := sha
+			if fr.unpinned {
+				target = "main"
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"tag_name":         fr.tag,
-				"target_commitish": sha,
+				"target_commitish": target,
 				"draft":            false,
 				"assets":           assets,
 			})

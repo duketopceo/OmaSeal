@@ -76,6 +76,18 @@ func TestTUIUpdateReview(t *testing.T) {
 	}
 }
 
+func TestTUIUnpinnedRelease(t *testing.T) {
+	u, _ := newTestUpdater(newFakeGitHub(t, &fakeRelease{tag: "v0.7.3", unpinned: true, tarball: []byte("fixture")}), "v0.7.3-12-gfa9a0b0")
+	var state tuiUpdate
+	msg := state.check(u)().(tuiUpdateMsg)
+	if msg.status != "Unpinned release · install blocked" || msg.tag != "" || msg.hash != "" {
+		t.Fatalf("unexpected check: %+v", msg)
+	}
+	if err := u.run(t.Context(), updateOptions{force: true}); err == nil || !strings.Contains(err.Error(), "no pinned commit") {
+		t.Fatalf("expected refusal, got %v", err)
+	}
+}
+
 func TestTUIUpdateCheckOnly(t *testing.T) {
 	for _, tc := range []struct{ current, tag, digest, want string }{
 		{"dev", "v1.2.4", "", "check only"},
