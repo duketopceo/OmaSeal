@@ -105,6 +105,18 @@ func TestDesktopDialogScriptsCompile(t *testing.T) {
 	}
 }
 
+func TestHerdrNoForegroundIsNotDelivery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX helper")
+	}
+	path := writeStub(t, "herdr", `#!/bin/sh
+echo '{"id":1,"result":{"type":"notification_show","shown":false,"reason":"no_foreground_client"}}'
+`)
+	if err := sendHerdrNotice(t.Context(), path, true); err == nil || !strings.Contains(err.Error(), "foreground") {
+		t.Fatalf("missed toast counted as delivery: %v", err)
+	}
+}
+
 func TestDesktopDialogHerdr(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX helper")
@@ -114,7 +126,7 @@ func TestDesktopDialogHerdr(t *testing.T) {
 		if preview {
 			body = "Preview only. No access was requested."
 		}
-		path := writeStub(t, "herdr", "#!/bin/sh\n[ \"$*\" = 'notification show OmaSeal --body "+body+" --sound request' ]\n")
+		path := writeStub(t, "herdr", "#!/bin/sh\n[ \"$*\" = 'notification show OmaSeal --body "+body+" --sound request' ] || exit 1\n"+`echo '{"result":{"type":"notification_show","shown":true,"reason":"shown"}}'`)
 		if err := sendHerdrNotice(t.Context(), trustedHerdr(path), preview); err != nil {
 			t.Fatal(err)
 		}

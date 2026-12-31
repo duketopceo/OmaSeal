@@ -227,6 +227,14 @@ func runLegacy(argv []string) {
 		} else {
 			fmt.Println("No pending requests.")
 		}
+	case "herdr":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runHerdr(ctx, os.Args[2:], os.Stdout)
+		stop()
+		if err != nil {
+			printError("", err)
+			os.Exit(1)
+		}
 	case "agent":
 		handleAgent()
 	case "jev":

@@ -177,6 +177,23 @@ In clients with shell escapes, use `! omaseal agentunlock` or
 `! omaseal agent unlock` after enabling desktop prompts. The leading
 `!` belongs to the client, not OmaSeal. Do not enter secrets in agent chat.
 
+### Herdr
+
+Choose in-app notifications in Herdr (`delivery = "herdr"` under
+`[ui.toast]` in its config). Select **H** in `omaseal settings` and confirm the preview in the Herdr
+session on this machine. Run these commands inside the target session:
+
+| Command | Purpose |
+|---|---|
+| `omaseal herdr status` | Inspect the configured route and pending state without sending anything. |
+| `omaseal herdr test` | Ask Herdr for a preview and verify its display receipt. No grant is created. |
+| `omaseal herdr watch` | Keep a read-only pane showing pending requests. Ctrl+C stops it. |
+
+The desktop prompt runs independently. A busy, rate-limited or unfocused
+Herdr client gets another chance every ten seconds while the same request
+is pending. A disabled client, malformed response or transport error stops
+retries. A display receipt does not prove the user read the message.
+
 Herdr relays a notice, not authorization. On a phone already connected to the
 same user and host, use `omaseal agentunlock --terminal` **only in a trusted,
 private, unrecorded interactive shell**, not an agent pane. This uses the
