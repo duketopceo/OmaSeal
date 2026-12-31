@@ -23,23 +23,23 @@ This branch is a bounded Blood rewrite of OmaSeal's cryptographic and native-sto
 - Format 2 read/write; legacy format 1 read with upgrade on next write; unknown formats refused.
 - Secure directory/file permissions (`0700` directory, `0600` files where supported), exclusive `flock`, atomic durable replacement through `std.sys.Fs.write`.
 - Encrypted secret envelopes (`s`, `a`, `v` binding), version history, tombstones, purge, version retrieval, metadata listing, key escaping, replica read-only refusal.
-- Additional age recipients stored in `recipients.json` are read and included in new envelope encryption; recipient changes are refused on replica stores.
+- Additional age recipients stored in `recipients.json` are read and included in new envelope encryption. This CLI cannot change them: `recipients add`/`rm` are not supported because it cannot re-encrypt existing secrets (removal would not revoke access) and has no presence check for adding a key.
 - Passphrase supplied through `OMASEAL_PASSPHRASE`, or via an active Blood session.
 
 ### Agent session (`store.blood`, `cli.blood`)
 - Explicit `agent unlock` verifies the passphrase before writing a session. `get` and `get --version` with `OMASEAL_PASSPHRASE` decrypt in memory and never mint a session.
 - Fixed 900-second TTL. Expired sessions are ignored and cleaned up; corrupt sessions are ignored and left untouched until lock or a successful explicit unlock.
-- Runtime directory order: `$XDG_RUNTIME_DIR/omaseal-blood`, else `$TMPDIR/omaseal-blood-<uid>` (or `omaseal-blood` if the effective UID is unavailable), else `$HOME/.run/omaseal-blood`.
-- Runtime directory is `0700`; files are `0600`. `native-session.json` is one atomically replaced file containing the ephemeral age key, expiry, and base64 age ciphertext. `session-start` records the unlock time.
+- Linux only. The session directory is `/run/user/<uid>/omaseal-blood`, else `/dev/shm/omaseal-blood-<uid>`, never taken from the environment; it must be on tmpfs or ramfs, owned by the user and not writable by others.
+- Files are `0600`. `native-session.json` is one atomically replaced file containing the ephemeral age key, expiry, and base64 age ciphertext. `session-start` records the unlock time; a clock earlier than it, or a claimed life over 900 seconds, is refused.
 - Session runtime is deliberately separate from Go OmaSeal's `omaseal` runtime directory. Blood does not read or write Go agent policy or Go agent session files.
-- `agent lock` deletes Blood session files and reports an error if removal fails; it does not claim success while a session file remains. Concurrent unlocks converge on one complete session file.
-- The session JSON contains the ephemeral key needed to decrypt the identity. It protects against offline storage reads, not against another process running as the same user. This is the same local threat model as Go's native session pair; it is not a keychain or presence boundary.
+- `agent lock` waits for an unlock already running, deletes session and temporary session files here and in earlier builds' locations, and reports an error if removal fails. Concurrent unlocks converge on one complete session file.
+- The session JSON contains the ephemeral key needed to decrypt the identity. It protects against offline storage reads, not against another process running as the same user. This is the same local threat model as Go's native session pair; it is not a keychain or presence boundary. There is no relock on screen lock or suspend, an expired file stays until a read or `lock`, and a process with a different view of `/run/user` or `/dev/shm` cannot lock sessions it cannot see.
 - No keychain, biometric gate, TTY prompt, Go-compatible agent policy mode, separate agent grant file, keep-alive renewal, or sliding expiry.
 
 ### CLI (`cli.blood`, built as `blood/cli`)
 - `init`, `set`, `get`, `get --version N`, `getver N`, `history`, `del`/`delete`, `purge`.
 - `list [service] [--json]`.
-- `recipients local`, `recipients list [--json]`, `recipients add <age1...> --name <name>`, `recipients rm <name|age1...>`.
+- `recipients local`, `recipients list [--json]`; `recipients add`/`rm` fail with an explanation.
 - `agent unlock [--passphrase-stdin]`, `agent lock`, `agent status [--json]`.
 - Hidden differential test commands: `age-keygen`, `age-encrypt-x25519`, `age-decrypt-x25519`, `age-encrypt-scrypt`, `age-decrypt-scrypt`.
 - Errors use `error [code]: message` and exit status 1; usage errors exit 2.
@@ -65,6 +65,8 @@ This list is intentional scope, not a claim of completeness:
 The branch therefore provides a tested cryptographic/store/CLI/session slice, not a feature-complete OmaSeal rewrite. It must not replace the Go implementation or ship to users without an independent security review, remaining feature work, and release sign-off.
 
 ## Validation evidence
+
+The transcripts, session description and benchmark below record the original macOS run. Recipient changes were later removed and sessions moved to Linux tmpfs, so they no longer describe those two areas; current evidence is the CI `blood` job.
 
 Commands were run from `/Users/lukekimball/Documents/Dev/github/duketopceo/OmaSeal-in-blood/blood` unless noted.
 
@@ -183,4 +185,4 @@ Interpretation and limits:
 4. Implement or explicitly decide against the cut feature list, especially transport sync, TTY/keychain unlock, health sweeps, and Hermes packaging.
 5. Validate on Windows if cross-platform release is intended.
 6. Secrets over 16 MiB are rejected, unlike Go. Secrets that are not valid UTF-8 are rejected, while Go stores them altered.
-7. Passphrases and keys are not wiped from memory, and core dumps are not disabled.
+7. Passphrases and keys are not wiped from memory. Core dumps are disabled with `RLIMIT_CORE`, but the process is not marked non-dumpable.

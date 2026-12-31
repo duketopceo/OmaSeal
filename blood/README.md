@@ -9,7 +9,8 @@ See [PARITY-STATUS.md](PARITY-STATUS.md) for implemented scope, known gaps, vali
 
 - Blood compiler 0.0.23 at `~/.blood/bin/blood` (or `BLOOD_BIN`).
 - Go 1.25+ for the differential tools.
-- Python 3 and hyperfine for the benchmark.
+- Python 3 for the parity script; hyperfine for the benchmark.
+- On Linux, `unshare` and `setpriv` (util-linux) and unprivileged user namespaces: the harnesses run in a private mount namespace so they cannot touch a real session.
 
 ## Local commands
 
@@ -19,7 +20,7 @@ cd blood
 "$HOME/.blood/bin/blood" test
 "$HOME/.blood/bin/blood" build
 ./scripts/parity.sh
-./scripts/security.sh
+./scripts/security.sh   # Linux only
 RUNS=8 WARMUP=2 ./scripts/bench.sh
 ```
 
@@ -38,9 +39,22 @@ Only an explicit unlock mints a session:
 ./cli agent lock
 ```
 
-Sessions last 900 seconds. The runtime directory is `$XDG_RUNTIME_DIR/omaseal-blood`; fallbacks are `$TMPDIR/omaseal-blood-<uid>` and `$HOME/.run/omaseal-blood`. It is deliberately separate from Go OmaSeal's runtime directory.
+Sessions last 900 seconds and need Linux. The session directory is `/run/user/<uid>/omaseal-blood`, or `/dev/shm/omaseal-blood-<uid>` where `/run/user/<uid>` does not exist. It comes from the user id, not from `XDG_RUNTIME_DIR` or `TMPDIR`, so `agent lock` reaches the session from any shell, cron job or sandbox that sees the same filesystem. It is separate from Go OmaSeal's runtime directory. No session is created or read outside tmpfs or ramfs, so there are no agent sessions on macOS.
 
-`native-session.json` is a single atomic `0600` file containing the ephemeral age key, expiry, and base64 ciphertext. `session-start` records the unlock time. The runtime directory is `0700`. Expired sessions are cleaned up; corrupt sessions, and sessions claiming to expire more than 900 seconds ahead, are ignored. A runtime directory that is a symlink or owned by another user is refused. `agent lock` removes the session files and fails if removal fails.
+`native-session.json` is a `0600` file containing the ephemeral age key, expiry, and base64 ciphertext; `session-start` records the unlock time. A session is refused if the clock is earlier than that start, or if it claims more than 900 seconds of life. A runtime directory that is a symlink, is owned by another user, or is writable by group or others is refused. `agent lock` waits for an unlock already running, removes session and temporary session files here and in the locations earlier builds used, and fails if removal fails.
+
+What this does not cover:
+
+- There is no relock on screen lock, suspend or logout.
+- An expired session file stays until a `get`, `agent status` or `agent lock` removes it. It still yields the long-term identity to anyone who can read it.
+- Setting the clock back to a time between unlock and expiry revives a session file that is still there.
+- A process whose view of `/run/user` or `/dev/shm` differs (a container or private mount) cannot lock sessions it cannot see.
+- tmpfs can be swapped out.
+- Core dumps are disabled (`RLIMIT_CORE` 0), but keys and passphrases are not wiped from memory and the process can still be inspected by a debugger running as the same user.
+
+## Recipients
+
+`recipients local` and `recipients list` work. `recipients add` and `recipients rm` are **not supported**: this CLI cannot re-encrypt existing secrets, so removing a key would not revoke its access, and it has no presence check, so any process able to run it could add its own key. Use the Go CLI. Secrets written by this CLI are encrypted to the recipients already listed. If a machine was removed with an earlier build, rotate the secrets it had.
 
 The store refuses to guess about damaged input: a `store.json` that is not an object or repeats a key, a missing `identity.age` next to existing data, and an unreadable or malformed `config.json` (treated as a replica) all stop writes.
 

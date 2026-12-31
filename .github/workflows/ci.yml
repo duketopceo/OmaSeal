@@ -112,6 +112,9 @@ jobs:
           "$BLOOD_BIN" check
           "$BLOOD_BIN" test
           "$BLOOD_BIN" build
+      - name: Allow the harnesses' private namespace
+        # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Go parity
         run: bash blood/scripts/parity.sh
       - name: Security checks
