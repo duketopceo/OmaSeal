@@ -816,7 +816,7 @@ func PrintAgentStatus() {
 			fmt.Fprintf(out, "%-18s%s\n", name+":", value)
 			return
 		}
-		fmt.Fprintf(out, "  %s  %s\n", ui.Dim(out, fmt.Sprintf("%-16s", name)), strings.TrimPrefix(ui.Wrap(value, ui.Width(out), 20), strings.Repeat(" ", 20)))
+		ui.Field(out, name, value, ui.Width(out))
 	}
 	field("agent mode", p.Mode)
 	field("session minutes", strconv.Itoa(p.SessionMinutes))

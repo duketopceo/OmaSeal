@@ -78,5 +78,25 @@ func Wrap(s string, cols, indent int) string {
 
 func Section(w io.Writer, title string, cols int) {
 	label := "  " + strings.ToUpper(title) + "  "
+	if lipgloss.Width(label) > cols {
+		for _, line := range strings.Split(Wrap(strings.ToUpper(title), cols, 2), "\n") {
+			fmt.Fprintln(w, Accent(w, line))
+		}
+		return
+	}
 	fmt.Fprintf(w, "\n%s%s\n", Accent(w, label), Dim(w, strings.Repeat("─", max(0, cols-lipgloss.Width(label)-1))))
+}
+
+// Field keeps a status value on its own line if it would split in the right column.
+func Field(w io.Writer, name, value string, cols int) {
+	if cols < 20+lipgloss.Width(value) {
+		fmt.Fprintln(w, Dim(w, "  "+name))
+		indent := min(4, max(0, cols-20))
+		if cut := strings.LastIndex(value, " "); cut > 0 && lipgloss.Width(value) > cols-indent && lipgloss.Width(value[cut+1:]) >= 20 {
+			value = value[:cut] + "\n" + value[cut+1:]
+		}
+		fmt.Fprintln(w, Wrap(value, cols, indent))
+		return
+	}
+	fmt.Fprintf(w, "  %s  %s\n", Dim(w, fmt.Sprintf("%-16s", name)), value)
 }

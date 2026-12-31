@@ -20,6 +20,24 @@ func TestResponsiveBanner(t *testing.T) {
 	}
 }
 
+func TestNarrowSectionAndExpiry(t *testing.T) {
+	for _, width := range []int{24, 32, 52} {
+		var out strings.Builder
+		Section(&out, "▟█▙  OmaSeal / Unlock settings", width)
+		if lipgloss.Width(out.String()) > width {
+			t.Errorf("overflow at %d", width)
+		}
+	}
+	const expiry = "2026-12-31T12:00:00Z"
+	for _, cols := range []int{24, 32, 52, 80} {
+		var out strings.Builder
+		Field(&out, "session", "active until "+expiry, cols)
+		if !strings.Contains(out.String(), expiry) || lipgloss.Width(out.String()) > cols {
+			t.Errorf("split timestamp %d: %q", cols, out.String())
+		}
+	}
+}
+
 func TestArtLinesAreStableAndCopied(t *testing.T) {
 	lines := ArtLines()
 	if len(lines) != 6 {

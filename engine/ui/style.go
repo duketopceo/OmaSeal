@@ -45,7 +45,17 @@ func write(w io.Writer, s string) {
 }
 
 // Dim styles secondary text (hints, paths) when w accepts colour.
-func Dim(w io.Writer, s string) string { return paint(w, dimSt, s) }
+func Dim(w io.Writer, s string) string {
+	// Rendering a multiline block pads the first line to the widest continuation.
+	if !strings.Contains(s, "\n") {
+		return paint(w, dimSt, s)
+	}
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		lines[i] = paint(w, dimSt, line)
+	}
+	return strings.Join(lines, "\n")
+}
 
 // Accent styles highlighted text when w accepts colour.
 func Accent(w io.Writer, s string) string { return paint(w, accent, s) }

@@ -22,6 +22,9 @@ func TestDoctorPanel(t *testing.T) {
 				t.Fatal("changed doctor exit verdict")
 			}
 			s := out.String()
+			if n == 5 && (!strings.Contains(s, "REQUIRED FAILURES") || !strings.Contains(s, "presence-gate") || !strings.Contains(s, "missing") || strings.Index(s, "missing") > strings.Index(s, "bitwarden")) {
+				t.Fatalf("required failure not first: %s", s)
+			}
 			if lipgloss.Width(s) > width || strings.Contains(s, "\x1b") {
 				t.Fatalf("width %d: %q", width, s)
 			}
