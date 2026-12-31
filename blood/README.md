@@ -9,6 +9,7 @@ See [PARITY-STATUS.md](PARITY-STATUS.md) for implemented scope, known gaps, vali
 
 - Blood compiler 0.0.23 at `~/.blood/bin/blood` (or `BLOOD_BIN`).
 - Go 1.25+ for the differential tools.
+- `strace` for `security.sh`.
 - Python 3 for the parity script; hyperfine for the benchmark.
 - On Linux, `unshare` and `setpriv` (util-linux) and unprivileged user namespaces: the harnesses run in a private mount namespace so they cannot touch a real session.
 

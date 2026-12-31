@@ -12,6 +12,7 @@ BLOOD="${BLOOD_BIN:-$HOME/.blood/bin/blood}"
 if [ ! -x "$BLOOD" ]; then BLOOD="$(command -v blood)"; fi
 GO_BIN="${GO_BIN:-$(command -v go || true)}"
 if [ ! -x "$BLOOD" ] || [ ! -x "$GO_BIN" ]; then echo "FAIL: need blood and go"; exit 1; fi
+if ! command -v strace >/dev/null; then echo "FAIL: need strace"; exit 1; fi
 
 T="$(mktemp -d "${TMPDIR:-/tmp}/omaseal-security.XXXXXX")" || exit 1
 trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
