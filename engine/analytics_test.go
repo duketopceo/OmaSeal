@@ -57,6 +57,40 @@ func TestParseAccessLogs(t *testing.T) {
 	}
 }
 
+func TestParseAccessLogsSeparatesVerification(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "test.log")
+	data := `2026/12/28 09:00:00 access svc/acct caller=cli chain=` + strings.Repeat("a", 64) + `
+2026/12/28 10:00:00 access svc/acct caller=cli op=test chain=` + strings.Repeat("b", 64) + `
+2026/12/28 11:00:00 access svc/acct caller=cli op=test chain=` + strings.Repeat("c", 64) + `
+`
+	if err := os.WriteFile(logPath, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := ParseAccessLogsFromFile(logPath)
+	if err != nil {
+		t.Fatalf("ParseAccessLogsFromFile: %v", err)
+	}
+	stat, ok := stats[statKey("svc", "acct")]
+	if !ok {
+		t.Fatalf("missing stats entry: %+v", stats)
+	}
+	if stat.Count != 1 || stat.VerificationCount != 2 {
+		t.Fatalf("count=%d verifications=%d, want 1 and 2", stat.Count, stat.VerificationCount)
+	}
+	wantLast := time.Date(2026, 12, 28, 9, 0, 0, 0, time.Local)
+	if !stat.LastAccessed.Equal(wantLast) {
+		t.Fatalf("last_accessed=%s, want %s", stat.LastAccessed, wantLast)
+	}
+	report := BuildAnalyticsReport(stats)
+	if report.TotalAccesses != 1 || report.TotalVerifications != 2 {
+		t.Fatalf("report accesses=%d verifications=%d, want 1 and 2", report.TotalAccesses, report.TotalVerifications)
+	}
+	items := EnrichItemsWithStats([]Item{{Service: "svc", Account: "acct"}}, stats)
+	if items[0].AccessCount != 1 || items[0].LastAccessed == nil || !items[0].LastAccessed.Equal(wantLast) {
+		t.Fatalf("enriched item=%+v", items[0])
+	}
+}
+
 func TestSortItemsByUsage(t *testing.T) {
 	now := time.Now()
 	earlier := now.Add(-1 * time.Hour)
@@ -117,9 +151,8 @@ func TestParseAccessLogEdges(t *testing.T) {
 	}
 }
 
-// TestAccessLogExactKeys verifies payload-keyed matching: case variants stay
-// distinct, a service containing "/" still enriches its own item, and a
-// >64KB line does not poison the parse.
+// TestAccessLogExactKeys verifies canonical keys keep case variants and
+// slash-containing names distinct, while legacy raw lines remain readable.
 func TestAccessLogExactKeys(t *testing.T) {
 	tmpDir := t.TempDir()
 	logPath := filepath.Join(tmpDir, "keys.log")
@@ -128,8 +161,10 @@ func TestAccessLogExactKeys(t *testing.T) {
 	data := `2026/09/14 01:00:00 access GitHub/work
 2026/09/14 01:01:00 access github/work
 2026/09/14 01:02:00 access github/work
-2026/09/14 01:03:00 access a/b/c
-2026/09/14 01:04:00 access ` + big + `/x
+2026/09/14 01:03:00 access ` + statKey("a/b", "c") + `
+2026/09/14 01:04:00 access ` + statKey("a", "b/c") + `
+2026/09/14 01:05:00 access a/b/c
+2026/09/14 01:06:00 access ` + statKey(big, "x") + `
 `
 	if err := os.WriteFile(logPath, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
@@ -144,10 +179,11 @@ func TestAccessLogExactKeys(t *testing.T) {
 	if stats[statKey("github", "work")].Count != 2 {
 		t.Fatalf("case-folded merge: %+v", stats)
 	}
-	// Slash-in-service payload: item Service="a/b" Account="c" must match.
-	items := EnrichItemsWithStats([]Item{{Service: "a/b", Account: "c"}}, stats)
-	if items[0].AccessCount != 1 {
-		t.Fatalf("slash-service item not enriched: %+v", items[0])
+	// Slash-in-service and slash-in-account must not collide. The legacy raw
+	// line remains readable as service="a", account="b/c".
+	items := EnrichItemsWithStats([]Item{{Service: "a/b", Account: "c"}, {Service: "a", Account: "b/c"}}, stats)
+	if items[0].AccessCount != 1 || items[1].AccessCount != 2 {
+		t.Fatalf("ambiguous item enrichment: %+v", items)
 	}
 	if stats[statKey(big, "x")].Count != 1 {
 		t.Fatalf("oversized-name stat missing: %d entries", len(stats))

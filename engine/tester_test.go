@@ -190,13 +190,14 @@ func TestTestSecretAuthRejected(t *testing.T) {
 		status   int
 		body     string
 		reason   string
+		verdict  string
 	}{
-		{"openrouter-401", "openrouter", "sk-or-v1-x", 401, `{"error":{"message":"invalid"}}`, reasonAuthRejected},
-		{"github-401", "github", "ghp_x", 401, `{"message":"Bad credentials"}`, reasonAuthRejected},
-		{"groq-401", "groq", "gsk_x", 401, `{"error":{"code":"invalid_api_key","message":"Invalid API Key"}}`, reasonAuthRejected},
-		{"cloudflare-disabled", "cloudflare", "cfk_x", 200, `{"success":false,"result":{"status":"disabled"}}`, reasonDisabled},
-		{"cloudflare-expired", "cloudflare", "cfk_x", 200, `{"success":false,"result":{"status":"expired"}}`, reasonExpired},
-		{"cloudflare-rejected", "cloudflare", "cfk_x", 200, `{"success":false,"errors":[{"code":9109}]}`, reasonAuthRejected},
+		{"openrouter-401", "openrouter", "sk-or-v1-x", 401, `{"error":{"message":"invalid"}}`, reasonAuthRejected, ""},
+		{"github-401", "github", "ghp_x", 401, `{"message":"Bad credentials"}`, reasonAuthRejected, ""},
+		{"groq-401", "groq", "gsk_x", 401, `{"error":{"code":"invalid_api_key","message":"Invalid API Key"}}`, reasonAuthRejected, ""},
+		{"cloudflare-disabled", "cloudflare", "cfk_x", 200, `{"success":false,"result":{"status":"disabled"}}`, reasonDisabled, ""},
+		{"cloudflare-expired", "cloudflare", "cfk_x", 200, `{"success":false,"result":{"status":"expired"}}`, reasonExpired, ""},
+		{"cloudflare-rejected", "cloudflare", "cfk_x", 200, `{"success":false,"errors":[{"code":9109}]}`, reasonProviderError, verdictCouldNotTest},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -213,8 +214,50 @@ func TestTestSecretAuthRejected(t *testing.T) {
 			if err != nil {
 				t.Fatalf("TestSecret: %v", err)
 			}
-			if res.Verdict != verdictInvalid || res.ReasonClass != tc.reason {
-				t.Fatalf("verdict=%q reason=%q want invalid/%s", res.Verdict, res.ReasonClass, tc.reason)
+			wantVerdict := tc.verdict
+			if wantVerdict == "" {
+				wantVerdict = verdictInvalid
+			}
+			if res.Verdict != wantVerdict || res.ReasonClass != tc.reason {
+				t.Fatalf("verdict=%q reason=%q want %s/%s", res.Verdict, res.ReasonClass, wantVerdict, tc.reason)
+			}
+		})
+	}
+}
+
+func TestClassifyResponseSadPaths(t *testing.T) {
+	globalLabels := &ItemLabels{Attrs: map[string]string{"cf_auth": cfAuthGlobal}}
+	tokenLabels := &ItemLabels{Attrs: map[string]string{"cf_auth": cfAuthToken}}
+	rateLimitRemaining := http.Header{"X-Ratelimit-Remaining": []string{"0"}}
+	retryAfter := http.Header{"Retry-After": []string{"5"}}
+	cases := []struct {
+		name        string
+		provider    string
+		labels      *ItemLabels
+		status      int
+		header      http.Header
+		body        string
+		wantVerdict string
+		wantReason  string
+	}{
+		{"github-403-ratelimit-header", "github", nil, 403, rateLimitRemaining, `{}`, verdictCouldNotTest, reasonRateLimited},
+		{"github-403-retry-after", "github", nil, 403, retryAfter, `{}`, verdictCouldNotTest, reasonRateLimited},
+		{"github-403-provider-error", "github", nil, 403, http.Header{}, `{}`, verdictCouldNotTest, reasonProviderError},
+		{"groq-403-geoblock", "groq", nil, 403, http.Header{}, `{}`, verdictCouldNotTest, reasonProviderError},
+		{"cloudflare-token-401", "cloudflare", tokenLabels, 401, http.Header{}, `{}`, verdictInvalid, reasonAuthRejected},
+		{"cloudflare-global-401", "cloudflare", globalLabels, 401, http.Header{}, `{}`, verdictInvalid, reasonAuthRejected},
+		{"cloudflare-malformed-200", "cloudflare", tokenLabels, 200, http.Header{}, `{not-json`, verdictCouldNotTest, reasonProviderError},
+		{"cloudflare-false-no-evidence", "cloudflare", tokenLabels, 200, http.Header{}, `{"success":false}`, verdictCouldNotTest, reasonProviderError},
+		{"cloudflare-unknown-status", "cloudflare", tokenLabels, 200, http.Header{}, `{"success":true,"result":{"status":"pending"}}`, verdictCouldNotTest, reasonProviderError},
+		{"cloudflare-active-without-success", "cloudflare", tokenLabels, 200, http.Header{}, `{"success":false,"result":{"status":"active"}}`, verdictCouldNotTest, reasonProviderError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := providerRegistry[tc.provider]
+			resp := &http.Response{StatusCode: tc.status, Header: tc.header}
+			verdict, reason, _, _ := classifyResponse(v, resp, []byte(tc.body), tc.labels)
+			if verdict != tc.wantVerdict || reason != tc.wantReason {
+				t.Fatalf("got %s/%s, want %s/%s", verdict, reason, tc.wantVerdict, tc.wantReason)
 			}
 		})
 	}
@@ -553,6 +596,98 @@ func TestTestSecretFreshnessCache(t *testing.T) {
 	}
 	if atomic.LoadInt64(hits) != 2 {
 		t.Fatalf("stale verdict did not egress: hits=%d", atomic.LoadInt64(hits))
+	}
+}
+
+func TestTestSecretLockedBeatsCachedVerdict(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	srv, hits, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("svc", "acct", "sk-or-v1-x"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	if res, err := TestSecret("svc", "acct", "cli"); err != nil || res.Verdict != verdictValid {
+		t.Fatalf("prime verdict: %+v %v", res, err)
+	}
+	old := storeGet
+	storeGet = func(_, _ string) (string, error) { return "", errNativeLocked }
+	t.Cleanup(func() { storeGet = old })
+
+	_, err := TestSecret("svc", "acct", "cli")
+	if code := codeFromError(err); code != "locked" {
+		t.Fatalf("locked store returned code=%q err=%v, want locked", code, err)
+	}
+	if atomic.LoadInt64(hits) != 1 {
+		t.Fatalf("locked cache path egressed: hits=%d", atomic.LoadInt64(hits))
+	}
+}
+
+func TestTestSecretCredentialChangeDuringTestIsNotPersisted(t *testing.T) {
+	ms := mockKeyring(t)
+	resetTestPace(t)
+	srv, hits, _ := apiKeyServer(t, 200, `{"data":{}}`)
+	pointProvider(t, "openrouter", srv.URL)
+	if err := ms.set("svc", "acct", "sk-or-v1-old"); err != nil {
+		t.Fatal(err)
+	}
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "openrouter"})
+
+	old := storeGet
+	calls := 0
+	storeGet = func(service, account string) (string, error) {
+		calls++
+		if calls == 1 {
+			return old(service, account)
+		}
+		return "sk-or-v1-new", nil
+	}
+	t.Cleanup(func() { storeGet = old })
+
+	res, err := TestSecret("svc", "acct", "cli")
+	if err != nil {
+		t.Fatalf("TestSecret: %v", err)
+	}
+	if res.Verdict != verdictCouldNotTest || res.ReasonClass != reasonCredentialChanged {
+		t.Fatalf("got %s/%s, want could_not_test/credential_changed", res.Verdict, res.ReasonClass)
+	}
+	if atomic.LoadInt64(hits) != 1 {
+		t.Fatalf("egress hits=%d", atomic.LoadInt64(hits))
+	}
+	if TestResultFor("svc", "acct") != nil {
+		t.Fatal("stale verdict persisted after credential changed mid-test")
+	}
+	if res.CredentialFingerprint != "" {
+		t.Fatal("changed-credential result leaked old fingerprint")
+	}
+}
+
+func TestTestSecretAuditOnlyAfterStoreRead(t *testing.T) {
+	mockKeyring(t)
+	resetTestPace(t)
+	resetLogForTest(t)
+	SetLogOutput()
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	labelItem(t, "svc", "acct", ItemLabels{Type: "api-key", Provider: "unknown"})
+	res, err := TestSecret("svc", "acct", "cli")
+	if err != nil || res.ReasonClass != reasonProviderUnsupported {
+		t.Fatalf("unsupported result=%+v err=%v", res, err)
+	}
+	if logText := readLogText(t); strings.Contains(logText, "access svc/acct") {
+		t.Fatalf("unsupported provider logged a fake access line:\n%s", logText)
+	}
+
+	labelItem(t, "svc", "ghost", ItemLabels{Type: "api-key", Provider: "openrouter"})
+	resetLogForTest(t)
+	SetLogOutput()
+	res, err = TestSecret("svc", "ghost", "cli")
+	if err != nil || res.ReasonClass != reasonItemMissing {
+		t.Fatalf("missing item result=%+v err=%v", res, err)
+	}
+	if logText := readLogText(t); strings.Contains(logText, "access svc/ghost") {
+		t.Fatalf("missing item logged a fake access line:\n%s", logText)
 	}
 }
 

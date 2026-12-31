@@ -65,14 +65,48 @@ Item {
     model.sortMode = model.sortMode === "used" ? "recent" : (model.sortMode === "recent" ? "name" : "used")
   }
 
-  function applyList(raw) {
+  function parseTimestamp(value) {
+    var ms = Date.parse(value || "")
+    return isNaN(ms) ? -1 : ms
+  }
+
+  // A list snapshot represents the store at list-start. If a test result for
+  // an item landed after that instant, keep its fields instead of letting the
+  // older snapshot overwrite the badge. The incoming verdict wins once it is
+  // at least as new as the in-memory one.
+  function shouldKeepTestResult(prev, incoming, snapshotAt) {
+    if (!prev || !prev.last_test_at) return false
+    if (typeof snapshotAt !== "number" || snapshotAt <= 0) return false
+    var prevMs = model.parseTimestamp(prev.last_test_at)
+    if (prevMs < 0 || prevMs < snapshotAt) return false
+    var incomingMs = model.parseTimestamp(incoming.last_test_at)
+    return incomingMs < 0 || incomingMs <= prevMs
+  }
+
+  function copyTestResult(dst, src) {
+    dst.last_test_verdict = src.last_test_verdict
+    dst.last_test_reason = src.last_test_reason
+    dst.last_test_at = src.last_test_at
+    dst.last_test_provider = src.last_test_provider
+    dst.last_test_key_expiry = src.last_test_key_expiry
+    dst.last_test_expires_at = src.last_test_expires_at
+    dst.last_test_stale = src.last_test_stale
+  }
+
+  function applyList(raw, snapshotAt) {
     try {
       var d = JSON.parse(raw)
-      model.allSecrets = d
+      var previous = model.allByKey
       var idx = {}
       for (var i = 0; i < d.length; i++) {
-        idx[model.secretKey(d[i].service || "", d[i].account || "")] = d[i]
+        var key = model.secretKey(d[i].service || "", d[i].account || "")
+        var prev = previous[key]
+        if (prev && model.shouldKeepTestResult(prev, d[i], snapshotAt)) {
+          model.copyTestResult(d[i], prev)
+        }
+        idx[key] = d[i]
       }
+      model.allSecrets = d
       model.allByKey = idx
       model.rebuildModel()
     } catch (e) {

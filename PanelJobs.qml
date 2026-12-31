@@ -29,6 +29,10 @@ Item {
   property var pendingDel: null     // coalesced next delete while delProc is busy
   property bool refreshPending: false
   property bool agentStatusPending: false
+  // Monotonic epoch-ms captured when listProc starts. applyList compares
+  // verdict timestamps against it so a snapshot cannot erase a test result
+  // that landed while the list command was in flight.
+  property var listSnapshotAt: 0
   property string pendingDeleteKey: ""
   property var lastCopied: null     // what clipboardClearTimer is allowed to clear
   // Staged only for the duration of the unlockProc stdin write; cleared
@@ -39,6 +43,7 @@ Item {
   property bool pendingTestAll: false // coalesced re-run while testAllProc is busy
   property var testTarget: null     // service/account of the in-flight test
   property var testAllSummary: null // parsed {"type":"summary"} line from test --all
+  property string testAllProgress: "" // bulk-test progress, never the shared notice slot
   // Spawn-failure sentinels: a Process whose exec fails skips onStarted AND
   // onExited, so `running` falling with no began-flag means the spawn died.
   property bool copyBegan: false
@@ -92,9 +97,12 @@ Item {
     id: listProc
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: jobs.model.applyList(text)
+      onStreamFinished: jobs.model.applyList(text, jobs.listSnapshotAt)
     }
-    onStarted: jobs.listBegan = true
+    onStarted: {
+      jobs.listBegan = true
+      jobs.listSnapshotAt = Date.now()
+    }
     onExited: function(exitCode) {
       jobs.listBegan = true
       if (exitCode !== 0) {
@@ -203,6 +211,7 @@ Item {
     onRunningChanged: {
       if (!testAllProc.running && !jobs.testAllBegan) {
         jobs.testAllSummary = null
+        jobs.testAllProgress = ""
         jobs.noticeSet("Key test failed")
         jobs.runPendingTestAll()
       }
@@ -520,7 +529,7 @@ Item {
 
   function spawnTestAll() {
     jobs.testAllSummary = null
-    jobs.noticeSet("Testing keys…")
+    jobs.testAllProgress = "Testing keys…"
     testAllProc.command = ["omaseal", "test", "--all", "--json"]
     jobs.testAllBegan = false
     testAllProc.running = true
@@ -594,7 +603,7 @@ Item {
       if ((d.service || "") !== "") {
         jobs.model.applyTestResult(d.service, d.account || "", d)
       }
-      jobs.noticeSet("Testing keys… " + (d.n || 0) + "/" + (d.of || 0))
+      jobs.testAllProgress = "Testing keys… " + (d.n || 0) + "/" + (d.of || 0)
     } else if (d.type === "summary") {
       jobs.testAllSummary = d
     }
@@ -615,6 +624,7 @@ Item {
   function finishTestAll(stderrText) {
     var s = jobs.testAllSummary
     jobs.testAllSummary = null
+    jobs.testAllProgress = ""
     if (s === null) {
       jobs.noticeSet("Key test failed")
       return
