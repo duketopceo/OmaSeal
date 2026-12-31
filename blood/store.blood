@@ -914,7 +914,12 @@ fn is_session_file(name: str) -> bool {
 // Symlinks and other users' directories are left alone: this build never
 // reads a session from them.
 fn clear_session_dir(dir: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    if !own_dir(dir.clone()) { return () }
+    // lstat, not open: a directory of ours that cannot be opened must be
+    // reported below, not mistaken for someone else's.
+    let st: std.sys.CStat = std.sys.CStat { words: [0i64; 18] }
+    if std.os.lstat_code(dir.clone(), mut st) != 0i32 { return () }
+    if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { return () }
+    if std.sys.stat_uid(st) != current_uid()? { return () }
     let entries: Vec<std.sys.DirEntry> = try {
         std.sys.Fs.list(dir)?
     } catch {
@@ -928,8 +933,18 @@ fn clear_session_dir(dir: str) needs { std.sys.Fs, std.os.Libc } fails { Error }
 
 fn clear_session_files() needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Error } {
     let dirs: Vec<str> = session_dirs()?
+    // Every location is tried; the first failure is reported afterwards.
+    let first: Option<Error> = .None
     for i: u64 in 0u64..dirs.len() {
-        clear_session_dir(dirs[i].clone())?
+        try {
+            clear_session_dir(dirs[i].clone())?
+        } catch {
+            e => if first.is_none() { first = .Some(e) },
+        }
+    }
+    match first {
+        .Some(e) => fail e,
+        .None => {},
     }
 }
 
@@ -1072,7 +1087,11 @@ pub fn lock_session() needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Err
         // Removing is always safe: do it even when the directory or its lock
         // is unusable, then report why the lock could not be trusted.
         e => {
-            clear_session_files()?
+            try {
+                clear_session_files()?
+            } catch {
+                _ => {},
+            }
             fail e
         },
     }

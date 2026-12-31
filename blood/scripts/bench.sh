@@ -22,6 +22,8 @@ WARMUP="${WARMUP:-2}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/omaseal-bench.XXXXXX")"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
+# `agent lock` also clears old locations under TMPDIR: keep it in the sandbox.
+export TMPDIR="$TMP/tmp"; mkdir -p "$TMPDIR"
 
 REAL_HOME="${HOME}"
 export GOMODCACHE="${GOMODCACHE:-$REAL_HOME/go/pkg/mod}"

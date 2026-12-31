@@ -1,14 +1,18 @@
 # Sourced by the harnesses. The Blood session directory is fixed per user
 # (/run/user/<uid> or /dev/shm), so on Linux they re-run inside a private mount
-# namespace with empty /run/user, /dev/shm and /tmp. Nothing they do can reach a
-# real session.
+# namespace with empty /run/user, /dev/shm and /tmp, whatever TMPDIR is. Nothing
+# they do can reach a real session.
 if [ "$(uname -s)" = Linux ]; then
+  case "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/" in
+    /tmp/*) echo "FAIL: /tmp is hidden from the harnesses; move the checkout out of it"; exit 1 ;;
+  esac
   if [ "${OMASEAL_ISOLATED:-}" != 1 ]; then
     exec unshare --map-current-user --keep-caps -m env OMASEAL_ISOLATED=1 bash -c '
       set -e
       if [ -d /run/user ]; then mount -t tmpfs tmpfs /run/user; else mount -t tmpfs tmpfs /run; mkdir /run/user; fi
       mount -t tmpfs tmpfs /dev/shm
-      case "${TMPDIR:-/tmp}" in /tmp|/tmp/*) mount -t tmpfs tmpfs /tmp; unset TMPDIR ;; esac
+      mount -t tmpfs tmpfs /tmp
+      case "${TMPDIR:-}" in /tmp|/tmp/*|/dev/shm|/dev/shm/*|/run/*) unset TMPDIR ;; esac
       mkdir -m 700 "/run/user/$(id -u)"
       : > /run/user/.omaseal-isolated
       # Drop the mount capabilities again: they would override file modes and

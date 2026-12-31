@@ -18,6 +18,8 @@ if [ ! -x "$GO_BIN" ]; then echo "FAIL: go toolchain not found"; exit 1; fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/omaseal-parity.XXXXXX")"
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
+# `agent lock` also clears old locations under TMPDIR: keep it in the sandbox.
+export TMPDIR="$TMP/tmp"; mkdir -p "$TMPDIR"
 
 REAL_HOME="${HOME}"
 PASS='ephemeral-parity-passphrase'

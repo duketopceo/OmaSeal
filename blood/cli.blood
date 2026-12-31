@@ -343,7 +343,10 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs,
             }
             return 0u8
         }
-        if sub == "add" || sub == "rm" || sub == "remove" {
+        if sub == "rm" || sub == "remove" {
+            fail err("recipients ${sub} is not supported: omaseal-blood cannot re-encrypt existing secrets. Entries already listed are still encrypted to; remove them with the Go `omaseal recipients rm`")
+        }
+        if sub == "add" {
             fail err("recipients ${sub} is not supported: omaseal-blood cannot re-encrypt existing secrets, so removing a key would not revoke it, and it has no presence check for adding one. Use the Go omaseal CLI")
         }
         fail err("unknown recipients command; want local|list")

@@ -50,11 +50,14 @@ What this does not cover:
 - Setting the clock back to a time between unlock and expiry revives a session file that is still there.
 - A process whose view of `/run/user` or `/dev/shm` differs (a container or private mount) cannot lock sessions it cannot see.
 - tmpfs can be swapped out.
+- `RLIMIT_CORE` 0 is advisory for piped core handlers. A crash can still record the process environment, including `OMASEAL_PASSPHRASE`, in the journal even when no core is stored; `--passphrase-stdin` keeps the passphrase out of the environment.
+- `agent lock` waits without limit while another process holds `session.lock` (for example an unlock suspended with Ctrl-Z), and the old session stays readable meanwhile.
+- Where `/run/user/<uid>` does not exist, another user can create the `/dev/shm` directory first. Unlock then fails; the directory is not used.
 - Core dumps are disabled (`RLIMIT_CORE` 0), but keys and passphrases are not wiped from memory and the process can still be inspected by a debugger running as the same user.
 
 ## Recipients
 
-`recipients local` and `recipients list` work. `recipients add` and `recipients rm` are **not supported**: this CLI cannot re-encrypt existing secrets, so removing a key would not revoke its access, and it has no presence check, so any process able to run it could add its own key. Use the Go CLI. Secrets written by this CLI are encrypted to the recipients already listed. If a machine was removed with an earlier build, rotate the secrets it had.
+`recipients local` and `recipients list` work. `recipients add` and `recipients rm` are **not supported**: this CLI cannot re-encrypt existing secrets, so removing a key would not revoke its access, and it has no presence check, so any process able to run it could add its own key. Use the Go CLI. Secrets written by this CLI are encrypted to the recipients already listed. If a machine was removed with an earlier build, rotate the secrets it had. An earlier build could also store a recipient in uppercase, which Go cannot load, so its `recipients rm` fails too: edit that entry in `recipients.json` to lowercase by hand first.
 
 The store refuses to guess about damaged input: a `store.json` that is not an object or repeats a key, a missing `identity.age` next to existing data, and an unreadable or malformed `config.json` (treated as a replica) all stop writes.
 

@@ -176,6 +176,28 @@ mkdir -p "$T/notmine"; : > "$T/notmine/session-start"; ln -s "$T/notmine" "$XDG_
 check "lock does not delete through a symlink" test -e "$T/notmine/session-start"
 rm "$XDG_RUNTIME_DIR/omaseal-blood"
 
+echo "== old locations that cannot be cleared =="
+locked_dir="/tmp/omaseal-blood-$ME"; later="$HOME/.run/omaseal-blood"
+for bad in 500 000; do
+  mkdir -p -m 700 "$locked_dir" "$later"
+  : > "$locked_dir/session-start"; : > "$later/session-start"
+  chmod "$bad" "$locked_dir"
+  refused "lock reports an old directory with mode $bad" io_error "$B" agent lock
+  check "lock goes on past a directory with mode $bad" test ! -e "$later/session-start"
+  chmod 700 "$locked_dir"; rm -rf "$locked_dir" "$later"
+done
+
+echo "== harness isolation =="
+# This /tmp is already the throwaway one, so the decoy is too. A harness started
+# from here with TMPDIR elsewhere must not be able to see it.
+mkdir -p -m 700 "/tmp/omaseal-blood-$ME"; : > "/tmp/omaseal-blood-$ME/native-session.json"
+PROBE="$(mktemp -d "$ROOT/blood/.tmpdir-check.XXXXXX")"
+printf '. "%s"\ntest ! -e "/tmp/omaseal-blood-%s/native-session.json"\n' \
+  "$ROOT/blood/scripts/isolate.sh" "$ME" > "$PROBE/probe.sh"
+check "/tmp is hidden when TMPDIR is elsewhere" env -u OMASEAL_ISOLATED "TMPDIR=$PROBE" bash "$PROBE/probe.sh"
+check "the decoy survives" test -e "/tmp/omaseal-blood-$ME/native-session.json"
+rm -rf "$PROBE" "/tmp/omaseal-blood-$ME"
+
 echo "== memory-backed storage and clock =="
 unlock; mkdir "$T/saved"; cp -p "$RUN/native-session.json" "$RUN/session-start" "$T/saved/"
 "$B" agent lock >/dev/null
@@ -331,6 +353,7 @@ check "recipients add writes nothing" test ! -e "$N/recipients.json"
 printf '{"recipients":[{"name":"other","pubkey":"%s"}]}' "$extra" > "$N/recipients.json"
 cp "$N/recipients.json" "$T/recips"
 refused "recipients rm is unsupported" 'not supported' "$B" recipients rm other
+refused "rm says listed entries stay in effect" 'still encrypted to; remove them with the Go' "$B" recipients rm other
 check "recipients rm writes nothing" cmp -s "$N/recipients.json" "$T/recips"
 returns "recipients list still works" other "$B" recipients list
 returns "recipients local still works" age1 "$B" recipients local
