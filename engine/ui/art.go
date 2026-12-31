@@ -36,7 +36,7 @@ func ArtWidth() int {
 
 // WordmarkSealColumn is the terminal cell where "Seal" starts in wordmark.
 // Interactive surfaces color "Oma" and "Seal" separately to match the logo.
-const WordmarkSealColumn = 32
+const WordmarkSealColumn = 28
 
 // sealMark is the larger keyhole emblem used beside the wordmark in a hero
 // header. It scales the compact mark from banner.go to the wordmark height.

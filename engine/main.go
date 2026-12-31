@@ -89,6 +89,10 @@ func main() {
 		invokedVerb = os.Args[1]
 	}
 	root := newRootCmd()
+	// Fang installs its own help renderer at execution time.
+	if len(os.Args) == 2 && wantsHelp(os.Args[1:]) {
+		ui.Banner(root.OutOrStdout(), version, target())
+	}
 	err := fang.Execute(context.Background(), root,
 		fang.WithVersion(version), fang.WithCommit(commit))
 	if err != nil {

@@ -68,8 +68,12 @@ func showWorkday(out io.Writer, p AgentPolicy, herdr bool) {
 	now := agentNow().Local()
 	capWindow := p.maxUnlockWindow()
 	end := now.Add(min(p.sessionWindow(), capWindow))
-	fmt.Fprintln(out)
-	ui.Heading(out, "OmaSeal   /   Unlock settings")
+	if ui.Fancy(out) {
+		ui.Section(out, "▟█▙  OmaSeal / Unlock settings", ui.Width(out))
+	} else {
+		fmt.Fprintln(out)
+		ui.Heading(out, "OmaSeal   /   Unlock settings")
+	}
 	fmt.Fprintf(out, "  Access     %s · %s\n  Duration   %s\n  Hard stop  %dh\n  Requests   %s\n",
 		p.Mode, store, workdayDuration(p), int(capWindow/time.Hour), workdayRoute(p.PromptRoute))
 	if p.Mode == "ask" {
@@ -81,16 +85,29 @@ func showWorkday(out io.Writer, p AgentPolicy, herdr bool) {
 	} else {
 		fmt.Fprintln(out, "  Agent prompts require ask mode.")
 	}
-	fmt.Fprintln(out, "\n  [1] 30m    [2] 4h    [3] 8h")
+	if ui.Fancy(out) {
+		ui.Section(out, "Duration", ui.Width(out))
+	} else {
+		fmt.Fprintln(out)
+	}
+	fmt.Fprintln(out, "  [1] 30m    [2] 4h    [3] 8h")
 	fmt.Fprintln(out, ui.Accent(out, "  [4] Workday · 16h fixed"))
 	fmt.Fprintln(out, "  [C] Custom fixed or idle")
-	fmt.Fprintln(out, "\n  [M] Manual    [D] Desktop")
+	if ui.Fancy(out) {
+		ui.Section(out, "Prompt route", ui.Width(out))
+	} else {
+		fmt.Fprintln(out)
+	}
+	fmt.Fprintln(out, "  [M] Manual    [D] Desktop")
 	if herdr {
 		fmt.Fprintln(out, "  [H] Desktop + paired Herdr")
 	} else {
 		fmt.Fprintln(out, "  No trusted Herdr install found.")
 	}
-	fmt.Fprintln(out, "  [S] Save      [Q] Cancel")
+	if ui.Fancy(out) {
+		fmt.Fprintln(out)
+	}
+	fmt.Fprintln(out, ui.Accent(out, "  [S] Save      [Q] Cancel"))
 	fmt.Fprint(out, "> ")
 }
 

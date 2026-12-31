@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,6 +109,9 @@ func toPingChecks(results []checkResult) ([]pingCheck, bool) {
 }
 
 func printDoctorResults(results []checkResult) bool {
+	if ui.Fancy(os.Stderr) {
+		return doctorPanel(os.Stderr, results, ui.Width(os.Stderr))
+	}
 	ok := true
 	for _, r := range results {
 		mark := "ok"
@@ -119,15 +123,6 @@ func printDoctorResults(results []checkResult) bool {
 				ok = false
 			}
 		}
-		if ui.Fancy(os.Stderr) {
-			fmt.Fprintf(os.Stderr, "%s %s\n", ui.Mark(os.Stderr, mark), r.name)
-			if r.message != "" {
-				for _, line := range strings.Split(r.message, "\n") {
-					fmt.Fprintf(os.Stderr, "  %s\n", ui.Dim(os.Stderr, line))
-				}
-			}
-			continue
-		}
 		fmt.Fprintf(os.Stderr, "%-18s %s\n", mark, r.name)
 		if r.message != "" {
 			for _, line := range strings.Split(r.message, "\n") {
@@ -136,6 +131,71 @@ func printDoctorResults(results []checkResult) bool {
 		}
 	}
 	return ok
+}
+
+func doctorPanel(w io.Writer, results []checkResult, cols int) bool {
+	groups := [5][]checkResult{}
+	passed := 0
+	for _, r := range results {
+		group := 4
+		switch {
+		case !r.ok && !r.optional:
+			group = 0
+		case !r.ok:
+			group = 1
+		default:
+			passed++
+			switch r.name {
+			case "backend", "presence-gate", "gui-prompt", "keyring-encryption", "log-chain", "file-perms", "backup", "api-key health", "fprintd":
+				group = 2
+			case "agent-fit", "secret-service", "1password (op)", "bitwarden (bw)", "jev":
+				group = 3
+			}
+		}
+		groups[group] = append(groups[group], r)
+	}
+	summary := fmt.Sprintf("%d passed   %d optional   %d failed", passed, len(groups[1]), len(groups[0]))
+	ui.Section(w, "Diagnostics", cols)
+	fmt.Fprintln(w, ui.Wrap(summary, cols, 2))
+	var notes []string
+	for i, title := range []string{"Required failures", "Optional warnings", "Security", "Integrations", "System"} {
+		if len(groups[i]) == 0 {
+			continue
+		}
+		ui.Section(w, title, cols)
+		for _, r := range groups[i] {
+			verdict := "ok"
+			if i == 0 {
+				verdict = "fail"
+			} else if i == 1 {
+				verdict = "warn"
+			}
+			lines := strings.Split(r.message, "\n")
+			fmt.Fprintf(w, "  %s  %s", ui.VerdictGlyph(w, verdict), r.name)
+			if cols >= 60 && len(r.name) <= 18 {
+				msg := ui.Wrap(lines[0], cols, 25)
+				fmt.Fprintln(w, strings.Repeat(" ", 20-len(r.name))+ui.Dim(w, strings.TrimPrefix(msg, strings.Repeat(" ", 25))))
+			} else {
+				fmt.Fprintln(w)
+				if lines[0] != "" {
+					fmt.Fprintln(w, ui.Dim(w, ui.Wrap(lines[0], cols, 5)))
+				}
+			}
+			if len(lines) > 1 {
+				detail := ui.Wrap(strings.Join(lines[1:], "\n"), cols, 5)
+				if r.ok || r.optional {
+					notes = append(notes, "  "+r.name+"\n"+detail)
+				} else {
+					fmt.Fprintln(w, detail)
+				}
+			}
+		}
+	}
+	if len(notes) > 0 {
+		ui.Section(w, "Details", cols)
+		fmt.Fprintln(w, ui.Dim(w, strings.Join(notes, "\n")))
+	}
+	return len(groups[0]) == 0
 }
 
 func runDoctor() {
