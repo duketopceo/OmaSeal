@@ -1,9 +1,24 @@
 package ui
 
 import (
+	"io"
 	"strings"
 	"testing"
+
+	"charm.land/lipgloss/v2"
 )
+
+func TestResponsiveBanner(t *testing.T) {
+	for _, width := range []int{26, 40, 56, 64, 100} {
+		s := bannerText(io.Discard, width, "v0.7.3-11-g296926f", "linux/arm64")
+		if lipgloss.Width(s) > width || !strings.Contains(s, "OmaSeal") || !strings.Contains(s, "linux/arm64") || strings.Contains(s, "\x1b") {
+			t.Fatalf("%d: %q", width, s)
+		}
+		if strings.Contains(s, "██╔") != (width >= ArtWidth()+4) {
+			t.Fatal("wrong art size")
+		}
+	}
+}
 
 func TestArtLinesAreStableAndCopied(t *testing.T) {
 	lines := ArtLines()

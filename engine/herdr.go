@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"time"
+
+	"github.com/duketopceo/OmaSeal/engine/ui"
 )
 
 var (
@@ -82,6 +84,9 @@ func runHerdr(ctx context.Context, args []string, w io.Writer) error {
 	action := "status"
 	if len(args) == 1 {
 		action = args[0]
+	}
+	if ui.Fancy(w) && (action == "test" || action == "status" || action == "watch") {
+		ui.Section(w, "▟█▙  Herdr / "+action, ui.Width(w))
 	}
 	switch action {
 	case "test":

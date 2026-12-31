@@ -782,6 +782,10 @@ func UnlockAgent(passphraseStdin bool) error {
 }
 
 func printAgentUnlocked(expiry time.Time) {
+	if ui.Fancy(os.Stdout) {
+		fmt.Fprintf(os.Stdout, "  %s  %s  %s (%d minutes)\n", ui.Mark(os.Stdout, "ok"), ui.Accent(os.Stdout, "Agent access unlocked until"), expiry.Format(time.RFC3339), int(expiry.Sub(agentNow()).Round(time.Minute)/time.Minute))
+		return
+	}
 	fmt.Printf("Agent access unlocked until %s (%d minutes).\n", expiry.Format(time.RFC3339), int(expiry.Sub(agentNow()).Round(time.Minute)/time.Minute))
 }
 
@@ -802,23 +806,36 @@ func PrintAgentStatus() {
 		fmt.Fprintf(os.Stderr, "error: cannot load agent policy: %v\n", err)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "agent mode:       %s\n", p.Mode)
-	fmt.Fprintf(os.Stderr, "session minutes:  %d\n", p.SessionMinutes)
-	fmt.Fprintf(os.Stderr, "window:           %s\nprompts:          %s\n", windowSummary(p), promptRoute(p))
+	out := os.Stderr
+	fancy := ui.Fancy(out)
+	if fancy {
+		ui.Section(out, "▟█▙  OmaSeal / Agent access", ui.Width(out))
+	}
+	field := func(name, value string) {
+		if !fancy {
+			fmt.Fprintf(out, "%-18s%s\n", name+":", value)
+			return
+		}
+		fmt.Fprintf(out, "  %s  %s\n", ui.Dim(out, fmt.Sprintf("%-16s", name)), strings.TrimPrefix(ui.Wrap(value, ui.Width(out), 20), strings.Repeat(" ", 20)))
+	}
+	field("agent mode", p.Mode)
+	field("session minutes", strconv.Itoa(p.SessionMinutes))
+	field("window", windowSummary(p))
+	field("prompts", promptRoute(p))
 	keepAlive := "off"
 	if p.KeepAlive {
 		keepAlive = "on"
 	}
-	fmt.Fprintf(os.Stderr, "keep-alive:       %s\n", keepAlive)
+	field("keep-alive", keepAlive)
 	if p.PrimaryAgent != "" {
-		fmt.Fprintf(os.Stderr, "primary agent:    %s\n", p.PrimaryAgent)
+		field("primary agent", p.PrimaryAgent)
 	}
 	if len(p.Agents) > 0 {
-		fmt.Fprintf(os.Stderr, "default agents:   %s\n", strings.Join(p.Agents, ", "))
+		field("default agents", strings.Join(p.Agents, ", "))
 	}
 	if p.Mode == "ask" {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		fmt.Fprintf(os.Stderr, "presence gate:    %s\n", presenceMechanism(ctx, p, fprintdUsableFunc(ctx)))
+		field("presence gate", presenceMechanism(ctx, p, fprintdUsableFunc(ctx)))
 		cancel()
 		if p.AllowUngated {
 			fmt.Fprintln(os.Stderr, "allow_ungated:    on (deliberate — unlock proceeds without confirmation when no mechanism is available)")
@@ -826,9 +843,9 @@ func PrintAgentStatus() {
 	}
 	expiry, ok := readSessionExpiry()
 	if ok && time.Now().UTC().Before(expiry) {
-		fmt.Fprintf(os.Stderr, "session:          active until %s\n", expiry.Format(time.RFC3339))
+		field("session", "active until "+expiry.Format(time.RFC3339))
 	} else {
-		fmt.Fprintln(os.Stderr, "session:          none")
+		field("session", "none")
 	}
 }
 

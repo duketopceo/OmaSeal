@@ -451,7 +451,7 @@ func (m tuiModel) apply(st lipgloss.Style, s string) string {
 }
 
 func (m tuiModel) headerLines(width int) []string {
-	plain := "OmaSeal · keys for your agents, kept in your keyring"
+	plain := "OmaSeal"
 	ver := fmt.Sprintf("%s · %s", version, target())
 	if m.height < 14 {
 		return []string{m.apply(tuiAccentStyle, truncatePlain(plain+"  "+ver, width))}
@@ -474,8 +474,7 @@ func (m tuiModel) headerLines(width int) []string {
 			lines = append(lines, truncatePlain(line, width))
 		}
 		indent := strings.Repeat(" ", ui.SealMarkWidth()+3)
-		lines = append(lines, m.apply(tuiDimStyle, truncatePlain(indent+"OmaSeal · keys for your agents, kept in your keyring", width)))
-		lines = append(lines, m.apply(tuiDimStyle, truncatePlain(indent+ver, width)))
+		lines = append(lines, m.apply(tuiDimStyle, truncatePlain(indent+"OmaSeal  /  "+ver, width)))
 		return lines
 	}
 	if width >= 40 && m.height >= 18 {
@@ -484,7 +483,7 @@ func (m tuiModel) headerLines(width int) []string {
 		if rightWidth >= 12 {
 			right := []string{
 				"OmaSeal",
-				"keys for your agents, kept in your keyring",
+				"",
 				ver,
 				"",
 				"",

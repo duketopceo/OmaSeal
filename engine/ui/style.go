@@ -107,6 +107,11 @@ func Mark(w io.Writer, verdict string) string {
 	if !Fancy(w) {
 		return verdict
 	}
+	return VerdictGlyph(w, verdict)
+}
+
+// VerdictGlyph is for layouts already selected for terminal display.
+func VerdictGlyph(w io.Writer, verdict string) string {
 	switch verdict {
 	case "ok":
 		return paint(w, okSt, GlyphOK)
