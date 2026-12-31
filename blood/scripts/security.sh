@@ -262,7 +262,7 @@ check "status prints no key material" bash -c '! grep -q "AGE-SECRET\|MARK" <<<"
 # Plaintext secrets and the passphrase appear in no file anywhere.
 leaks="$(grep -rlaI 'MARK\(ONE\|TWO\|PASS\)' "$T" 2>/dev/null | grep -v '/omaseal-go$')"
 check "no plaintext on disk ($leaks)" test -z "$leaks"
-keys="$(grep -rla 'AGE-SECRET-KEY-1' "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$TMPDIR" 2>/dev/null)"
+keys="$(grep -rla 'AGE-SECRET-KEY-' "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$HOME" "$TMPDIR" 2>/dev/null)"
 check "no secret key outside the runtime dir ($keys)" test -z "$keys"
 check "no temporary files left" test -z "$(find "$N" "$RUN" "$TMPDIR" -name '*tmp*' -type f)"
 if [ -w /dev/full ]; then
