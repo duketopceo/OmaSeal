@@ -1,6 +1,6 @@
 # Maintainer: Luke Kimball <kimballluke@gmail.com>
 pkgname=omaseal
-pkgver=0.7.3
+pkgver=0.7.4
 pkgrel=1
 pkgdesc="First-party Omarchy keyring manager"
 arch=('x86_64' 'aarch64')
@@ -18,7 +18,7 @@ source=("${pkgname}-${pkgver}.tar.gz::https://github.com/duketopceo/OmaSeal/arch
 # merge the CI bump PR) after each release — it updates this sum, pkgrel,
 # install.sh's pins, and both .SRCINFO files together. updpkgsums alone leaves
 # a half-bump. Do not publish this PKGBUILD with 'SKIP'.
-sha256sums=('ef27ff6a1358beea015fe4606a1d49f6c913876de0a89b13c0cbe6c4280bff11')
+sha256sums=('1ee15cecd767284335dc2ed982e1ad8a66599dcac767707b5a0e2e672a5d9f0d')
 install=${pkgname}.install
 
 build() {
