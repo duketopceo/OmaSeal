@@ -33,6 +33,8 @@ const (
 	updateMaxArchiveFiles  = 4096
 )
 
+var errUnpinnedRelease = errors.New("release has no pinned commit; refusing unverified update")
+
 // updateOptions is the parsed `omaseal update` flag set.
 type updateOptions struct {
 	expectedHash string
@@ -375,7 +377,7 @@ func (u *updater) prepare(ctx context.Context, tag string) (releasePlan, error) 
 // tag independently and check the most recent main push run for that SHA.
 func (u *updater) verifyReleaseCI(ctx context.Context, tag, sha string) error {
 	if b, e := hex.DecodeString(sha); e != nil || len(b) != 20 {
-		return errors.New("release has no pinned commit; refusing unverified update")
+		return errUnpinnedRelease
 	}
 	base := strings.TrimRight(u.apiBase, "/") + "/repos/" + updateRepo
 	body, err := u.fetchBytes(ctx, base+"/commits/"+url.PathEscape(tag), updateMaxMetadataBytes)

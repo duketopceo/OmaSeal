@@ -110,7 +110,7 @@ func toPingChecks(results []checkResult) ([]pingCheck, bool) {
 
 func printDoctorResults(results []checkResult) bool {
 	if ui.Fancy(os.Stderr) {
-		return doctorPanel(os.Stderr, results, ui.Width(os.Stderr))
+		return doctorPanel(os.Stderr, results, ui.Width(os.Stderr), nil)
 	}
 	ok := true
 	for _, r := range results {
@@ -133,7 +133,16 @@ func printDoctorResults(results []checkResult) bool {
 	return ok
 }
 
-func doctorPanel(w io.Writer, results []checkResult, cols int) bool {
+func doctorPanel(w io.Writer, results []checkResult, cols int, pause func(time.Duration)) bool {
+	// Bound the presentation delay even when a check emits many hints.
+	remaining := 1600 * time.Millisecond
+	step := func(delay time.Duration) {
+		if pause != nil && remaining > 0 {
+			d := min(delay, remaining)
+			pause(d)
+			remaining -= d
+		}
+	}
 	groups := [5][]checkResult{}
 	passed := 0
 	for _, r := range results {
@@ -163,7 +172,12 @@ func doctorPanel(w io.Writer, results []checkResult, cols int) bool {
 			continue
 		}
 		ui.Section(w, title, cols)
-		for _, r := range groups[i] {
+		for j, r := range groups[i] {
+			if j == 0 {
+				step(100 * time.Millisecond)
+			} else {
+				step(65 * time.Millisecond)
+			}
 			verdict := "ok"
 			if i == 0 {
 				verdict = "fail"
@@ -193,7 +207,12 @@ func doctorPanel(w io.Writer, results []checkResult, cols int) bool {
 	}
 	if len(notes) > 0 {
 		ui.Section(w, "Details", cols)
-		fmt.Fprintln(w, ui.Dim(w, strings.Join(notes, "\n")))
+		for _, note := range notes {
+			for line := range strings.SplitSeq(note, "\n") {
+				step(40 * time.Millisecond)
+				fmt.Fprintln(w, ui.Dim(w, line))
+			}
+		}
 	}
 	return len(groups[0]) == 0
 }
@@ -201,7 +220,12 @@ func doctorPanel(w io.Writer, results []checkResult, cols int) bool {
 func runDoctor() {
 	ui.Banner(os.Stderr, version, target())
 	results := doctorChecks()
-	ok := printDoctorResults(results)
+	var ok bool
+	if ui.Fancy(os.Stderr) && ui.IsTTY(os.Stdout) && ui.IsTTY(os.Stdin) && os.Getenv("CI") == "" {
+		ok = doctorPanel(os.Stderr, results, ui.Width(os.Stderr), time.Sleep)
+	} else {
+		ok = printDoctorResults(results)
+	}
 	if !ok {
 		if ui.Fancy(os.Stderr) {
 			fmt.Fprintln(os.Stderr)
