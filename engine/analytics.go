@@ -512,7 +512,11 @@ func listWithUsage(service, sortMode string) ([]Item, error) {
 // the access log failed to parse and every usage field is a zero value —
 // callers that lint on usage must not report staleness they can't see.
 func listWithUsageStatus(service, sortMode string) ([]Item, bool, error) {
-	items, err := List(service)
+	return enrichListing(List, service, sortMode)
+}
+
+func enrichListing(list func(string) ([]Item, error), service, sortMode string) ([]Item, bool, error) {
+	items, err := list(service)
 	if err != nil {
 		return nil, false, err
 	}

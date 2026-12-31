@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"filippo.io/age"
@@ -371,6 +370,11 @@ func (s *nativeStore) List(service string) ([]Item, error) {
 	if err := s.ensureInit(); err != nil {
 		return nil, err
 	}
+	return s.listMetadata(service)
+}
+
+// A full-screen reader owns the terminal and must not start first-use setup.
+func (s *nativeStore) listMetadata(service string) ([]Item, error) {
 	d, err := s.read()
 	if err != nil {
 		return nil, err
@@ -849,10 +853,10 @@ func (s *nativeStore) initFresh() error {
 		return keyringError(err)
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lf, lockExclusive); err != nil {
 		return keyringError(err)
 	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lf)
 
 	// Re-check inside the lock — a racing process may have completed init
 	// while we waited; adopt its identity, never overwrite. A torn pair
@@ -935,10 +939,10 @@ func (s *nativeStore) updateErr(fn func(*nativeDoc) error) error {
 		return keyringError(err)
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lf, lockExclusive); err != nil {
 		return keyringError(err)
 	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lf)
 
 	d, err := s.read()
 	if err != nil {

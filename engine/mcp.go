@@ -450,7 +450,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 	r := mcpToolCallResponse{Content: []map[string]any{}}
 
 	op := toolOperation(req.Name)
-	if op != "" {
+	if op != "" && op != "get" && op != "resolve" {
 		if err := CheckAgentOperation(op); err != nil {
 			return toolErrorResp(req, err)
 		}
@@ -469,7 +469,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		if err := checkManifestPolicy(service, account); err != nil {
+		if err := checkPromptedRead(op, service, account); err != nil {
 			return toolErrorResp(req, err)
 		}
 		v, err := storeGet(service, account)
@@ -494,7 +494,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		if err := checkManifestPolicy(service, account); err != nil {
+		if err := checkPromptedRead(op, service, account); err != nil {
 			return toolErrorResp(req, err)
 		}
 		v, err := Resolve(context.Background(), service, account, true, false)

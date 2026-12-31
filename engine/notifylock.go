@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -72,14 +71,7 @@ var notifyRunFunc = func(ctx context.Context, cmd string) error {
 		"HOME=" + os.Getenv("HOME"),
 		notifyInflightEnv + "=1",
 	}
-	// Kill the whole group on timeout — the default CommandContext kill
-	// reaches only the shell, and grandchildren (backgrounded jobs,
-	// pipelines) would outlive the bound.
-	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	c.Cancel = func() error {
-		return syscall.Kill(-c.Process.Pid, syscall.SIGKILL)
-	}
-	return c.Run()
+	return runNotifyGroup(c)
 }
 
 // maybeNotifyLocked fires the configured notify command for locked-class
@@ -87,7 +79,7 @@ var notifyRunFunc = func(ctx context.Context, cmd string) error {
 // inherits the ping automatically. Fast path: non-locked codes return
 // before config is even loaded.
 func maybeNotifyLocked(code string) {
-	if code != "locked" && code != "agent_locked" {
+	if code != "locked" && code != "agent_locked" && code != "agent_unauthorized" {
 		return
 	}
 	if os.Getenv(notifyInflightEnv) != "" {

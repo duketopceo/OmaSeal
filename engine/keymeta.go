@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 // Item metadata sidecars: labels.json and tests.json live beside flags.json
@@ -121,10 +120,10 @@ func updateLockedMap[T any](filePath func() (string, error), strict bool, lockLa
 		return err
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lf, lockExclusive); err != nil {
 		return fmt.Errorf("locking %s: %w", lockLabel, err)
 	}
-	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	defer func() { _ = unlockFile(lf) }()
 	m, err := loadMapFile[T](path, strict, !strict)
 	if err != nil {
 		return err

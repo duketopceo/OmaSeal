@@ -116,7 +116,7 @@ func handleBackupExport(args []string) {
 		out = defaultBackupPath()
 	}
 	if len(recipients) == 0 {
-		printError("exporting backup: ", fmt.Errorf("no backup recipient — set one: omaseal backup set-recipient age1..."))
+		printError("exporting backup: ", fmt.Errorf("no backup recipient: run omaseal backup set-recipient <age1...>"))
 		os.Exit(1)
 	}
 	members, err := backupFiles()

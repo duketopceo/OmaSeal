@@ -138,8 +138,13 @@ var cliSpecs = []cmdSpec{
 		example: "  omaseal agent mode ask 30\n  omaseal agent mode lock",
 		flags:   []string{"ungated|with ask: skip presence when no mechanism exists (deliberate opt-out)"},
 		legacy:  []string{"agent", "mode"}},
+	{path: "unlock", aliases: []string{"agentunlock"}, hidden: true, short: "Unlock the shared agent session", flags: []string{"passphrase-stdin|native backend: read the store passphrase from stdin", "terminal|use a private, interactive terminal instead of the desktop"}, legacy: []string{"agent", "unlock"}},
+	{path: "lock", hidden: true, short: "Revoke agent access and cancel pending requests", legacy: []string{"agent", "lock"}},
+	{path: "status", hidden: true, short: "Show session and prompt settings", flags: []string{"json|machine-readable output"}, legacy: []string{"agent", "status"}},
+	{path: "settings", hidden: true, short: "Choose session duration and unlock prompts", legacy: []string{"settings"}},
+	{path: "requests", hidden: true, short: "Show a pending desktop unlock request", legacy: []string{"requests"}},
 	{path: "agent unlock", short: "Unlock an agent session (ask mode)",
-		flags:  []string{"passphrase-stdin|native backend: read the store passphrase from stdin"},
+		flags:  []string{"passphrase-stdin|native backend: read the store passphrase from stdin", "terminal|use a private, interactive terminal instead of the desktop"},
 		legacy: []string{"agent", "unlock"}},
 	{path: "agent lock", short: "Revoke the agent session", legacy: []string{"agent", "lock"}},
 	{path: "agent watch", short: "Watch OS lock/sleep events and relock sessions",
@@ -194,12 +199,12 @@ var cliSpecs = []cmdSpec{
 		flags: []string{"json|machine-readable output"}, legacy: []string{"doctor", "update"}},
 	{path: "update", group: groupHealth, aliases: []string{"upgrade"},
 		short:  "Update the binary in place from a verified GitHub release",
-		long:   "Download the latest Linux release asset, prove GitHub's asset SHA-256 digest matches sha256sums.txt, verify the staged binary's version, then atomically replace this binary. The previous binary is kept as <path>.previous.",
+		long:   "Check the exact release commit against main CI, verify GitHub's asset digests and checksums, then stage and verify the standalone Linux or macOS CLI. A failed post-install check restores the old executable. The previous binary is kept as <path>.previous.",
 		flags:  []string{"check|report update availability without installing", "force|replace even when the version matches", "version=|install a specific release tag", "json|machine-readable output"},
 		legacy: []string{"update"}},
 	{path: "tui", group: groupHealth,
 		short:  "Open the interactive terminal console (metadata and health only)",
-		long:   "Full-screen terminal console with a filterable secret index, live doctor results, and agent-session state.\n\nIt reads metadata only and never fetches or displays secret values. Actions that change secrets, unlock the store, or edit policy stay in the CLI.\n\nKeys: 1/2/3 or tab switch panels, j/k move, / filter, r refresh, ? help, q quit.",
+		long:   "Full-screen terminal console with a filterable secret index, live doctor results, and agent-session state.\n\nThe console reads metadata only. Press u, s or p to leave the console for unlock, settings or pending requests.\n\nKeys: 1/2/3 or tab switch panels, j/k move, / filter, r refresh, ? help, q quit.",
 		flags:  []string{},
 		legacy: []string{"tui"}},
 	{path: "stats", group: groupHealth, aliases: []string{"analytics"},
@@ -429,7 +434,7 @@ func newRootCmd() *cobra.Command {
 		Example: "  omaseal set openrouter default < key.txt\n" +
 			"  omaseal run -e OPENROUTER_API_KEY=openrouter/default -- hermes\n" +
 			"  omaseal agent mode ask 30\n" +
-			"  omaseal doctor",
+			"  omaseal settings\n  omaseal agentunlock\n  omaseal doctor",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			activeCmd = cmd
 			ui.Banner(cmd.OutOrStdout(), version, target())

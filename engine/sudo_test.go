@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -131,10 +130,10 @@ func TestSudoRateLockIsNonBlocking(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFile(lf, lockExclusive|lockNonblock); err != nil {
 		t.Fatal(err)
 	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lf)
 
 	if _, err := checkSudoRate(time.Now()); err == nil {
 		t.Fatal("held lock should refuse")

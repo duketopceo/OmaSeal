@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/zalando/go-keyring"
@@ -138,12 +137,12 @@ func promptLock(service, account string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(f, lockExclusive); err != nil {
 		f.Close()
 		return nil, err
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(f)
 		f.Close()
 	}, nil
 }
@@ -181,7 +180,7 @@ func ImportOnePassword(ctx context.Context, vault string) error {
 func ImportBitwarden(ctx context.Context) error {
 	p, ok := newBitwardenProvider(ctx)
 	if !ok {
-		return errors.New("Bitwarden CLI (bw) is not authenticated")
+		return errors.New("not authenticated with the Bitwarden CLI (bw)")
 	}
 	return p.Import(ctx)
 }

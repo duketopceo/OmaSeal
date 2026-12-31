@@ -7,7 +7,6 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"syscall"
 	"unicode"
 )
 
@@ -151,12 +150,12 @@ func lockManifest(path string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFile(lf, lockExclusive|lockNonblock); err != nil {
 		lf.Close()
 		return nil, fmt.Errorf("another manifest change is in progress: %w", err)
 	}
 	return func() {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(lf)
 		lf.Close()
 	}, nil
 }

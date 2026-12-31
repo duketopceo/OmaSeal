@@ -2,6 +2,10 @@
 
 package main
 
+import "errors"
+
+var errKeychainUnsupported = errors.New("keychain identity is not available on this platform")
+
 // systemKeyring is a refusing stub on builds without a system keyring the
 // identity holder can use. selectStore rejects backend: keychain on those
 // platforms before this is used; the stub exists so the call compiles and
