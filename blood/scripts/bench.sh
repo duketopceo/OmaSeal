@@ -3,6 +3,7 @@
 # ephemeral fixtures. Requires hyperfine and python3. Results are measured on
 # the local machine; they are not a security audit or general performance claim.
 set -euo pipefail
+. "$(dirname "$0")/isolate.sh"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BLOOD="${BLOOD_BIN:-$HOME/.blood/bin/blood}"

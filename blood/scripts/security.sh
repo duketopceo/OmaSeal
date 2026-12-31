@@ -4,6 +4,8 @@
 # with the Go CLI where both implement the behaviour.
 # Every store, key and secret is made up and lives in a temporary directory.
 set -uo pipefail
+if [ "$(uname -s)" != Linux ]; then echo "security checks need Linux"; exit 1; fi
+. "$(dirname "$0")/isolate.sh"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BLOOD="${BLOOD_BIN:-$HOME/.blood/bin/blood}"
@@ -31,7 +33,9 @@ PASS='made-up-passphrase-MARKPASS'
 S1='made-up-secret-MARKONE'
 S2='made-up-secret-MARKTWO'
 N="$XDG_STATE_HOME/omaseal/native"
-RUN="$XDG_RUNTIME_DIR/omaseal-blood"
+ME="$(id -u)"
+RUN="/run/user/$ME/omaseal-blood"
+GORUN="$XDG_RUNTIME_DIR/omaseal"
 
 PASSED=0
 FAILED=0
@@ -40,7 +44,10 @@ fail() { FAILED=$((FAILED + 1)); echo "FAIL: $*"; }
 check() { local name="$1"; shift; if "$@" >/dev/null 2>&1; then pass; else fail "$name"; fi; }
 
 # run <command...>: sets RC and OUT (stdout and stderr). Stdin is inherited.
-run() { OUT="$(timeout 60 "$@" 2>&1)"; RC=$?; }
+run() {
+  if declare -F "$1" >/dev/null; then OUT="$("$@" 2>&1)"; else OUT="$(timeout 60 "$@" 2>&1)"; fi
+  RC=$?
+}
 # refused <name> <pattern> <command...>: a clean failure, never a crash.
 refused() {
   local name="$1" pattern="$2"; shift 2
@@ -59,7 +66,7 @@ returns() {
 unlock() { printf '%s\n' "$PASS" | "$B" agent unlock --passphrase-stdin >/dev/null 2>&1; }
 go_unlock() { printf '%s\n' "$PASS" | "$G" agent unlock --passphrase-stdin >/dev/null 2>&1; }
 mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
-session_files() { find "$XDG_RUNTIME_DIR" -type f \( -name 'native-session*' -o -name session-start \) 2>/dev/null; }
+session_files() { find "$RUN" "$GORUN" -type f \( -name '*native-session*' -o -name 'session-start*' \) 2>/dev/null; }
 
 echo "== creation and permissions =="
 # A loose umask must not leave any directory or file open to others.
@@ -94,7 +101,8 @@ check "refused unlocks leave no session" test -z "$(session_files)"
 
 set_expiry() {
   local f
-  for f in "$XDG_RUNTIME_DIR"/*/native-session.json; do
+  for f in "$RUN/native-session.json" "$GORUN/native-session.json"; do
+    [ -e "$f" ] || continue
     sed "s/\"expires\":[0-9-]*/\"expires\":$1/" "$f" > "$f.new" && chmod 600 "$f.new" && mv "$f.new" "$f"
   done
 }
@@ -125,6 +133,96 @@ rm "$RUN"; : > "$RUN"
 run "$B" agent unlock --passphrase-stdin <<<"$PASS"
 check "runtime dir that is a file refused" test "$RC" -eq 1
 rm "$RUN"
+
+unlock; chmod 777 "$RUN"
+refused "writable runtime dir: get" passphrase_required "$B" get svc a
+run "$B" agent unlock --passphrase-stdin <<<"$PASS"
+check "writable runtime dir: unlock refused" bash -c '[ "$1" -eq 1 ] && grep -q unsafe_runtime_dir <<<"$2"' _ "$RC" "$OUT"
+refused "writable runtime dir: lock says so" unsafe_runtime_dir "$B" agent lock
+check "writable runtime dir: lock still removes the session" test -z "$(session_files)"
+chmod 700 "$RUN"
+
+# A directory owned by another user: in this namespace root's files are.
+run with_bind /etc/ssl "$RUN" "$B" agent unlock --passphrase-stdin <<<"$PASS"
+check "foreign-owned runtime dir refused" bash -c '[ "$1" -eq 1 ] && grep -q unsafe_runtime_dir <<<"$2"' _ "$RC" "$OUT"
+
+echo "== session location =="
+unlock
+env -u XDG_RUNTIME_DIR TMPDIR="$T/othertmp" "$B" agent lock >/dev/null
+refused "lock from a shell without XDG_RUNTIME_DIR" passphrase_required "$B" get svc a
+mkdir -p "$T/othertmp"
+printf '%s\n' "$PASS" | env -u XDG_RUNTIME_DIR TMPDIR="$T/othertmp" "$B" agent unlock --passphrase-stdin >/dev/null
+returns "a session is found from any environment" "$S1" "$B" get svc a
+"$B" agent lock >/dev/null
+refused "lock after unlock from another environment" passphrase_required env -u XDG_RUNTIME_DIR TMPDIR="$T/othertmp" "$B" get svc a
+
+old_dirs=("$XDG_RUNTIME_DIR/omaseal-blood" "$TMPDIR/omaseal-blood-$ME" "$TMPDIR/omaseal-blood"
+  "$HOME/.run/omaseal-blood" "/tmp/omaseal-blood-$ME" "/dev/shm/omaseal-blood-$ME" "$RUN")
+for d in "${old_dirs[@]}"; do
+  mkdir -p -m 700 "$d"
+  : > "$d/native-session.json"; : > "$d/native-session.age"; : > "$d/session-start"
+  : > "$d/native-session.json.tmp-0a1b"; : > "$d/session-start.tmp-0a1b"
+  : > "$d/.native-session.json.tmp-0a1b.blood-tmp-1-2"
+  : > "$d/unrelated"; : > "$d/native-session.json.bak"
+done
+"$B" agent lock >/dev/null || fail "lock with leftovers"
+for d in "${old_dirs[@]}"; do
+  left="$(cd "$d" && ls -A | grep -v '^session.lock$' | sort | tr '\n' ' ')"
+  check "lock clears ${d#"$T"}, keeps other files ($left)" test "$left" = "native-session.json.bak unrelated "
+  rm -rf "$d"
+done
+mkdir -p "$T/notmine"; : > "$T/notmine/session-start"; ln -s "$T/notmine" "$XDG_RUNTIME_DIR/omaseal-blood"
+"$B" agent lock >/dev/null
+check "lock does not delete through a symlink" test -e "$T/notmine/session-start"
+rm "$XDG_RUNTIME_DIR/omaseal-blood"
+
+echo "== memory-backed storage and clock =="
+unlock; mkdir "$T/saved"; cp -p "$RUN/native-session.json" "$RUN/session-start" "$T/saved/"
+"$B" agent lock >/dev/null
+DISK="$(mktemp -d "$ROOT/blood/.disk-check.XXXXXX")"
+run with_bind "$DISK" "/run/user/$ME" "$B" agent unlock --passphrase-stdin <<<"$PASS"
+check "no session is created on disk (rc=$RC)" bash -c '[ "$1" -eq 1 ] && grep -q runtime_dir_not_memory <<<"$2"' _ "$RC" "$OUT"
+check "no session file on disk" test ! -e "$DISK/omaseal-blood/native-session.json"
+mkdir -p -m 700 "$DISK/omaseal-blood"
+cp -p "$T/saved/native-session.json" "$T/saved/session-start" "$DISK/omaseal-blood/"
+refused "a session found on disk is not used" passphrase_required with_bind "$DISK" "/run/user/$ME" "$B" get svc a
+rm -rf "$DISK" "$T/saved"
+
+# Rewritten without a newline, as the CLI writes it.
+set_start() { printf '%s' "$1" > "$RUN/session-start"; }
+unlock; set_start "$(cat "$RUN/session-start")"
+returns "control: a rewritten start is still accepted" "$S1" "$B" get svc a
+unlock; set_start "$(($(date +%s) + 600))"
+refused "clock earlier than the unlock" passphrase_required "$B" get svc a
+unlock; rm "$RUN/session-start"
+refused "session without a recorded start" passphrase_required "$B" get svc a
+unlock; set_start "$(($(date +%s) - 800))"
+refused "expiry more than a lifetime after the start" passphrase_required "$B" get svc a
+"$B" agent lock >/dev/null
+
+echo "== lock during an unlock =="
+"$B" agent unlock --passphrase-stdin <<<"$PASS" >/dev/null 2>&1 &
+unlocking=$!
+sleep 0.15
+"$B" agent lock >/dev/null || fail "lock during unlock"
+wait "$unlocking"
+refused "lock cancels an unlock already running" passphrase_required "$B" get svc a
+
+echo "== core dumps =="
+if ulimit -c unlimited 2>/dev/null; then
+  "$B" agent unlock --passphrase-stdin <<<"$PASS" >/dev/null 2>&1 &
+  unlocking=$!
+  sleep 0.15
+  limit="$(awk '/^Max core file size/ {print $5, $6}' "/proc/$unlocking/limits")"
+  wait "$unlocking"
+  check "core dumps disabled while the key is in memory ($limit)" test "$limit" = "0 0"
+  ulimit -S -c 0
+  "$B" agent lock >/dev/null
+else
+  echo "SKIP: core limit cannot be raised here"
+fi
+refused "multi-byte reference does not crash" 'invalid_name\|not_found' "$B" get 'aaaaaaaaaé/b'
+refused "multi-byte single reference does not crash" invalid_name "$B" get 'aaaaaaaaaé'
 
 echo "== damaged and hostile store files =="
 cp -a "$N" "$T/pristine"
@@ -207,6 +305,41 @@ for cfg in '{"replica":true}' '{"replica":true' '{"replica":"true"}' '[]'; do
   check "config $cfg: set refused (rc=$RC)" bash -c '[ "$1" -eq 1 ] && grep -q replica_read_only <<<"$2"' _ "$RC" "$OUT"
 done
 echo '{"backend":"native"}' > "$CONFIG"
+
+for v in 1 ' 1' 'true ' $'true\n' YES; do
+  reset
+  refused "OMASEAL_REPLICA=$(printf %q "$v"): del" replica_read_only env "OMASEAL_REPLICA=$v" "$B" del svc a
+done
+reset
+refused "OMASEAL_REPLICA: purge" replica_read_only env OMASEAL_REPLICA=1 "$B" purge svc a
+run env OMASEAL_REPLICA=1 "$B" set svc c <<<"new"
+check "OMASEAL_REPLICA: set refused" test "$RC" -eq 1
+check "replica left the store untouched" cmp -s "$N/store.json" "$T/pristine/store.json"
+for cfg in '{"Replica":true}' '{"REPLICA":true}' '{"replica":false,"Replica":true}'; do
+  reset; printf '%s' "$cfg" > "$CONFIG"
+  refused "config $cfg: del" replica_read_only "$B" del svc a
+  refused "config $cfg: purge" replica_read_only "$B" purge svc a
+done
+echo '{"backend":"native"}' > "$CONFIG"
+
+echo "== recipients are read-only =="
+reset
+run "$B" age-keygen "$T/extra.key" "$T/extra.pub"
+extra="$(cat "$T/extra.pub")"
+refused "recipients add is unsupported" 'not supported' "$B" recipients add "$extra" --name other
+check "recipients add writes nothing" test ! -e "$N/recipients.json"
+printf '{"recipients":[{"name":"other","pubkey":"%s"}]}' "$extra" > "$N/recipients.json"
+cp "$N/recipients.json" "$T/recips"
+refused "recipients rm is unsupported" 'not supported' "$B" recipients rm other
+check "recipients rm writes nothing" cmp -s "$N/recipients.json" "$T/recips"
+returns "recipients list still works" other "$B" recipients list
+returns "recipients local still works" age1 "$B" recipients local
+rm "$T/extra.key"
+
+echo "== lock removal failure =="
+reset; chmod 500 "$RUN"
+refused "lock reports files it cannot remove" io_error "$B" agent lock
+chmod 700 "$RUN"
 
 echo "== concurrent use =="
 reset

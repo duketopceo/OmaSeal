@@ -47,3 +47,29 @@ test "scrypt age roundtrip empty and chunked" {
         }
     }
 }
+
+test "low-order x25519 keys are refused" {
+    provide { std.sys.Host } {
+        // The identity point and a point of order 8, as little-endian hex.
+        let points: Vec<str> = Vec.new()
+        points.push("0000000000000000000000000000000000000000000000000000000000000000")
+        points.push("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800")
+        for i: u64 in 0u64..points.len() {
+            let raw: Vec<u8> = std.text.from_hex(points[i].clone())?
+            let point: [u8; 32] = [0u8; 32]
+            for j: u64 in 0u64..32u64 {
+                point[j] = raw[j]
+            }
+            let recipients: Vec<omaseal.age.Recipient> = Vec.new()
+            recipients.push(omaseal.age.Recipient { public: point })
+            let plain: Vec<u8> = std.bytes.of_str("x")
+            let refused: bool = try {
+                omaseal.age.encrypt_x25519(recipients.view_of(), plain.view_of())?
+                false
+            } catch {
+                _ => true,
+            }
+            assert refused
+        }
+    }
+}

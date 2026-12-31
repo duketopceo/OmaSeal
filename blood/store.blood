@@ -91,37 +91,84 @@ fn make_private_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-// The runtime dir holds session key material and may sit under a shared tmp
-// dir, so it must be a real directory that this user owns.
-fn check_runtime_dir(path: str) needs { std.sys.Fs } fails { Error } {
-    let unsafe_dir: Error = .Code { code: "unsafe_runtime_dir", msg: "runtime directory is a symlink, not a directory, or owned by another user" }
-    let ok: bool = try {
-        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
-        match st.kind {
-            .Dir => {
-                let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-                defer std.sys.Fs.close_quiet(fd)
-                // Only the owner may set the mode, even to its current value.
-                std.sys.set_file_mode(fd, st.mode.to_u32() & 0o7777u32)?
-                true
-            },
-            _ => false,
+// Stats a directory without following a final symlink.
+fn dir_stat(path: str) -> Option<std.sys.CStat> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(fd)
+        let st: std.sys.CStat = fd.fstat()?
+        if (std.sys.stat_mode(st).to_u32() & 0o170000u32) == 0o040000u32 { .Some(st) } else { .None }
+    } catch {
+        _ => .None,
+    }
+}
+
+fn own_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    match dir_stat(path) {
+        .Some(st) => match std.os.current_euid() {
+            .Some(uid) => std.sys.stat_uid(st) == uid,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+// The runtime dir holds session key material, so it must be a real directory
+// that only this user can write.
+fn check_runtime_dir(path: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let safe: bool = match dir_stat(path) {
+        .Some(st) => own_dir(path) && (std.sys.stat_mode(st).to_u32() & 0o022u32) == 0u32,
+        .None => false,
+    }
+    if !safe {
+        fail .Code { code: "unsafe_runtime_dir", msg: "runtime directory is a symlink, not a directory, owned by another user, or writable by others" }
+    }
+}
+
+fn memory_backed(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let st: std.sys.CStat = match dir_stat(path) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let dev: u64 = std.sys.stat_dev(st)
+    let major: u64 = ((dev >> 8u64) & 0xfffu64) | ((dev >> 32u64) & 0xfffff000u64)
+    let minor: u64 = (dev & 0xffu64) | ((dev >> 12u64) & 0xffffff00u64)
+    let id: str = " ${major}:${minor} "
+    try {
+        let table: str = std.sys.Fs.read_text("/proc/self/mountinfo")?
+        let start: u64 = 0u64
+        let found: bool = false
+        for i: u64 in 0u64..table.len() {
+            if table.byte(i) != 10u8 { continue }
+            let line: str = table[start..i].clone()
+            start = i + 1u64
+            if line.contains(id) && (line.contains(" - tmpfs ") || line.contains(" - ramfs ")) { found = true }
         }
+        found
     } catch {
         _ => false,
     }
-    if !ok { fail unsafe_dir }
 }
 
-// Checks before ensure_dir, which would otherwise chmod a symlink's target.
-fn ensure_runtime_dir(path: str) needs { std.sys.Fs } fails { Error } {
+fn require_memory_backed(path: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if !memory_backed(path) {
+        fail .Code { code: "runtime_dir_not_memory", msg: "agent sessions need a memory-backed runtime directory (Linux tmpfs)" }
+    }
+}
+
+fn ensure_runtime_dir(path: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     try {
-        make_private_dirs(path)?
+        if !std.sys.Fs.exists(path)? {
+            try {
+                std.sys.Fs.create_dir_mode(path, 0o700u32)?
+            } catch {
+                e => if !std.sys.Fs.exists(path)? { fail e },
+            }
+        }
     } catch {
-        _ => {},
+        _ => fail .Code { code: "io_error", msg: "cannot create runtime directory" },
     }
     check_runtime_dir(path)?
-    ensure_dir(path)?
 }
 
 fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
@@ -210,7 +257,7 @@ fn truthy_env(name: str) -> bool needs { std.sys.Env } {
     let v: Option<str> = std.sys.Env.var_non_empty(name)
     match v {
         .Some(x) => {
-            let l: str = std.text.ascii_lower_str(x)
+            let l: str = std.text.ascii_lower_str(std.text.trim(x).clone())
             l == "1" || l == "true" || l == "yes" || l == "on"
         },
         .None => false,
@@ -238,14 +285,25 @@ fn config_replica() -> bool needs { std.sys.Env, std.sys.Fs } {
         let doc: std.json.Doc = std.json.Doc.parse(txt)?
         let root: std.json.DocNode = doc.root()
         if !root.is_object() { return true }
-        let rep: Option<std.json.DocNode> = root.get("replica")
-        match rep {
-            .Some(n) => match n.as_bool() {
-                .Some(b) => b,
-                .None => !n.is_null(),
-            },
-            .None => false,
+        // Go matches the key without regard to case.
+        let replica: bool = false
+        let fields: std.json.DocFields = root.fields()
+        while true {
+            let next: Option<std.json.DocField> = fields.next(root)
+            match next {
+                .Some(f) => {
+                    if std.text.ascii_lower_str(f.key_str().clone()) == "replica" {
+                        let on: bool = match f.value.as_bool() {
+                            .Some(v) => v,
+                            .None => !f.value.is_null(),
+                        }
+                        if on { replica = true }
+                    }
+                },
+                .None => break,
+            }
         }
+        replica
     } catch {
         _ => true,
     }
@@ -354,12 +412,22 @@ pub fn validate_component(label: str, s: str, allow_slash: bool) -> () fails { E
     }
 }
 
+fn has_ref_prefix(s: str) -> bool {
+    let want: str = "omaseal://"
+    for i: u64 in 0u64..want.len() {
+        let c: u8 = s.byte(i)
+        let low: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if low != want.byte(i) { return false }
+    }
+    true
+}
+
 pub fn parse_credential_args(args: Vec<str>) -> (str, str) fails { Error } {
     if args.len() == 1u64 {
         let s: str = args[0u64]
         if s.len() > 10u64 {
-            let prefix: str = s[0u64..10u64]
-            if std.text.ascii_lower_str(prefix.clone()) == "omaseal://" {
+            // Compared byte by byte: byte 10 may fall inside a character.
+            if has_ref_prefix(s.clone()) {
                 let rest: str = s[10u64..s.len()].clone()
                 let slash: u64 = match find_slash(rest) {
                     .Some(i) => i,
@@ -761,48 +829,108 @@ fn unwrap_identity_with(pass: str) -> omaseal.age.Identity needs { std.sys.Fs, s
     omaseal.age.Identity { secret: secret, public: public }
 }
 
-pub fn runtime_dir() -> str needs { std.sys.Env } fails { Error } {
-    let xdg: Option<str> = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")
-    let tmp: Option<str> = std.sys.Env.var_non_empty("TMPDIR")
-    let home: Option<str> = std.sys.Env.var_non_empty("HOME")
-    match xdg {
-        .Some(v) => "${v}/omaseal-blood",
-        .None => match tmp {
-            .Some(v) => match std.os.current_euid() {
-                .Some(uid) => "${v}/omaseal-blood-${uid}",
-                .None => "${v}/omaseal-blood",
-            },
-            .None => match home {
-                .Some(v) => "${v}/.run/omaseal-blood",
-                .None => fail .Code { code: "no_home", msg: "XDG_RUNTIME_DIR, TMPDIR, and HOME are unset" },
-            },
-        },
+fn current_uid() -> u32 fails { Error } {
+    match std.os.current_euid() {
+        .Some(v) => v,
+        .None => fail .Code { code: "no_user", msg: "cannot determine the current user" },
     }
 }
 
-fn session_json_path() -> str needs { std.sys.Env } fails { Error } {
+// One location per user, taken from the user id and never from the
+// environment, so that `agent lock` reaches the session from any shell.
+pub fn runtime_dir() -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    let uid: u32 = current_uid()?
+    let run_user: str = "/run/user/${uid}"
+    if own_dir(run_user.clone()) {
+        "${run_user}/omaseal-blood"
+    } else {
+        "/dev/shm/omaseal-blood-${uid}"
+    }
+}
+
+// Every place this or an earlier build may have left a session.
+fn session_dirs() -> Vec<str> needs { std.sys.Env } fails { Error } {
+    let uid: u32 = current_uid()?
+    let dirs: Vec<str> = Vec.new()
+    dirs.push("/run/user/${uid}/omaseal-blood")
+    dirs.push("/dev/shm/omaseal-blood-${uid}")
+    dirs.push("/tmp/omaseal-blood-${uid}")
+    match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+        .Some(v) => dirs.push("${v}/omaseal-blood"),
+        .None => {},
+    }
+    match std.sys.Env.var_non_empty("TMPDIR") {
+        .Some(v) => {
+            dirs.push("${v}/omaseal-blood-${uid}")
+            dirs.push("${v}/omaseal-blood")
+        },
+        .None => {},
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(v) => dirs.push("${v}/.run/omaseal-blood"),
+        .None => {},
+    }
+    dirs
+}
+
+fn session_json_path() -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
     "${runtime_dir()?}/native-session.json"
 }
 
-fn session_start_path() -> str needs { std.sys.Env } fails { Error } {
+fn session_start_path() -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
     "${runtime_dir()?}/session-start"
 }
 
 fn remove_session_file(path: str) needs { std.sys.Fs } fails { Error } {
     try {
-        if std.sys.Fs.exists(path)? {
-            std.sys.Fs.remove(path)?
-        }
+        std.sys.Fs.remove(path)?
     } catch {
-        _ => fail .Code { code: "io_error", msg: "cannot remove session file" },
+        _ => {
+            let gone: bool = try {
+                !std.sys.Fs.exists(path)?
+            } catch {
+                _ => false,
+            }
+            if !gone { fail .Code { code: "io_error", msg: "cannot remove session file" } }
+        },
     }
 }
 
-fn clear_session_files() needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let d: str = runtime_dir()?
-    remove_session_file("${d}/native-session.json")?
-    remove_session_file("${d}/native-session.age")?
-    remove_session_file("${d}/session-start")?
+// A session file, or a temporary file left by an interrupted write of one.
+fn is_session_file(name: str) -> bool {
+    let bases: Vec<str> = Vec.new()
+    bases.push("native-session.json")
+    bases.push("native-session.age")
+    bases.push("session-start")
+    for i: u64 in 0u64..bases.len() {
+        let base: str = bases[i].clone()
+        if name == base { return true }
+        if name.starts_with("${base}.tmp-") { return true }
+        if name.starts_with(".${base}.") && name.contains(".blood-tmp-") { return true }
+    }
+    false
+}
+
+// Symlinks and other users' directories are left alone: this build never
+// reads a session from them.
+fn clear_session_dir(dir: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
+    if !own_dir(dir.clone()) { return () }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot list runtime directory ${dir}" },
+    }
+    for i: u64 in 0u64..entries.len() {
+        let name: str = entries[i].name.clone()
+        if is_session_file(name.clone()) { remove_session_file("${dir}/${name}")? }
+    }
+}
+
+fn clear_session_files() needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Error } {
+    let dirs: Vec<str> = session_dirs()?
+    for i: u64 in 0u64..dirs.len() {
+        clear_session_dir(dirs[i].clone())?
+    }
 }
 
 struct SessionHeader {
@@ -811,19 +939,22 @@ struct SessionHeader {
     ct: str,
 }
 
-fn read_session_header() -> Option<SessionHeader> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn read_session_header() -> Option<SessionHeader> needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     try {
         let json_path: str = session_json_path()?
         if !std.sys.Fs.exists(json_path)? { return .None }
         check_runtime_dir(runtime_dir()?)?
+        require_memory_backed(runtime_dir()?)?
         let txt: str = std.sys.Fs.read_text(json_path)?
         let doc: std.json.Doc = std.json.Doc.parse(txt)?
         let root: std.json.DocNode = doc.root()
         let key: str = req_str(root, "key", "bad_session")?
         let exp: i64 = req_i64(root, "expires", "bad_session")?
         let ct: str = req_str(root, "ct", "bad_session")?
-        // No session is ever minted for longer than the TTL.
-        if exp > now_unix() + SESSION_TTL_SECONDS { return .None }
+        // Refused if the clock is now earlier than the unlock, or the file
+        // claims a longer life than a session is ever given.
+        let start: i64 = std.text.parse_u64(std.sys.Fs.read_text(session_start_path()?)?)?.to_i64()
+        if start > now_unix() || exp > start + SESSION_TTL_SECONDS { return .None }
         .Some(SessionHeader { key: key, expires: exp, ct: ct })
     } catch {
         _ => .None,
@@ -855,7 +986,7 @@ fn write_atomic_secure(path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Ra
 
 // Re-reads under the lock so a session minted after the caller saw the expired
 // one is kept.
-fn clear_expired_session() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+fn clear_expired_session() needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
     let (fd, _) = acquire_session_lock()?
     defer std.sys.Fs.close_quiet(fd)
     match read_session_header() {
@@ -864,7 +995,7 @@ fn clear_expired_session() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fail
     }
 }
 
-fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let header: SessionHeader = match read_session_header() {
         .Some(v) => v,
         .None => return .None,
@@ -894,17 +1025,14 @@ fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.sys.Fs, s
     }
 }
 
-fn seed_session(id: omaseal.age.Identity) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error } {
-    let d: str = runtime_dir()?
-    ensure_runtime_dir(d)?
+// The caller holds the session lock.
+fn seed_session(id: omaseal.age.Identity) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Error } {
     let eph: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail age_err("session key generation failed") }
     let recs: Vec<omaseal.age.Recipient> = Vec.with_capacity(1u64)
     recs.push(omaseal.age.Recipient { public: eph.public })
     let secret_s: str = omaseal.age.identity_string(id.secret) catch { _ => fail age_err("identity encode failed") }
     let plain: Vec<u8> = std.bytes.of_str(secret_s)
     let ct: Vec<u8> = omaseal.age.encrypt_x25519(recs.view_of(), plain.view_of()) catch { _ => fail age_err("session encryption failed") }
-    let (fd, _) = acquire_session_lock()?
-    defer std.sys.Fs.close_quiet(fd)
     let now: i64 = now_unix()
     let exp: i64 = now + SESSION_TTL_SECONDS
     let eph_s: str = omaseal.age.identity_string(eph.secret) catch { _ => fail age_err("session key encode failed") }
@@ -915,21 +1043,42 @@ fn seed_session(id: omaseal.age.Identity) -> i64 needs { std.sys.Fs, std.sys.Env
     exp
 }
 
-pub fn unlock_session(pass: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error } {
+pub fn unlock_session(pass: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Error } {
     if pass.len() == 0u64 {
         fail .Code { code: "passphrase_required", msg: "passphrase cannot be empty" }
     }
+    // Held across the key derivation, so a `lock` issued meanwhile waits and
+    // then removes this session instead of returning before it exists.
+    let (fd, _) = acquire_session_lock()?
+    defer std.sys.Fs.close_quiet(fd)
+    require_memory_backed(runtime_dir()?)?
     let id: omaseal.age.Identity = unwrap_identity_with(pass)?
     seed_session(id)?
 }
 
-pub fn lock_session() needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let (fd, _) = acquire_session_lock()?
-    defer std.sys.Fs.close_quiet(fd)
-    clear_session_files()?
+pub fn lock_session() needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Error } {
+    let uid: u32 = current_uid()?
+    // With neither memory-backed base, no session can exist there to lock.
+    let has_base: bool = own_dir("/run/user/${uid}") || dir_stat("/dev/shm").is_some()
+    if !has_base {
+        clear_session_files()?
+        return ()
+    }
+    try {
+        let (fd, _) = acquire_session_lock()?
+        defer std.sys.Fs.close_quiet(fd)
+        clear_session_files()?
+    } catch {
+        // Removing is always safe: do it even when the directory or its lock
+        // is unusable, then report why the lock could not be trusted.
+        e => {
+            clear_session_files()?
+            fail e
+        },
+    }
 }
 
-pub fn session_status() -> Option<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+pub fn session_status() -> Option<i64> needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     match load_session_identity() {
         .Some(_) => match read_session_header() {
             .Some(h) => .Some(h.expires),
@@ -939,7 +1088,7 @@ pub fn session_status() -> Option<i64> needs { std.sys.Fs, std.sys.Env, std.sys.
     }
 }
 
-pub fn resolve_identity() -> omaseal.age.Identity needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+pub fn resolve_identity() -> omaseal.age.Identity needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
     match load_session_identity() {
         .Some(id) => id,
         .None => {
@@ -1084,12 +1233,9 @@ fn acquire_lock() -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env } fails { 
 }
 
 // Serializes session writes, lock, and expired-session cleanup.
-fn acquire_session_lock() -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+fn acquire_session_lock() -> (std.os.Fd, str) needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { Error } {
     let d: str = runtime_dir()?
-    // Leave an existing directory's mode alone: a lock that cannot remove its
-    // files must still report that.
-    if !exists(d.clone())? { ensure_runtime_dir(d.clone())? }
-    check_runtime_dir(d.clone())?
+    ensure_runtime_dir(d.clone())?
     lock_file("${d}/session.lock")?
 }
 
@@ -1244,7 +1390,7 @@ fn sort_items(mut store: Store) {
     }
 }
 
-pub fn get_secret(service: str, account: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+pub fn get_secret(service: str, account: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
     if service.len() == 0u64 || account.len() == 0u64 {
         fail .Code { code: "invalid_name", msg: "service and account must be non-empty" }
     }
@@ -1378,7 +1524,7 @@ pub fn history(service: str, account: str) -> (Vec<VersionInfo>, bool) needs { s
     (out, it.tomb)
 }
 
-pub fn get_version(service: str, account: str, n: u64) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+pub fn get_version(service: str, account: str, n: u64) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
     let store: Store = read_store_unlocked("bad_store")?
     let key: str = item_key(service, account)
     let idx: u64 = match find_item(store, key) {
@@ -1508,23 +1654,6 @@ fn recipients_path() -> str needs { std.sys.Env } fails { Error } {
     "${d}/recipients.json"
 }
 
-fn write_recipients_list(extras: Vec<RecipientInfo>) needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    out.push_str("{\"recipients\":[")
-    for i: u64 in 0u64..extras.len() {
-        if i > 0u64 { out.push_byte(44u8) }
-        let e: RecipientInfo = extras[i]
-        out.push_str("{\"name\":")
-        json_push_str(mut out, e.name)
-        out.push_str(",\"pubkey\":")
-        json_push_str(mut out, e.pubkey)
-        out.push_byte(125u8)
-    }
-    out.push_str("]}")
-    let path: str = recipients_path()?
-    write_secure(path, out.into_vec())?
-}
-
 pub fn recipients_list() -> Vec<RecipientInfo> needs { std.sys.Fs, std.sys.Env } fails { Error } {
     if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
     let outv: Vec<RecipientInfo> = Vec.new()
@@ -1542,46 +1671,4 @@ pub fn recipients_list() -> Vec<RecipientInfo> needs { std.sys.Fs, std.sys.Env }
 pub fn local_recipient_string() -> str needs { std.sys.Fs, std.sys.Env } fails { Error } {
     if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
     omaseal.age.recipient_string(read_local_public()?) catch { _ => fail age_err("local recipient encode failed") }
-}
-
-pub fn add_recipient(name: str, pubkey: str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
-    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
-    if !valid_extra_name(name) { fail .Code { code: "invalid_name", msg: "invalid recipient name" } }
-    let pk: [u8; 32] = omaseal.age.recipient_from_string(pubkey) catch { _ => fail .Code { code: "invalid_recipient", msg: "invalid age recipient" } }
-    let local: [u8; 32] = read_local_public()?
-    if pk == local { fail .Code { code: "invalid_recipient", msg: "local public key is always included" } }
-    let path: str = recipients_path()?
-    let (fd, _) = acquire_lock()?
-    defer std.sys.Fs.close_quiet(fd)
-    let extras: Vec<RecipientInfo> = load_named_recipients(path.clone())?
-    for i: u64 in 0u64..extras.len() {
-        if extras[i].name == name { fail .Code { code: "duplicate_recipient", msg: "recipient name already exists" } }
-        let existing: [u8; 32] = omaseal.age.recipient_from_string(extras[i].pubkey) catch { _ => fail .Code { code: "bad_recipients", msg: "existing recipient is invalid" } }
-        if existing == pk { fail .Code { code: "duplicate_recipient", msg: "recipient public key already exists" } }
-    }
-    extras.push(RecipientInfo { name: name.clone(), pubkey: pubkey.clone(), local: false })
-    write_recipients_list(extras)?
-}
-
-pub fn remove_recipient(ident: str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
-    if !is_initialized()? { fail .Code { code: "store_uninitialized", msg: "native store is not initialized" } }
-    let path: str = recipients_path()?
-    let (fd, _) = acquire_lock()?
-    defer std.sys.Fs.close_quiet(fd)
-    let extras: Vec<RecipientInfo> = load_named_recipients(path.clone())?
-    let kept: Vec<RecipientInfo> = Vec.new()
-    for i: u64 in 0u64..extras.len() {
-        let e: RecipientInfo = extras[i]
-        if e.name == ident || e.pubkey == ident {
-            // skip matched entry
-        } else {
-            kept.push(RecipientInfo { name: e.name.clone(), pubkey: e.pubkey.clone(), local: false })
-        }
-    }
-    if kept.len() == extras.len() {
-        fail .Code { code: "not_found", msg: "recipient not found" }
-    }
-    write_recipients_list(kept)?
 }

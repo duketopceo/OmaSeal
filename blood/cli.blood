@@ -32,8 +32,23 @@ fn tail(args: Vec<str>, start: u64) -> Vec<str> {
     outv
 }
 
+extern service omaseal.cli.Limits {
+    fn setrlimit(resource: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
+}
+
+// Keys and passphrases are not wiped from memory, so keep them out of core
+// files. RLIMIT_CORE is 4 on Linux and macOS; the pair is soft, hard.
+fn disable_core_dumps() needs { omaseal.cli.Limits } fails { omaseal.store.Error } {
+    let none: Vec<u64> = Vec.new()
+    none.push(0u64)
+    none.push(0u64)
+    if omaseal.cli.Limits.setrlimit(4i32, none.view_of()) != 0i32 {
+        fail err("cannot disable core dumps")
+    }
+}
+
 fn usage() needs { std.sys.Stdio } fails { omaseal.store.Error } {
-    let text: str = "omaseal-blood 0.1.0 (pre-alpha, unaudited, not for production)\nusage:\n  omaseal-blood init\n  omaseal-blood set <service> <account>        secret on stdin\n  omaseal-blood set omaseal://<service>/<account>\n  omaseal-blood get <service> <account>\n  omaseal-blood get --version <N> <service> <account>\n  omaseal-blood getver <N> <service> <account>\n  omaseal-blood history <service> <account>\n  omaseal-blood del <service> <account>\n  omaseal-blood purge <service> <account>\n  omaseal-blood list [service] [--json]\n  omaseal-blood recipients local\n  omaseal-blood recipients list [--json]\n  omaseal-blood recipients add <age1...> --name <name>\n  omaseal-blood recipients rm <name|age1...>\n  omaseal-blood agent unlock [--passphrase-stdin]\n  omaseal-blood agent lock\n  omaseal-blood agent status [--json]\n  omaseal-blood version\n"
+    let text: str = "omaseal-blood 0.1.0 (pre-alpha, unaudited, not for production)\nusage:\n  omaseal-blood init\n  omaseal-blood set <service> <account>        secret on stdin\n  omaseal-blood set omaseal://<service>/<account>\n  omaseal-blood get <service> <account>\n  omaseal-blood get --version <N> <service> <account>\n  omaseal-blood getver <N> <service> <account>\n  omaseal-blood history <service> <account>\n  omaseal-blood del <service> <account>\n  omaseal-blood purge <service> <account>\n  omaseal-blood list [service] [--json]\n  omaseal-blood recipients local\n  omaseal-blood recipients list [--json]\n  omaseal-blood agent unlock [--passphrase-stdin]\n  omaseal-blood agent lock\n  omaseal-blood agent status [--json]\n  omaseal-blood version\n"
     out(text)?
 }
 
@@ -149,7 +164,7 @@ fn parse_creds(rest: Vec<str>) -> (str, str) fails { omaseal.store.Error } {
     omaseal.store.parse_credential_args(rest)?
 }
 
-fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { omaseal.store.Error } {
+fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { omaseal.store.Error } {
     if args.len() < 1u64 {
         usage()?
         return 2u8
@@ -277,7 +292,7 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
     }
     if cmd == "recipients" {
         if rest.len() < 1u64 {
-            fail err("want recipients local|list|add|rm")
+            fail err("want recipients local|list")
         }
         let sub: str = rest[0].clone()
         let rargs: Vec<str> = tail(rest, 1u64)
@@ -324,41 +339,14 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
                 }
             }
             if extra_count == 0u64 {
-                eout("no additional recipients — add one with `omaseal-blood recipients add <age1…> --name <name>`")
+                eout("no additional recipients")
             }
             return 0u8
         }
-        if sub == "add" {
-            let name: str = ""
-            let pk: str = ""
-            let i: u64 = 0u64
-            while i < rargs.len() {
-                if rargs[i] == "--name" {
-                    if i + 1u64 >= rargs.len() { fail err("want --name <name>") }
-                    name = rargs[i + 1u64].clone()
-                    i += 2u64
-                } else if rargs[i].starts_with("-") {
-                    fail err("unknown recipients add flag")
-                } else {
-                    if pk.len() != 0u64 { fail err("want one age recipient") }
-                    pk = rargs[i].clone()
-                    i += 1u64
-                }
-            }
-            if pk.len() == 0u64 || name.len() == 0u64 {
-                fail err("want recipients add <age1...> --name <name>")
-            }
-            omaseal.store.add_recipient(name, pk)?
-            out("ok added recipient ${name}\n")?
-            return 0u8
+        if sub == "add" || sub == "rm" || sub == "remove" {
+            fail err("recipients ${sub} is not supported: omaseal-blood cannot re-encrypt existing secrets, so removing a key would not revoke it, and it has no presence check for adding one. Use the Go omaseal CLI")
         }
-        if sub == "rm" || sub == "remove" {
-            if rargs.len() != 1u64 { fail err("want recipients rm <name|age1...>") }
-            omaseal.store.remove_recipient(rargs[0])?
-            out("ok removed recipient\n")?
-            return 0u8
-        }
-        fail err("unknown recipients command; want local|list|add|rm")
+        fail err("unknown recipients command; want local|list")
     }
     if cmd == "agent" {
         if rest.len() < 1u64 {
@@ -485,9 +473,10 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
     fail err("unknown command; run omaseal-blood help")
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     provide { std.sys.Host } {
         try {
+            provide { omaseal.cli.Limits } { disable_core_dumps()? }
             let args: Vec<str> = std.os.args()
             run_cli(args)?
         } catch {

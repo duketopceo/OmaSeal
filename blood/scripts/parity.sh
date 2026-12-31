@@ -3,6 +3,7 @@
 # cross-language age and native-store interoperability checks.
 # All keys, passphrases, and stores are ephemeral and isolated.
 set -euo pipefail
+. "$(dirname "$0")/isolate.sh"
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BLOOD="${BLOOD_BIN:-$HOME/.blood/bin/blood}"
@@ -158,7 +159,9 @@ echo "ok cross-language set/get/history/list"
 echo "== recipients interop =="
 "$AGE_CLI" keygen > "$TMP/recipient.keys"
 RECIPIENT_PUB="$(sed -n 2p "$TMP/recipient.keys")"
-"$BLOOD_CLI" recipients add "$RECIPIENT_PUB" --name replica
+# omaseal-blood cannot change recipients; the file is written as Go lays it out.
+expect_fail "blood recipients add unsupported" "$BLOOD_CLI" recipients add "$RECIPIENT_PUB" --name replica
+printf '{"recipients":[{"name":"replica","pubkey":"%s"}]}' "$RECIPIENT_PUB" > "$XDG_STATE_HOME/omaseal/native/recipients.json"
 "$BLOOD_CLI" recipients list --json > "$TMP/blood-recipients.json"
 "$GO_CLI" recipients list --json > "$TMP/go-recipients.json" 2>/dev/null
 python3 - "$TMP/blood-recipients.json" "$TMP/go-recipients.json" <<'PY'
@@ -166,19 +169,19 @@ import json,sys
 for path in sys.argv[1:]:
     d=json.load(open(path)); assert d['local'].startswith('age1') and d['recipients'][0]['name']=='replica'
 PY
-echo "ok recipients add/list cross-read"
+echo "ok recipients list cross-read"
 
 echo "== replica refusal =="
 mkdir -p "$XDG_CONFIG_HOME/omaseal"
 printf '{"backend":"native","replica":true}' > "$XDG_CONFIG_HOME/omaseal/config.json"
 expect_fail "blood replica set refused" bash -c 'printf "nope" | "$1" set cross account1 >/dev/null 2>&1' _ "$BLOOD_CLI"
-expect_fail "blood replica recipients add refused" "$BLOOD_CLI" recipients add "$RECIPIENT_PUB" --name blocked
-expect_fail "blood replica recipients rm refused" "$BLOOD_CLI" recipients rm replica
+expect_fail "blood replica delete refused" "$BLOOD_CLI" del cross account1
+expect_fail "blood replica purge refused" "$BLOOD_CLI" purge cross account1
 [ "$("$BLOOD_CLI" get cross account1)" = "go-v3" ]
 printf '%s' "$NATIVE_CONFIG" > "$XDG_CONFIG_HOME/omaseal/config.json"
-"$BLOOD_CLI" recipients rm replica
-"$BLOOD_CLI" recipients list --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["recipients"]==[]'
-echo "ok replica mutations refused, reads allowed, recipients rm works"
+expect_fail "blood recipients rm unsupported" "$BLOOD_CLI" recipients rm replica
+rm "$XDG_STATE_HOME/omaseal/native/recipients.json"
+echo "ok replica mutations refused, reads allowed"
 
 echo "== legacy format 1 upgrade and unknown format refusal =="
 STORE_JSON="$XDG_STATE_HOME/omaseal/native/store.json"
@@ -224,7 +227,10 @@ expect_fail "blood double init refused" "$BLOOD_CLI" init
 echo "ok legacy read/upgrade, slash account, bad containers, partial init recovery"
 
 echo "== blood agent session =="
-BLOOD_RUN="$XDG_RUNTIME_DIR/omaseal-blood"
+if [ "$(uname -s)" != Linux ]; then
+  echo "SKIP: agent sessions need Linux tmpfs"
+else
+BLOOD_RUN="/run/user/$(id -u)/omaseal-blood"
 cp -R "$XDG_RUNTIME_DIR/omaseal" "$TMP/go-runtime-before"
 env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
 [ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status --json)" = '{"session_active":false}' ]
@@ -297,12 +303,12 @@ for i in 1 2 3 4 5; do
   [ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1)" = "go-v3" ] || { echo "FAIL concurrent unlock left invalid session"; exit 1; }
   env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
 done
+# The session location does not follow the environment.
 mkdir -p "$TMP/tmp-runtime"
-env -u OMASEAL_PASSPHRASE -u XDG_RUNTIME_DIR TMPDIR="$TMP/tmp-runtime" "$BLOOD_CLI" agent lock >/dev/null
 printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE -u XDG_RUNTIME_DIR TMPDIR="$TMP/tmp-runtime" "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null
-[ -d "$TMP/tmp-runtime/omaseal-blood-$(id -u)" ] || { echo "FAIL TMPDIR fallback missing uid suffix"; exit 1; }
-[ "$(env -u OMASEAL_PASSPHRASE -u XDG_RUNTIME_DIR TMPDIR="$TMP/tmp-runtime" "$BLOOD_CLI" get cross account1)" = "go-v3" ]
+[ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1)" = "go-v3" ]
 env -u OMASEAL_PASSPHRASE -u XDG_RUNTIME_DIR TMPDIR="$TMP/tmp-runtime" "$BLOOD_CLI" agent lock >/dev/null
+expect_fail "blood lock reaches the session from another environment" env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1
 printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null
 chmod 500 "$BLOOD_RUN"
 if env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null 2>&1; then
@@ -315,7 +321,8 @@ fi
 [ -f "$BLOOD_RUN/native-session.json" ]
 env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
 diff -r "$TMP/go-runtime-before" "$XDG_RUNTIME_DIR/omaseal"
-echo "ok agent unlock/status/lock, expiry, wrong passphrase, corrupt session, concurrent unlock, TMPDIR fallback, lock failure, Go runtime isolation"
+echo "ok agent unlock/status/lock, expiry, wrong passphrase, corrupt session, concurrent unlock, fixed location, lock failure, Go runtime isolation"
+fi
 
 echo "== result =="
 if [ "$FAILS" -ne 0 ]; then echo "negative failures: $FAILS"; exit 1; fi
