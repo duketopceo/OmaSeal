@@ -6,7 +6,8 @@ This branch is a bounded Blood rewrite of OmaSeal's cryptographic and native-sto
 - Branch: `feat/omaseal-in-blood`, based on `main` at `a5c7c2c`.
 - Compiler used: `blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)`.
 - Host: Apple M1 Max, arm64, macOS 27.0; Go `go1.27.4 darwin/arm64`; hyperfine 2.0.0.
-- No merge to `main`, release, or production deployment was performed.
+- The owner approved merging to `main` after testing; no release or production deployment is covered.
+- CI (`.github/workflows/ci.yml`, job `blood`) builds, tests and runs `parity.sh` and `security.sh` on Linux x86_64 and arm64 with Blood 0.0.23 pinned by SHA-256. The host and benchmark figures below are from the original macOS run.
 
 ## Implemented
 
@@ -58,10 +59,10 @@ This list is intentional scope, not a claim of completeness:
 - No Tailscale device sync, file sync, conflict resolution, backup/restore, import/migrate, doctor, selftest, logs, setup wizard, or MCP server.
 - No Hermes-native plugin packaging, API-key health sweep/expiry lifecycle, or provider integrations.
 - No flags, labels, hit counters, sort modes, tests sidecar, external-store backend, audit logging, telemetry, or full configuration parity.
-- No cross-platform validation beyond the tested arm64 macOS host; no Windows/Linux D-Bus verification.
+- No Windows validation and no Linux D-Bus verification. The security checks have not been run on macOS.
 - Go `getver` is not a registered command; `get --version N` is the supported Go equivalent. Blood supports both.
 
-The branch therefore provides a tested cryptographic/store/CLI/session slice, not a feature-complete OmaSeal rewrite. It must not replace `main` or ship to users without an independent security review, remaining feature work, and release sign-off.
+The branch therefore provides a tested cryptographic/store/CLI/session slice, not a feature-complete OmaSeal rewrite. It must not replace the Go implementation or ship to users without an independent security review, remaining feature work, and release sign-off.
 
 ## Validation evidence
 
@@ -177,7 +178,9 @@ Interpretation and limits:
 ## Follow-up risks
 
 1. Independent cryptographic review is mandatory before any production use. `std.crypto` itself is documented by Blood as pre-alpha/unaudited.
-2. Harden the session design: validate runtime-directory ownership/trust, add keychain or presence-gated unlock, and decide whether to support Go agent policy, separate agent grants, keep-alive renewal, and sliding expiry. The current session JSON is same-UID key material, not a security boundary against same-user processes.
+2. Harden the session design: add keychain or presence-gated unlock, and decide whether to support Go agent policy, separate agent grants, keep-alive renewal, and sliding expiry. The current session JSON is same-UID key material, not a security boundary against same-user processes.
 3. Expand unit tests for store serialization, escaping, tombstones, purge, recipient edge cases, malformed headers, and session edge cases beyond the current differential coverage.
 4. Implement or explicitly decide against the cut feature list, especially transport sync, TTY/keychain unlock, health sweeps, and Hermes packaging.
-5. Validate on Linux and Windows if cross-platform release is intended.
+5. Validate on Windows if cross-platform release is intended.
+6. Secrets over 16 MiB are rejected, unlike Go. Secrets that are not valid UTF-8 are rejected, while Go stores them altered.
+7. Passphrases and keys are not wiped from memory, and core dumps are not disabled.

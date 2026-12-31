@@ -71,6 +71,52 @@ jobs:
           make test
         shell: dbus-run-session -- bash --noprofile --norc -eo pipefail {0}
 
+  blood:
+    # The Blood rewrite in blood/: build, tests, Go parity and adversarial
+    # checks, on a pinned compiler verified by checksum before it is unpacked.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            asset: linux-x86_64
+            sha256: 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+          - runner: ubuntu-24.04-arm
+            asset: linux-arm64
+            sha256: d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e
+    runs-on: ${{ matrix.runner }}
+    env:
+      BLOOD_VERSION: 0.0.23
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          archive="$RUNNER_TEMP/blood.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-${{ matrix.asset }}.tar.gz"
+          echo "${{ matrix.sha256 }}  $archive" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          echo "BLOOD_BIN=$RUNNER_TEMP/blood/blood" >> "$GITHUB_ENV"
+          echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
+      - name: Check, test and build
+        working-directory: blood
+        run: |
+          "$BLOOD_BIN" --version
+          "$BLOOD_BIN" check
+          "$BLOOD_BIN" test
+          "$BLOOD_BIN" build
+      - name: Go parity
+        run: bash blood/scripts/parity.sh
+      - name: Security checks
+        run: bash blood/scripts/security.sh
+
   build-macos:
     # Mac client groundwork: the engine must keep compiling on macOS.
     # Keychain identity unit tests run on the Linux test jobs via a

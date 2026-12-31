@@ -1,7 +1,7 @@
 # OmaSeal in Blood
 
 Pre-alpha Blood rewrite of OmaSeal's age core and native store CLI.
-**Unaudited. Not for production. Not released. Do not merge this branch to `main` without explicit release approval.**
+**Unaudited. Not for production. Not released.** The owner approved merging this code to `main` after testing. That approval does not cover tagging or publishing a release.
 
 See [PARITY-STATUS.md](PARITY-STATUS.md) for implemented scope, known gaps, validation evidence, benchmark results, and risks.
 
@@ -19,6 +19,7 @@ cd blood
 "$HOME/.blood/bin/blood" test
 "$HOME/.blood/bin/blood" build
 ./scripts/parity.sh
+./scripts/security.sh
 RUNS=8 WARMUP=2 ./scripts/bench.sh
 ```
 
@@ -39,6 +40,10 @@ Only an explicit unlock mints a session:
 
 Sessions last 900 seconds. The runtime directory is `$XDG_RUNTIME_DIR/omaseal-blood`; fallbacks are `$TMPDIR/omaseal-blood-<uid>` and `$HOME/.run/omaseal-blood`. It is deliberately separate from Go OmaSeal's runtime directory.
 
-`native-session.json` is a single atomic `0600` file containing the ephemeral age key, expiry, and base64 ciphertext. `session-start` records the unlock time. The runtime directory is `0700`. Expired sessions are cleaned up; corrupt sessions are ignored. `agent lock` removes the session files and fails if removal fails.
+`native-session.json` is a single atomic `0600` file containing the ephemeral age key, expiry, and base64 ciphertext. `session-start` records the unlock time. The runtime directory is `0700`. Expired sessions are cleaned up; corrupt sessions, and sessions claiming to expire more than 900 seconds ahead, are ignored. A runtime directory that is a symlink or owned by another user is refused. `agent lock` removes the session files and fails if removal fails.
+
+The store refuses to guess about damaged input: a `store.json` that is not an object or repeats a key, a missing `identity.age` next to existing data, and an unreadable or malformed `config.json` (treated as a replica) all stop writes.
+
+New secrets are encrypted to `identity.pub` and `recipients.json` without authentication, as in Go OmaSeal: anyone who can write the native store directory can redirect them.
 
 The session file is same-UID key material. It is not a keychain, biometric gate, or security boundary against processes running as the same user. There is no interactive TTY prompt, Go-compatible agent policy mode, separate agent grant file, keep-alive renewal, or sliding expiry.
