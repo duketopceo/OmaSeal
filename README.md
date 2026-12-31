@@ -153,7 +153,9 @@ binary rollback, not a vault backup or migration.
 
 Run `omaseal settings` in a local terminal or choose unlock settings in
 interactive `omaseal setup`. Existing installations stay manual until you
-opt in. Settings do not open a session or extend a running one.
+opt in. Saving settings does not open a session or change its expiry immediately.
+A new idle timeout can extend an active session on the next authorized agent
+operation, up to the hard limit measured from the original unlock.
 
 1. Select **4** for a fixed 16-hour workday, or **C** for a custom duration
    such as `45 idle`. A shorter configured hard limit is respected.
@@ -182,8 +184,8 @@ native store's masked terminal prompt. A completed unlock dismisses the
 waiting request. If privacy cannot be confirmed, use the desktop. There is
 no phone-only approval link, new network listener, or mobile application.
 
-Desktop prompts use system dialogs on macOS, Zenity on Linux (with a
-configured masked prompter), and Windows PowerShell on Windows. Windows is
+Desktop prompts use system dialogs on macOS, Zenity or graphical Pinentry
+on Linux, and Windows PowerShell on Windows. Windows is
 experimental: use the native backend, not D-Bus or Unix shell hooks. A
 successful cross-build does not establish Windows runtime support.
 

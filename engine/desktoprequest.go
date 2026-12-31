@@ -170,6 +170,16 @@ func requestDesktop(p AgentPolicy, explicit bool) error {
 	go func() { defer close(done); wait() }()
 	defer func() { cancel(); <-done }()
 	defer func() {
+		// The original request may already be cancelled. Serialize the
+		// identity check and unlink with election of its successor.
+		cleanup, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		unlock, e := acquireUnlockGate(cleanup, nil)
+		if e != nil {
+			WriteLog("desktop: request cleanup deferred to expiry")
+			return
+		}
+		defer unlock()
 		if active() {
 			if !sessionReady() {
 				if e := atomicWriteSharedFile(requestPath()+".declined", nil, 0600); e != nil {
@@ -223,7 +233,7 @@ func requestDesktop(p AgentPolicy, explicit bool) error {
 		if e := requirePresenceStrict(ctx, "unlock shared OmaSeal session", "use the desktop"); e != nil {
 			return e
 		}
-		if e := unlockKeyringCollection(); e != nil {
+		if e := unlockDesktopKeyring(ctx); e != nil {
 			return e
 		}
 	}

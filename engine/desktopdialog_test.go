@@ -12,6 +12,27 @@ import (
 	"time"
 )
 
+func TestDesktopOmarchyPinentry(t *testing.T) {
+	t.Setenv("OMASEAL_GUI_PROMPT", "")
+	t.Setenv("WAYLAND_DISPLAY", "test-display")
+	stub, log := pinentryStub(t, "qt", "exit 2")
+	oldP, oldZ := pinentryCandidatePaths, zenityCandidatePaths
+	t.Cleanup(func() { pinentryCandidatePaths, zenityCandidatePaths = oldP, oldZ })
+	pinentryCandidatePaths = func() []string { return []string{stub} }
+	zenityCandidatePaths = func() []string { return nil }
+	if err := desktopConsentFor(t.Context(), "linux", AgentPolicy{Mode: "ask", SessionMinutes: 960}, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(log)
+	if err != nil || !strings.Contains(string(got), "CONFIRM") || !strings.Contains(string(got), "Preview only") || strings.Contains(string(got), "GETPIN") {
+		t.Fatalf("incorrect preview: %v", err)
+	}
+	t.Setenv("OMASEAL_GUI_PROMPT", "off")
+	if !errors.Is(desktopConsentFor(t.Context(), "linux", AgentPolicy{Mode: "ask"}, true), errGUIDisabled) {
+		t.Fatal("ignored disabled GUI")
+	}
+}
+
 func TestDesktopDialogScope(t *testing.T) {
 	now := time.Date(2026, 12, 30, 16, 30, 0, 0, time.UTC)
 	p := AgentPolicy{Mode: "ask", SessionMinutes: 960, MaxUnlockHours: 4, PrimaryAgent: "do-not-display"}

@@ -189,15 +189,10 @@ func saveWorkday(original, p AgentPolicy) error {
 	} else if err := requirePresenceStrict(ctx, reason, "use a local desktop to change unlock settings"); err != nil {
 		return err
 	}
-	// A lock or other policy edit during the dialog must not be undone.
-	current, err := loadAgentPolicy()
-	if err != nil {
-		return err
-	}
-	if !reflect.DeepEqual(original, current) {
-		return fmt.Errorf("agent policy changed; reopen settings")
-	}
-	if err := saveAgentPolicy(p); err != nil {
+	if err := updateAgentPolicy(&original, func(current *AgentPolicy) {
+		current.SessionMinutes, current.KeepAlive = p.SessionMinutes, p.KeepAlive
+		current.PromptRoute = p.PromptRoute
+	}); err != nil {
 		return err
 	}
 	WriteLog("agent settings saved: %s, %s requests", workdayDuration(p), workdayRoute(p.PromptRoute))

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -154,6 +155,134 @@ func keyringStore() (*ss.SecretService, dbus.BusObject, error) {
 		return nil, nil, keyringError(err)
 	}
 	return svc, collection, nil
+}
+
+// unlockDesktopKeyring uses a private bus: abandoning go-keyring's shared
+// Unlock call would leave its prompt running after the request was revoked.
+func unlockDesktopKeyring(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep the transport alive just long enough to send Dismiss on cancellation.
+	// Cancelling its own context also interrupts a stalled Auth or Hello.
+	lifetime, closeBus := context.WithCancel(context.WithoutCancel(ctx))
+	defer closeBus()
+	connect, stop := context.WithTimeout(ctx, keyringOpTimeout)
+	defer stop()
+	type connection struct {
+		bus *dbus.Conn
+		err error
+	}
+	ready := make(chan connection, 1)
+	go func() {
+		bus, err := dbus.ConnectSessionBus(dbus.WithContext(lifetime))
+		ready <- connection{bus, err}
+	}()
+	select {
+	case <-connect.Done():
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return keyringConnectError(errKeyringTimeout)
+	case result := <-ready:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if result.err != nil {
+			return keyringConnectError(result.err)
+		}
+		ctx, cancel := context.WithTimeout(ctx, keyringPromptTimeout)
+		defer cancel()
+		err := unlockDesktopCollection(ctx, result.bus)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return keyringError(err)
+	}
+}
+
+func unlockDesktopCollection(ctx context.Context, bus *dbus.Conn) error {
+	const (
+		service = "org.freedesktop.Secret.Service"
+		login   = dbus.ObjectPath("/org/freedesktop/secrets/collection/login")
+		alias   = dbus.ObjectPath("/org/freedesktop/secrets/aliases/default")
+	)
+	obj := bus.Object(secretServiceName, svcBasePath)
+	// Match go-keyring's GetLoginCollection preference without an unbounded
+	// GetProperty call. Providers without a login collection use the alias.
+	collection := alias
+	var collections dbus.Variant
+	if err := obj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, service, "Collections").Store(&collections); err == nil {
+		paths, _ := collections.Value().([]dbus.ObjectPath)
+		if slices.Contains(paths, login) {
+			collection = login
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var unlocked []dbus.ObjectPath
+	var prompt dbus.ObjectPath
+	if err := obj.CallWithContext(ctx, service+".Unlock", 0, []dbus.ObjectPath{collection}).Store(&unlocked, &prompt); err != nil {
+		return err
+	}
+	if prompt != "/" {
+		paths, err := waitDesktopKeyringPrompt(ctx, bus, prompt)
+		if err != nil {
+			return err
+		}
+		unlocked = append(unlocked, paths...)
+	}
+	if len(unlocked) != 1 || collection != alias && unlocked[0] != collection {
+		return errors.New("keyring collection was not unlocked")
+	}
+	return nil
+}
+
+func waitDesktopKeyringPrompt(ctx context.Context, bus *dbus.Conn, path dbus.ObjectPath) ([]dbus.ObjectPath, error) {
+	const prompt = "org.freedesktop.Secret.Prompt"
+	var owner string
+	if err := bus.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", 0, secretServiceName).Store(&owner); err != nil {
+		return nil, err
+	}
+	if err := bus.AddMatchSignalContext(ctx, dbus.WithMatchSender(owner), dbus.WithMatchObjectPath(path), dbus.WithMatchInterface(prompt), dbus.WithMatchMember("Completed")); err != nil {
+		return nil, err
+	}
+	signals := make(chan *dbus.Signal, 1)
+	bus.Signal(signals)
+	obj := bus.Object(owner, path)
+	defer func() {
+		if ctx.Err() != nil {
+			// The parent is already canceled. Never wait for a daemon reply.
+			obj.Call(prompt+".Dismiss", dbus.FlagNoReplyExpected)
+		}
+	}()
+	if err := obj.CallWithContext(ctx, prompt+".Prompt", 0, "").Err; err != nil {
+		return nil, err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case signal, ok := <-signals:
+			if !ok {
+				return nil, dbus.ErrClosed
+			}
+			if signal.Sender != owner || signal.Path != path || signal.Name != prompt+".Completed" {
+				continue
+			}
+			var dismissed bool
+			var result dbus.Variant
+			if err := dbus.Store(signal.Body, &dismissed, &result); err != nil {
+				return nil, err
+			}
+			if dismissed {
+				return nil, errPromptCancelled
+			}
+			paths, _ := result.Value().([]dbus.ObjectPath)
+			return paths, nil
+		}
+	}
 }
 
 // findItems returns every item matching service and account, regardless of

@@ -105,18 +105,35 @@ func consentCommand(ctx context.Context, platform string, p AgentPolicy, now tim
 
 // Consent only authorizes the next authentication step. A preview must stop here.
 func desktopConsent(ctx context.Context, p AgentPolicy, preview bool) error {
+	return desktopConsentFor(ctx, runtime.GOOS, p, preview)
+}
+
+func desktopConsentFor(ctx context.Context, platform string, p AgentPolicy, preview bool) error {
 	if !preview && p.Mode != "ask" {
 		return errPromptCancelled
 	}
 	if strings.EqualFold(os.Getenv("OMASEAL_GUI_PROMPT"), "off") {
 		return errGUIDisabled
 	}
-	if runtime.GOOS == "linux" && !graphicalSession() {
+	if platform == "linux" && !graphicalSession() {
 		return errNoGUIPrompter
 	}
 	ctx, cancel := context.WithTimeout(ctx, guiPromptTimeout)
 	defer cancel()
-	cmd := consentCommand(ctx, runtime.GOOS, p, agentNow().Local(), preview)
+	if platform == "linux" {
+		order, err := guiPrompterOrder()
+		if err != nil {
+			return err
+		}
+		if len(order) == 0 {
+			return errGUIDisabled
+		}
+		if order[0] == "pinentry" && (len(order) == 1 || len(zenityCandidatePaths()) == 0) {
+			title, body, _ := desktopQuestion(p, agentNow().Local(), preview)
+			return (&pinentryPrompter{}).confirm(ctx, title, body)
+		}
+	}
+	cmd := consentCommand(ctx, platform, p, agentNow().Local(), preview)
 	if cmd == nil {
 		return errNoGUIPrompter
 	}
@@ -125,7 +142,7 @@ func desktopConsent(ctx context.Context, p AgentPolicy, preview bool) error {
 		return err
 	}
 	// Zenity reports the selected button via exit status, not stdout.
-	if runtime.GOOS != "linux" && out != "continue" {
+	if platform != "linux" && out != "continue" {
 		return errPromptCancelled
 	}
 	return nil

@@ -76,6 +76,10 @@ func withUnlockGate(ctx context.Context, notice func(), unlocked func() bool, un
 // planted at the lock path (the runtime dir may be the /tmp fallback).
 func acquireUnlockGate(ctx context.Context, notice func()) (func(), error) {
 	path := filepath.Join(agentRuntimeDir(), unlockGateFile)
+	return acquireFileGate(ctx, path, notice)
+}
+
+func acquireFileGate(ctx context.Context, path string, notice func()) (func(), error) {
 	f, err := openGateFile(path)
 	if err != nil {
 		return nil, err
