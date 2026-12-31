@@ -75,9 +75,58 @@ pub fn native_dir() -> str needs { std.sys.Env } fails { Error } {
     state_base(true)?
 }
 
+// Creates each missing level 0700, so a loose umask cannot leave a parent of
+// the store writable by others.
+fn make_private_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i: u64 in 1u64..(path.len() + 1u64) {
+        if i < path.len() && path.byte(i) != 47u8 { continue }
+        let part: str = path[0u64..i].clone()
+        if std.sys.Fs.exists(part.clone())? { continue }
+        try {
+            std.sys.Fs.create_dir_mode(part.clone(), 0o700u32)?
+        } catch {
+            // Another process may have created it first.
+            e => if !std.sys.Fs.exists(part.clone())? { fail e },
+        }
+    }
+}
+
+// The runtime dir holds session key material and may sit under a shared tmp
+// dir, so it must be a real directory that this user owns.
+fn check_runtime_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    let unsafe_dir: Error = .Code { code: "unsafe_runtime_dir", msg: "runtime directory is a symlink, not a directory, or owned by another user" }
+    let ok: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        match st.kind {
+            .Dir => {
+                let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+                defer std.sys.Fs.close_quiet(fd)
+                // Only the owner may set the mode, even to its current value.
+                std.sys.set_file_mode(fd, st.mode.to_u32() & 0o7777u32)?
+                true
+            },
+            _ => false,
+        }
+    } catch {
+        _ => false,
+    }
+    if !ok { fail unsafe_dir }
+}
+
+// Checks before ensure_dir, which would otherwise chmod a symlink's target.
+fn ensure_runtime_dir(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        make_private_dirs(path)?
+    } catch {
+        _ => {},
+    }
+    check_runtime_dir(path)?
+    ensure_dir(path)?
+}
+
 fn ensure_dir(path: str) -> () needs { std.sys.Fs } fails { Error } {
     try {
-        std.sys.Fs.make_dir_all(path)?
+        make_private_dirs(path)?
     } catch {
         _ => fail .Code { code: "io_error", msg: "cannot create native store directory" },
     }
@@ -168,6 +217,8 @@ fn truthy_env(name: str) -> bool needs { std.sys.Env } {
     }
 }
 
+// An unreadable or malformed config counts as a replica: guessing "writable"
+// would let a replica be written through a typo. A missing file does not.
 fn config_replica() -> bool needs { std.sys.Env, std.sys.Fs } {
     try {
         let base: Option<str> = std.sys.Env.var_non_empty("XDG_CONFIG_HOME")
@@ -186,16 +237,17 @@ fn config_replica() -> bool needs { std.sys.Env, std.sys.Fs } {
         let txt: str = std.sys.Fs.read_text(path)?
         let doc: std.json.Doc = std.json.Doc.parse(txt)?
         let root: std.json.DocNode = doc.root()
+        if !root.is_object() { return true }
         let rep: Option<std.json.DocNode> = root.get("replica")
         match rep {
             .Some(n) => match n.as_bool() {
                 .Some(b) => b,
-                .None => false,
+                .None => !n.is_null(),
             },
             .None => false,
         }
     } catch {
-        _ => false,
+        _ => true,
     }
 }
 
@@ -435,6 +487,23 @@ fn req_i64(n: std.json.DocNode, field: str, code: str) -> i64 fails { Error } {
     }
 }
 
+const MAX_VERSION: u64 = 2_147_483_647u64
+
+// 9999-12-31T23:59:59Z. Larger or negative values trap the time formatter.
+const MAX_TIMESTAMP: i64 = 253_402_300_799i64
+
+fn req_time(n: std.json.DocNode, field: str, code: str) -> i64 fails { Error } {
+    let t: i64 = match n.get(field) {
+        .Some(v) => match v.as_i64() {
+            .Some(x) => x,
+            .None => fail .Code { code: code.clone(), msg: "store field ${field} is not a timestamp" },
+        },
+        .None => fail .Code { code: code.clone(), msg: "store field ${field} is missing" },
+    }
+    if t < 0i64 || t > MAX_TIMESTAMP { fail .Code { code: code.clone(), msg: "store field ${field} is out of range" } }
+    t
+}
+
 fn req_u64(n: std.json.DocNode, field: str, code: str) -> u64 fails { Error } {
     match n.get(field) {
         .Some(v) => match v.as_u64() {
@@ -469,12 +538,23 @@ fn parse_version(n: std.json.DocNode, code: str) -> Version fails { Error } {
     Version {
         v: req_u64(n, "v", code.clone())?,
         ct: req_str(n, "ct", code.clone())?,
-        created: req_i64(n, "created", code.clone())?,
+        created: req_time(n, "created", code.clone())?,
     }
 }
 
 fn empty_store() -> Store {
     Store { format: 2u64, items: Vec.new() }
+}
+
+// Two records under one key: which one wins is a guess, so refuse.
+fn reject_duplicate_keys(items: [Item], code: str) -> () fails { Error } {
+    let seen: Map<str, bool> = Map.new()
+    for i: u64 in 0u64..items.len() {
+        if seen.contains(items[i].key) {
+            fail .Code { code: code.clone(), msg: "store has a duplicate key" }
+        }
+        seen.insert(items[i].key.clone(), true)
+    }
 }
 
 fn parse_format2(root: std.json.DocNode, code: str) -> Store fails { Error } {
@@ -514,8 +594,8 @@ fn parse_format2(root: std.json.DocNode, code: str) -> Store fails { Error } {
                 items.push(Item {
                     key: req_str(n, "key", code.clone())?,
                     ct: req_str(n, "ct", code.clone())?,
-                    created: req_i64(n, "created", code.clone())?,
-                    updated: req_i64(n, "updated", code.clone())?,
+                    created: req_time(n, "created", code.clone())?,
+                    updated: req_time(n, "updated", code.clone())?,
                     external: opt_bool(n, "external", code.clone())?,
                     versions: versions,
                     tomb: opt_bool(n, "tomb", code.clone())?,
@@ -525,6 +605,7 @@ fn parse_format2(root: std.json.DocNode, code: str) -> Store fails { Error } {
             .None => break,
         }
     }
+    reject_duplicate_keys(items.view_of(), code)?
     Store { format: 2u64, items: items }
 }
 
@@ -548,8 +629,8 @@ fn parse_format1(root: std.json.DocNode, code: str) -> Store fails { Error } {
                 items.push(Item {
                     key: key.clone(),
                     ct: req_str(n, "ct", code.clone())?,
-                    created: req_i64(n, "created", code.clone())?,
-                    updated: req_i64(n, "updated", code.clone())?,
+                    created: req_time(n, "created", code.clone())?,
+                    updated: req_time(n, "updated", code.clone())?,
                     external: false,
                     versions: versions,
                     tomb: false,
@@ -559,6 +640,7 @@ fn parse_format1(root: std.json.DocNode, code: str) -> Store fails { Error } {
             .None => break,
         }
     }
+    reject_duplicate_keys(items.view_of(), code)?
     Store { format: 2u64, items: items }
 }
 
@@ -570,6 +652,8 @@ pub fn parse_store(bytes: [u8], code: str) -> Store fails { Error } {
         _ => fail .Code { code: code.clone(), msg: "store.json is not valid JSON" },
     }
     let root: std.json.DocNode = doc.root()
+    // Any other root would read as an empty store and be overwritten.
+    if !root.is_object() { fail .Code { code: code.clone(), msg: "store.json is not a JSON object" } }
     let fmt_node: Option<std.json.DocNode> = root.get("format")
     match fmt_node {
         .Some(f) => {
@@ -650,6 +734,12 @@ fn init_locked(pass: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.s
         write_secure(pub_path, std.bytes.of_str("${pub_s}\n"))?
         return ()
     }
+    // identity.age is gone but data encrypted to it remains: a new identity
+    // would strand those secrets and hide the loss.
+    let (_, pub_path) = identity_paths()?
+    if exists(pub_path)? || read_store_unlocked("bad_store")?.items.len() > 0u64 {
+        fail .Code { code: "identity_missing", msg: "identity.age is missing but this store has data; restore identity.age" }
+    }
     let id: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail age_err("identity generation failed") }
     write_identity(id.secret, pass)?
 }
@@ -721,16 +811,19 @@ struct SessionHeader {
     ct: str,
 }
 
-fn read_session_header() -> Option<SessionHeader> needs { std.sys.Fs, std.sys.Env } {
+fn read_session_header() -> Option<SessionHeader> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     try {
         let json_path: str = session_json_path()?
         if !std.sys.Fs.exists(json_path)? { return .None }
+        check_runtime_dir(runtime_dir()?)?
         let txt: str = std.sys.Fs.read_text(json_path)?
         let doc: std.json.Doc = std.json.Doc.parse(txt)?
         let root: std.json.DocNode = doc.root()
         let key: str = req_str(root, "key", "bad_session")?
         let exp: i64 = req_i64(root, "expires", "bad_session")?
         let ct: str = req_str(root, "ct", "bad_session")?
+        // No session is ever minted for longer than the TTL.
+        if exp > now_unix() + SESSION_TTL_SECONDS { return .None }
         .Some(SessionHeader { key: key, expires: exp, ct: ct })
     } catch {
         _ => .None,
@@ -803,7 +896,7 @@ fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.sys.Fs, s
 
 fn seed_session(id: omaseal.age.Identity) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { Error } {
     let d: str = runtime_dir()?
-    ensure_dir(d)?
+    ensure_runtime_dir(d)?
     let eph: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail age_err("session key generation failed") }
     let recs: Vec<omaseal.age.Recipient> = Vec.with_capacity(1u64)
     recs.push(omaseal.age.Recipient { public: eph.public })
@@ -995,7 +1088,8 @@ fn acquire_session_lock() -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env } 
     let d: str = runtime_dir()?
     // Leave an existing directory's mode alone: a lock that cannot remove its
     // files must still report that.
-    if !exists(d.clone())? { ensure_dir(d.clone())? }
+    if !exists(d.clone())? { ensure_runtime_dir(d.clone())? }
+    check_runtime_dir(d.clone())?
     lock_file("${d}/session.lock")?
 }
 
@@ -1077,6 +1171,7 @@ pub fn set_secret(service: str, account: str, secret: str) needs { std.sys.Fs, s
                 vs.push(Version { v: 1u64, ct: old_ct, created: old_updated })
             }
             let last: u64 = if vs.len() > 0u64 { vs[vs.len() - 1u64].v } else if old.last_v > 0u64 { old.last_v } else { 0u64 }
+            if last >= MAX_VERSION { fail .Code { code: "bad_store", msg: "version number is out of range" } }
             let next_v: u64 = last + 1u64
             vs.push(Version { v: next_v, ct: ct.clone(), created: now })
             let updated_item: Item = Item {

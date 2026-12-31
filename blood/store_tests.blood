@@ -1,0 +1,30 @@
+namespace omaseal.store_tests
+
+fn refused(text: str) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    try {
+        omaseal.store.parse_store(bytes.view_of(), "bad_store")?
+        false
+    } catch {
+        _ => true,
+    }
+}
+
+test "parse_store refuses a root that would read as an empty store" {
+    assert refused("[]")
+    assert refused("\"x\"")
+    assert refused("null")
+    assert !refused("{}")
+    assert !refused("{\"format\":2,\"items\":[]}")
+}
+
+test "parse_store refuses duplicate keys" {
+    let rec: str = "{\"key\":\"a/b\",\"ct\":\"x\",\"created\":1,\"updated\":1}"
+    assert !refused("{\"format\":2,\"items\":[${rec}]}")
+    assert refused("{\"format\":2,\"items\":[${rec},${rec}]}")
+}
+
+test "parse_store refuses timestamps the formatter cannot render" {
+    assert refused("{\"format\":2,\"items\":[{\"key\":\"a/b\",\"ct\":\"x\",\"created\":-1,\"updated\":1}]}")
+    assert refused("{\"format\":2,\"items\":[{\"key\":\"a/b\",\"ct\":\"x\",\"created\":1,\"updated\":253402300800}]}")
+}
