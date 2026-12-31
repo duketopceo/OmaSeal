@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/lipgloss/v2"
 )
@@ -18,7 +19,7 @@ func TestDoctorPanel(t *testing.T) {
 	for _, width := range []int{30, 48, 60, 80, 100} {
 		for _, n := range []int{4, 5} {
 			var out strings.Builder
-			if doctorPanel(&out, checks[:n], width) != (n == 4) {
+			if doctorPanel(&out, checks[:n], width, nil) != (n == 4) {
 				t.Fatal("changed doctor exit verdict")
 			}
 			s := out.String()
@@ -39,6 +40,43 @@ func TestDoctorPanel(t *testing.T) {
 			if strings.Index(s, "bitwarden") > strings.Index(s, "backend") {
 				t.Fatal("warning buried")
 			}
+		}
+	}
+}
+
+func TestDoctorOrderedReveal(t *testing.T) {
+	checks := []checkResult{
+		{name: "agent-fit", ok: true, message: "agents\nfirst hint\nsecond hint"},
+		{name: "backend", ok: true, message: "native"},
+		{name: "presence-gate", message: "missing"},
+	}
+	var instant, paced strings.Builder
+	plainOK := doctorPanel(&instant, checks, 80, nil)
+	var snapshots []string
+	var elapsed time.Duration
+	pacedOK := doctorPanel(&paced, checks, 80, func(d time.Duration) {
+		if d <= 0 {
+			t.Fatal("expected positive pause")
+		}
+		elapsed += d
+		snapshots = append(snapshots, paced.String())
+	})
+	if plainOK || pacedOK || instant.String() != paced.String() {
+		t.Fatal("pacing changed report or verdict")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("short report delayed %s", elapsed)
+	}
+	for _, pair := range [][2]string{{"1 failed", "missing"}, {"missing", "native"}, {"native", "agents"}, {"agents", "first hint"}, {"first hint", "second hint"}} {
+		found := false
+		for _, s := range snapshots {
+			if strings.Contains(s, pair[0]) && !strings.Contains(s, pair[1]) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("no visible step between %q and %q", pair[0], pair[1])
 		}
 	}
 }
