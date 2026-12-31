@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -77,7 +76,11 @@ func withUnlockGate(ctx context.Context, notice func(), unlocked func() bool, un
 // planted at the lock path (the runtime dir may be the /tmp fallback).
 func acquireUnlockGate(ctx context.Context, notice func()) (func(), error) {
 	path := filepath.Join(agentRuntimeDir(), unlockGateFile)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	return acquireFileGate(ctx, path, notice)
+}
+
+func acquireFileGate(ctx context.Context, path string, notice func()) (func(), error) {
+	f, err := openGateFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -85,14 +88,14 @@ func acquireUnlockGate(ctx context.Context, notice func()) (func(), error) {
 	giveUp := time.NewTimer(unlockGateMaxWait)
 	defer giveUp.Stop()
 	for {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := lockFile(f, lockExclusive|lockNonblock)
 		if err == nil {
 			return func() {
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = unlockFile(f)
 				f.Close()
 			}, nil
 		}
-		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
+		if !retryGateLock(err) {
 			f.Close()
 			return nil, err
 		}

@@ -18,6 +18,9 @@ import (
 )
 
 type fakeRelease struct {
+	unpinned     bool
+	ciConclusion string
+	tagSHA       string
 	tag          string
 	assetName    string
 	tarball      []byte
@@ -30,7 +33,11 @@ type fakeRelease struct {
 
 func makeReleaseTarball(t *testing.T, binary string, extras ...string) []byte {
 	t.Helper()
-	arch := "x86_64"
+	return makePlatformTarball(t, "omaseal-linux-x86_64", binary, extras...)
+}
+
+func makePlatformTarball(t *testing.T, folder, binary string, extras ...string) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
@@ -44,12 +51,12 @@ func makeReleaseTarball(t *testing.T, binary string, extras ...string) []byte {
 			t.Fatal(err)
 		}
 	}
-	if err := tw.WriteHeader(&tar.Header{Name: "omaseal-linux-" + arch + "/", Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+	if err := tw.WriteHeader(&tar.Header{Name: folder + "/", Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
 		t.Fatal(err)
 	}
-	add("omaseal-linux-"+arch+"/omaseal", 0o755, binary)
+	add(folder+"/omaseal", 0o755, binary)
 	for _, e := range extras {
-		add("omaseal-linux-"+arch+"/"+e, 0o644, "extra")
+		add(folder+"/"+e, 0o644, "extra")
 	}
 	if err := tw.Close(); err != nil {
 		t.Fatal(err)
@@ -66,6 +73,13 @@ func fakeBinary(tag string) string {
 
 func newFakeGitHub(t *testing.T, fr *fakeRelease) *httptest.Server {
 	t.Helper()
+	sha := strings.Repeat("a", 40)
+	if fr.ciConclusion == "" {
+		fr.ciConclusion = "success"
+	}
+	if fr.tagSHA == "" {
+		fr.tagSHA = sha
+	}
 	if fr.assetName == "" {
 		fr.assetName = "omaseal-linux-x86_64.tar.gz"
 	}
@@ -90,6 +104,14 @@ func newFakeGitHub(t *testing.T, fr *fakeRelease) *httptest.Server {
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
+		case r.URL.Path == "/repos/"+updateRepo+"/commits/"+fr.tag:
+			fmt.Fprintf(w, `{"sha":%q}`, fr.tagSHA)
+		case r.URL.Path == "/repos/"+updateRepo+"/actions/workflows/ci.yml/runs":
+			if r.URL.Query().Get("head_sha") != sha || r.URL.Query().Get("branch") != "main" || r.URL.Query().Get("event") != "push" {
+				http.Error(w, "incorrect filter", 400)
+				return
+			}
+			fmt.Fprintf(w, `{"workflow_runs":[{"head_sha":%q,"head_branch":"main","event":"push","status":"completed","conclusion":%q}]}`, sha, fr.ciConclusion)
 		case r.URL.Path == "/repos/"+updateRepo+"/releases/latest" || r.URL.Path == "/repos/"+updateRepo+"/releases/tags/"+fr.tag:
 			assets := []map[string]any{}
 			if fr.missingAsset != fr.assetName {
@@ -108,10 +130,15 @@ func newFakeGitHub(t *testing.T, fr *fakeRelease) *httptest.Server {
 					"browser_download_url": srv.URL + "/download/" + updateSumsAsset,
 				})
 			}
+			target := sha
+			if fr.unpinned {
+				target = "main"
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"tag_name": fr.tag,
-				"draft":    false,
-				"assets":   assets,
+				"tag_name":         fr.tag,
+				"target_commitish": target,
+				"draft":            false,
+				"assets":           assets,
 			})
 		case r.URL.Path == "/download/"+updateSumsAsset:
 			_, _ = w.Write(fr.sums)
@@ -187,8 +214,8 @@ func TestCompareAndNormalizeVersions(t *testing.T) {
 }
 
 func TestReleaseAssetName(t *testing.T) {
-	if _, err := releaseAssetName("darwin", "arm64"); err == nil || !strings.Contains(err.Error(), "Linux") {
-		t.Fatalf("darwin error = %v", err)
+	if n, err := releaseAssetName("darwin", "arm64"); err != nil || n != "omaseal-darwin-aarch64.tar.gz" {
+		t.Fatalf("darwin name=%q error = %v", n, err)
 	}
 	if n, err := releaseAssetName("linux", "amd64"); err != nil || n != "omaseal-linux-x86_64.tar.gz" {
 		t.Fatalf("amd64 = %q, %v", n, err)
@@ -279,6 +306,79 @@ func TestUpdateCheckWorksForDevBuilds(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "update available") {
 		t.Fatalf("output = %q", out.String())
+	}
+}
+
+func TestUpdateRequiresPassingCIForExactTag(t *testing.T) {
+	for _, fr := range []*fakeRelease{{ciConclusion: "failure"}, {ciConclusion: "cancelled"}, {ciConclusion: "skipped"}, {tagSHA: strings.Repeat("b", 40)}} {
+		fr.tag = "v0.8.0"
+		fr.tarball = makeReleaseTarball(t, fakeBinary(fr.tag))
+		u, _ := newTestUpdater(newFakeGitHub(t, fr), "v0.7.3")
+		if _, err := u.prepare(t.Context(), ""); err == nil {
+			t.Fatalf("unsafe release accepted: %s %s", fr.ciConclusion, fr.tagSHA)
+		}
+	}
+}
+
+func TestUpdateStandaloneMac(t *testing.T) {
+	const folder = "omaseal-darwin-aarch64"
+	candidate := strings.ReplaceAll(fakeBinary("v0.8.0"), "linux/amd64", "darwin/arm64")
+	u, _ := newTestUpdater(newFakeGitHub(t, &fakeRelease{tag: "v0.8.0", assetName: folder + ".tar.gz", tarball: makePlatformTarball(t, folder, candidate)}), "v0.7.3")
+	u.goos, u.goarch = "darwin", "arm64"
+	target := filepath.Join(t.TempDir(), "omaseal")
+	u.exePath = func() (string, error) { return target, nil }
+	if err := os.WriteFile(target, []byte("original"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.run(t.Context(), updateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string]string{target: candidate, target + ".previous": "original"} {
+		if b, err := os.ReadFile(file); err != nil || string(b) != want {
+			t.Fatalf("wrong result: %s", file)
+		}
+	}
+}
+
+func TestUpdatePostInstallRollback(t *testing.T) {
+	u, _ := newTestUpdater(newFakeGitHub(t, &fakeRelease{tag: "v0.8.0", tarball: makeReleaseTarball(t, fakeBinary("v0.8.0"))}), "v0.7.3")
+	target := filepath.Join(t.TempDir(), "omaseal")
+	for name, content := range map[string]string{target: "old", target + ".previous": "older", target + ".vault": "untouched"} {
+		if err := os.WriteFile(name, []byte(content), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u.exePath = func() (string, error) { return target, nil }
+	u.versionRunner = func(_ context.Context, path string) (string, error) {
+		if filepath.Base(path) == "omaseal" {
+			return "", fmt.Errorf("smoke test failed")
+		}
+		return "v0.8.0", nil
+	}
+	if err := u.run(t.Context(), updateOptions{}); err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("missing rollback: %v", err)
+	}
+	for name, want := range map[string]string{target: "old", target + ".previous": "older", target + ".vault": "untouched"} {
+		if b, e := os.ReadFile(name); e != nil || string(b) != want {
+			t.Fatalf("%s not preserved", name)
+		}
+	}
+}
+
+func TestUpdatePinsConfirmation(t *testing.T) {
+	u, _ := newTestUpdater(newFakeGitHub(t, &fakeRelease{tag: "v0.8.0", tarball: makeReleaseTarball(t, fakeBinary("v0.8.0"))}), "v0.7.3")
+	u.exePath = func() (string, error) { t.Fatal("touched installed executable"); return "", nil }
+	opts, err := parseUpdateArgs([]string{"--version", "v0.8.0", "--expected-sha256", strings.Repeat("f", 64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e := u.run(t.Context(), opts); e == nil || !strings.Contains(e.Error(), "changed since confirmation") {
+		t.Fatalf("unexpected result %v", e)
+	}
+	for _, s := range []string{"", strings.Repeat("g", 64)} {
+		if _, e := parseUpdateArgs([]string{"--expected-sha256", s}); e == nil {
+			t.Fatal("invalid hash accepted")
+		}
 	}
 }
 

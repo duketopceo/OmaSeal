@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -154,6 +157,134 @@ func keyringStore() (*ss.SecretService, dbus.BusObject, error) {
 		return nil, nil, keyringError(err)
 	}
 	return svc, collection, nil
+}
+
+// unlockDesktopKeyring uses a private bus: abandoning go-keyring's shared
+// Unlock call would leave its prompt running after the request was revoked.
+func unlockDesktopKeyring(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Keep the transport alive just long enough to send Dismiss on cancellation.
+	// Cancelling its own context also interrupts a stalled Auth or Hello.
+	lifetime, closeBus := context.WithCancel(context.WithoutCancel(ctx))
+	defer closeBus()
+	connect, stop := context.WithTimeout(ctx, keyringOpTimeout)
+	defer stop()
+	type connection struct {
+		bus *dbus.Conn
+		err error
+	}
+	ready := make(chan connection, 1)
+	go func() {
+		bus, err := dbus.ConnectSessionBus(dbus.WithContext(lifetime))
+		ready <- connection{bus, err}
+	}()
+	select {
+	case <-connect.Done():
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return keyringConnectError(errKeyringTimeout)
+	case result := <-ready:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if result.err != nil {
+			return keyringConnectError(result.err)
+		}
+		ctx, cancel := context.WithTimeout(ctx, keyringPromptTimeout)
+		defer cancel()
+		err := unlockDesktopCollection(ctx, result.bus)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return keyringError(err)
+	}
+}
+
+func unlockDesktopCollection(ctx context.Context, bus *dbus.Conn) error {
+	const (
+		service = "org.freedesktop.Secret.Service"
+		login   = dbus.ObjectPath("/org/freedesktop/secrets/collection/login")
+		alias   = dbus.ObjectPath("/org/freedesktop/secrets/aliases/default")
+	)
+	obj := bus.Object(secretServiceName, svcBasePath)
+	// Match go-keyring's GetLoginCollection preference without an unbounded
+	// GetProperty call. Providers without a login collection use the alias.
+	collection := alias
+	var collections dbus.Variant
+	if err := obj.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, service, "Collections").Store(&collections); err == nil {
+		paths, _ := collections.Value().([]dbus.ObjectPath)
+		if slices.Contains(paths, login) {
+			collection = login
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var unlocked []dbus.ObjectPath
+	var prompt dbus.ObjectPath
+	if err := obj.CallWithContext(ctx, service+".Unlock", 0, []dbus.ObjectPath{collection}).Store(&unlocked, &prompt); err != nil {
+		return err
+	}
+	if prompt != "/" {
+		paths, err := waitDesktopKeyringPrompt(ctx, bus, prompt)
+		if err != nil {
+			return err
+		}
+		unlocked = append(unlocked, paths...)
+	}
+	if len(unlocked) != 1 || collection != alias && unlocked[0] != collection {
+		return errors.New("keyring collection was not unlocked")
+	}
+	return nil
+}
+
+func waitDesktopKeyringPrompt(ctx context.Context, bus *dbus.Conn, path dbus.ObjectPath) ([]dbus.ObjectPath, error) {
+	const prompt = "org.freedesktop.Secret.Prompt"
+	var owner string
+	if err := bus.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", 0, secretServiceName).Store(&owner); err != nil {
+		return nil, err
+	}
+	if err := bus.AddMatchSignalContext(ctx, dbus.WithMatchSender(owner), dbus.WithMatchObjectPath(path), dbus.WithMatchInterface(prompt), dbus.WithMatchMember("Completed")); err != nil {
+		return nil, err
+	}
+	signals := make(chan *dbus.Signal, 1)
+	bus.Signal(signals)
+	obj := bus.Object(owner, path)
+	defer func() {
+		if ctx.Err() != nil {
+			// The parent is already canceled. Never wait for a daemon reply.
+			obj.Call(prompt+".Dismiss", dbus.FlagNoReplyExpected)
+		}
+	}()
+	if err := obj.CallWithContext(ctx, prompt+".Prompt", 0, "").Err; err != nil {
+		return nil, err
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case signal, ok := <-signals:
+			if !ok {
+				return nil, dbus.ErrClosed
+			}
+			if signal.Sender != owner || signal.Path != path || signal.Name != prompt+".Completed" {
+				continue
+			}
+			var dismissed bool
+			var result dbus.Variant
+			if err := dbus.Store(signal.Body, &dismissed, &result); err != nil {
+				return nil, err
+			}
+			if dismissed {
+				return nil, errPromptCancelled
+			}
+			paths, _ := result.Value().([]dbus.ObjectPath)
+			return paths, nil
+		}
+	}
 }
 
 // findItems returns every item matching service and account, regardless of
@@ -364,6 +495,7 @@ func (ssStore) List(service string) ([]Item, error) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var failures int
+	var fatalErr error
 	sem := make(chan struct{}, 64)
 	for _, p := range paths {
 		wg.Add(1)
@@ -375,8 +507,11 @@ func (ssStore) List(service string) ([]Item, error) {
 			if err != nil {
 				mu.Lock()
 				failures++
+				if fatalErr == nil && fatalListMetadataError(err) {
+					fatalErr = err
+				}
 				mu.Unlock()
-				return // locked or unreadable item; skip rather than fail the list
+				return // locked, vanished, or foreign item; skip it
 			}
 			if item.Service == "" || item.Account == "" {
 				return
@@ -388,10 +523,14 @@ func (ssStore) List(service string) ([]Item, error) {
 	}
 	wg.Wait()
 
-	// A total failure means the daemon died mid-list or the connection is
-	// broken — report that instead of masquerading as an empty keyring.
-	if len(paths) > 0 && len(items) == 0 && failures > 0 {
-		return nil, keyringError(fmt.Errorf("all %d item metadata reads failed", failures))
+	// A vanished or malformed foreign item is normal collection churn. Only a
+	// dead/timed-out daemon makes the result untrustworthy — otherwise report
+	// the good items and skip the rest instead of failing the whole listing.
+	if fatalErr != nil {
+		if errors.Is(fatalErr, context.DeadlineExceeded) && !errors.Is(fatalErr, errKeyringTimeout) {
+			fatalErr = fmt.Errorf("%w: item metadata: %v", errKeyringTimeout, fatalErr)
+		}
+		return nil, keyringError(fmt.Errorf("item metadata: %w", fatalErr))
 	}
 	if failures > 0 {
 		WriteLog("list: %d of %d items skipped (metadata read failed)", failures, len(paths))
@@ -408,6 +547,18 @@ func (ssStore) List(service string) ([]Item, error) {
 // single list for seconds, not forever — wg.Wait() would otherwise never
 // return, wedging the panel refresh and the sequential MCP server loop.
 const itemAttrTimeout = 10 * time.Second
+
+// fatalListMetadataError distinguishes daemon-level failures (the listing is
+// incomplete and unsafe to trust) from per-item churn such as a foreign key
+// disappearing between enumerating paths and reading properties.
+func fatalListMetadataError(err error) bool {
+	return errors.Is(err, errKeyringTimeout) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, dbus.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE)
+}
 
 // itemAttributes fetches just the Attributes property of an item.
 func itemAttributes(svc *ss.SecretService, path dbus.ObjectPath) (map[string]string, error) {

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -51,11 +50,11 @@ func withProviderCache(fn func(c *providerCache)) {
 		return
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lf, lockExclusive); err != nil {
 		fn(&providerCache{})
 		return
 	}
-	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lf)
 
 	c := &providerCache{}
 	path := filepath.Join(agentRuntimeDir(), "provider-cache.json")

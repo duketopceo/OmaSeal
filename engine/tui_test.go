@@ -92,6 +92,36 @@ func TestTUIRendersSecretsMetadataOnly(t *testing.T) {
 	}
 }
 
+func TestTUIFreshStoreNeverPrompts(t *testing.T) {
+	mcpFixture(t)
+	old := stdinIsTTY
+	stdinIsTTY = func() bool { return true }
+	t.Cleanup(func() { stdinIsTTY = old })
+	ns := newNativeStoreAt(t.TempDir(), agentRuntimeDir())
+	ns.prompt = func(string) (string, error) {
+		t.Fatal("dashboard attempted native initialization")
+		return "", errors.New("unexpected prompt")
+	}
+	currentStore = ns
+	msg := loadTUISecrets()().(tuiSecretsMsg)
+	if msg.err != nil || len(msg.items) != 0 {
+		t.Fatalf("fresh dashboard: %v", msg.err)
+	}
+}
+
+func TestTUIActionHandoff(t *testing.T) {
+	for key, want := range map[rune]string{'s': "settings", 'u': "agent unlock", 'p': "requests"} {
+		m, cmd := tuiSend(t, tuiModel{}, tuiRune(key))
+		if cmd == nil || m.action != want {
+			t.Fatalf("%c action: %s", key, m.action)
+		}
+		m, _ = tuiSend(t, tuiModel{filterMode: true}, tuiRune(key))
+		if m.action != "" || m.filter != string(key) {
+			t.Fatal("filter triggered action")
+		}
+	}
+}
+
 func TestTUIFilterNavigationAndTabs(t *testing.T) {
 	m := tuiModel{width: 100, height: 30, color: false, tab: tabSecrets, agentMode: "ask"}
 	m, _ = tuiSend(t, m, tuiSecretsMsg{items: tuiSampleItems()})

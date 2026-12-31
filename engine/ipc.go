@@ -104,10 +104,13 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 			return fail(err, helpFromError(err))
 		}
 		secret, err := storeGet(service, account)
+		if retryLockedRead(err) {
+			secret, err = storeGet(service, account)
+		}
 		if err != nil {
 			return fail(err, helpFromError(err))
 		}
-		WriteLog("access %s/%s caller=ipc", service, account)
+		WriteLog("access %s caller=ipc", statKey(service, account))
 		resp.Secret = secret
 
 	case "set":
@@ -199,10 +202,13 @@ func ipcDispatch(method string, jsonArgs string, stdin io.Reader) (ipcResponse, 
 			return fail(verr, helpFromError(verr))
 		}
 		secret, err := Resolve(context.Background(), service, account, true, false)
+		if retryLockedRead(err) {
+			secret, err = Resolve(context.Background(), service, account, true, false)
+		}
 		if err != nil {
 			return fail(err, helpFromError(err))
 		}
-		WriteLog("access %s/%s caller=ipc", service, account)
+		WriteLog("access %s caller=ipc", statKey(service, account))
 		resp.Secret = secret
 
 	case "test":

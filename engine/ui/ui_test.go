@@ -13,8 +13,19 @@ import (
 	"text/tabwriter"
 	"unsafe"
 
+	"charm.land/lipgloss/v2"
 	"golang.org/x/sys/unix"
 )
+
+func TestDimDoesNotPadContinuation(t *testing.T) {
+	t.Setenv("TERM", "xterm-256color")
+	t.Setenv("NO_COLOR", "")
+	slave, _ := openPTY(t)
+	line := Dim(slave, "short\n                         continuation")
+	if lipgloss.Width(strings.Split(line, "\n")[0]) != 5 {
+		t.Fatal("dim style padded first line")
+	}
+}
 
 // openPTY returns the slave side of a fresh pseudo-terminal, so tests can
 // exercise the "interactive terminal" branch without a real terminal. The

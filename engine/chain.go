@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -82,7 +81,7 @@ func (c *chainWriter) Write(p []byte) (int, error) {
 	var lf *os.File
 	if c.logPath != "" {
 		if f, err := os.OpenFile(c.lockPath, os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
-			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+			_ = lockFile(f, lockExclusive)
 			lf = f
 		}
 	}
@@ -95,7 +94,7 @@ func (c *chainWriter) Write(p []byte) (int, error) {
 	}
 	if _, err := c.w.Write(out.Bytes()); err != nil {
 		if lf != nil {
-			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = unlockFile(lf)
 			lf.Close()
 		}
 		return 0, err
@@ -104,7 +103,7 @@ func (c *chainWriter) Write(p []byte) (int, error) {
 		_ = os.WriteFile(c.statePath, []byte(prev+"\n"), 0o600)
 	}
 	if lf != nil {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(lf)
 		lf.Close()
 	}
 	c.pending = append(c.pending[:0], rest...)
@@ -282,9 +281,9 @@ func sharedLogLock(logPath string) func() {
 	if err != nil {
 		return func() {}
 	}
-	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_SH)
+	_ = lockFile(lf, lockShared)
 	return func() {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(lf)
 		lf.Close()
 	}
 }

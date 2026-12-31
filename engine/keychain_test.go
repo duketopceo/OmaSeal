@@ -24,7 +24,7 @@ func TestDefaultBackendIsNeverKeychain(t *testing.T) {
 		t.Fatal("defaultBackend must never be keychain")
 	}
 	switch runtime.GOOS {
-	case "darwin":
+	case "darwin", "windows":
 		if defaultBackend() != "native" {
 			t.Fatalf("darwin default = %q, want native", defaultBackend())
 		}
@@ -45,14 +45,14 @@ func TestSelectStoreEmptyConfigNeverKeychain(t *testing.T) {
 		if identityKindOf(s) == identityKindKeychain {
 			t.Fatal("empty config selected a Keychain identity holder")
 		}
-		if runtime.GOOS != "darwin" {
+		if runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
 			t.Fatalf("non-darwin empty config selected *nativeStore, want ssStore")
 		}
 		if identityKindOf(s) != identityKindFile {
 			t.Fatalf("darwin empty config identity kind = %q, want file", identityKindOf(s))
 		}
 	case ssStore:
-		if runtime.GOOS == "darwin" {
+		if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 			t.Fatal("darwin empty config selected secretservice, want native")
 		}
 	default:

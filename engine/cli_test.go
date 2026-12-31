@@ -34,6 +34,13 @@ func TestCommandTreeTranslatesToLegacyArgv(t *testing.T) {
 		want string // legacy argv, space-joined
 	}{
 		// secrets: old names and new names
+		{"agent herdr test", "herdr test"},
+		{"herdr watch", "herdr watch"},
+		{"herdr status", "herdr status"},
+		{"agentunlock --passphrase-stdin", "agent unlock --passphrase-stdin"},
+		{"unlock", "agent unlock"},
+		{"lock", "agent lock"},
+		{"status --json", "agent status --json"},
 		{"set openrouter default", "set openrouter default"},
 		{"set --ask openrouter default", "ask-save openrouter default"},
 		{"ask-save openrouter default", "ask-save openrouter default"},

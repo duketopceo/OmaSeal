@@ -869,8 +869,15 @@ func TestRunTestAllInterruptedOnLock(t *testing.T) {
 	t.Cleanup(func() { storeGet = oldG })
 
 	var buf bytes.Buffer
-	if code := runTestAll(&buf, "", 0, true); code != 2 {
+	var code int
+	errOut := captureStderr(t, func() {
+		code = runTestAll(&buf, "", 0, true)
+	})
+	if code != 2 {
 		t.Fatalf("exit = %d, want 2\n%s", code, buf.String())
+	}
+	if !strings.Contains(errOut, "code: locked") {
+		t.Fatalf("stderr dropped the interrupt cause: %q", errOut)
 	}
 	lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
 	var s testAllSummary
@@ -1114,10 +1121,15 @@ func TestLabelReplicaRefusesWrite(t *testing.T) {
 	}
 }
 
-// Cached verdicts map to R4 exits through the real binary — the freshness
-// path returns before the store read, so no store needed.
+// Cached verdicts map to R4 exits through the real binary. The store is
+// seeded because freshness now verifies the live credential fingerprint.
 func TestTestSingleBinaryExitCodes(t *testing.T) {
 	home := t.TempDir()
+	seedNativeStoreHome(t, home, map[string]string{
+		"ok/acct":    "ghp_ok",
+		"bad/acct":   "ghp_bad",
+		"flaky/acct": "ghp_flaky",
+	})
 	now := time.Now().UTC().Format(time.RFC3339)
 	writeSidecarFile(t, home, "labels.json", `{
 		"ok/acct": {"type": "api-key", "provider": "github"},
@@ -1125,10 +1137,10 @@ func TestTestSingleBinaryExitCodes(t *testing.T) {
 		"flaky/acct": {"type": "api-key", "provider": "github"}
 	}`)
 	writeSidecarFile(t, home, "tests.json", fmt.Sprintf(`{
-		"ok/acct": {"verdict": "valid", "provider": "github", "tested_at": %q},
-		"bad/acct": {"verdict": "invalid", "reason_class": "auth_rejected", "provider": "github", "tested_at": %q},
-		"flaky/acct": {"verdict": "could_not_test", "reason_class": "rate_limited", "retry_after_ms": 2000, "provider": "github", "tested_at": %q}
-	}`, now, now, now))
+		"ok/acct": {"verdict": "valid", "provider": "github", "tested_at": %q, "credential_fingerprint": %q},
+		"bad/acct": {"verdict": "invalid", "reason_class": "auth_rejected", "provider": "github", "tested_at": %q, "credential_fingerprint": %q},
+		"flaky/acct": {"verdict": "could_not_test", "reason_class": "rate_limited", "retry_after_ms": 2000, "provider": "github", "tested_at": %q, "credential_fingerprint": %q}
+	}`, now, credentialFingerprint("ghp_ok"), now, credentialFingerprint("ghp_bad"), now, credentialFingerprint("ghp_flaky")))
 
 	r := runBinaryHome(t, home, "", nil, "test", "ok", "acct", "--json")
 	if r.code != 0 {
@@ -1190,10 +1202,10 @@ func TestTestAllBinaryMixedVerdicts(t *testing.T) {
 		"ghost/gone": {"type": "api-key", "provider": "github"}
 	}`)
 	writeSidecarFile(t, home, "tests.json", fmt.Sprintf(`{
-		"gh/one": {"verdict": "valid", "provider": "github", "tested_at": %q},
-		"gh/two": {"verdict": "valid", "provider": "github", "tested_at": %q},
-		"or/key": {"verdict": "valid", "provider": "openrouter", "tested_at": %q}
-	}`, now, now, now))
+		"gh/one": {"verdict": "valid", "provider": "github", "tested_at": %q, "credential_fingerprint": %q},
+		"gh/two": {"verdict": "valid", "provider": "github", "tested_at": %q, "credential_fingerprint": %q},
+		"or/key": {"verdict": "valid", "provider": "openrouter", "tested_at": %q, "credential_fingerprint": %q}
+	}`, now, credentialFingerprint("ghp_aaa"), now, credentialFingerprint("ghp_bbb"), now, credentialFingerprint("sk-or-v1-ccc")))
 	writeManifestHome(t, home, "DENY denied/*\n")
 
 	r := runBinaryHome(t, home, "", nil, "test", "--all", "--json")

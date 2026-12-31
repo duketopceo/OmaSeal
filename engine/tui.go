@@ -46,6 +46,7 @@ type tuiDoctorMsg struct {
 }
 
 type tuiSessionMsg struct {
+	detail string
 	mode   string
 	until  time.Time
 	active bool
@@ -70,8 +71,11 @@ type tuiModel struct {
 	loadingDoctor bool
 
 	agentMode     string
+	sessionDetail string
+	action        string
 	sessionUntil  time.Time
 	sessionActive bool
+	update        tuiUpdate
 
 	helpScroll int
 }
@@ -92,15 +96,26 @@ func handleTUI() {
 	}
 	color := os.Getenv("NO_COLOR") == "" && term.IsTerminal(int(os.Stdout.Fd()))
 	p := tea.NewProgram(newTUIModel(color))
-	if _, err := p.Run(); err != nil {
+	final, err := p.Run()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
+	}
+	// Leave raw mode before handing control to a prompt or settings wizard.
+	if model, ok := final.(tuiModel); ok {
+		if args := model.actionArgs(); len(args) != 0 {
+			runLegacy(args)
+		}
 	}
 }
 
 func loadTUISecrets() tea.Cmd {
 	return func() tea.Msg {
-		items, err := listWithUsage("", "")
+		list := List
+		if ns, ok := currentStore.(*nativeStore); ok {
+			list = ns.listMetadata
+		}
+		items, _, err := enrichListing(list, "", "")
 		return tuiSecretsMsg{items: items, err: err}
 	}
 }
@@ -111,10 +126,15 @@ func loadTUIDoctor() tea.Cmd {
 
 func loadTUISession() tea.Cmd {
 	return func() tea.Msg {
-		mode := loadAgentPolicyOrDefault().Mode
+		p := loadAgentPolicyOrDefault()
+		detail := workdayDuration(p) + " · " + workdayRoute(p.PromptRoute)
+		if requestPending() {
+			detail = "Approval pending · " + detail
+		}
 		until, ok := readSessionExpiry()
 		return tuiSessionMsg{
-			mode:   mode,
+			mode:   p.Mode,
+			detail: detail,
 			until:  until,
 			active: ok && time.Now().Before(until),
 		}
@@ -149,8 +169,22 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tuiSessionMsg:
 		m.agentMode = msg.mode
+		m.sessionDetail = msg.detail
 		m.sessionUntil = msg.until
 		m.sessionActive = msg.active
+		return m, nil
+	case tuiUpdateMsg:
+		if m.update.cancel != nil && msg.id == m.update.id {
+			m.update.cancel()
+			m.update.cancel = nil
+			m.update.status, m.update.tag, m.update.hash = msg.status, msg.tag, msg.hash
+		}
+		return m, nil
+	case tuiUpdateClick:
+		// A click is tied to the rendered view, not a later release or resize.
+		if button := m.updateButton(); button != nil && *button == msg {
+			return m.handleKey(tea.KeyPressMsg{Code: msg.key, Text: string(msg.key)})
+		}
 		return m, nil
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
@@ -161,13 +195,36 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m tuiModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	if key == "ctrl+c" {
+		m.update.dismiss()
 		return m, tea.Quit
 	}
 	if m.filterMode {
 		return m.handleFilterKey(msg, key)
 	}
+	if m.update.tag != "" && key != "i" && key != "c" && key != "esc" {
+		m.update.dismiss()
+	}
 	switch key {
+	case "c":
+		cmd := m.update.check(newUpdater())
+		return m, cmd
+	case "i":
+		if m.canInstallUpdate() {
+			m.action = "update"
+			return m, tea.Quit
+		}
+		return m, nil
+	case "esc":
+		if m.update.status != "" {
+			m.update.dismiss()
+			return m, nil
+		}
+	case "u", "s", "p":
+		m.update.dismiss()
+		m.action = map[string]string{"u": "agent unlock", "s": "settings", "p": "requests"}[key]
+		return m, tea.Quit
 	case "q":
+		m.update.dismiss()
 		return m, tea.Quit
 	case "?":
 		m.tab = tabHelp
@@ -351,10 +408,17 @@ func (m tuiModel) View() tea.View {
 	v := tea.NewView(strings.Join(m.render(width, height), "\n"))
 	v.AltScreen = true
 	v.WindowTitle = "OmaSeal"
+	if button := m.updateButton(); button != nil {
+		v.MouseMode = tea.MouseModeCellMotion
+		v.OnMouse = button.onMouse
+	}
 	return v
 }
 
 func (m tuiModel) render(width, height int) []string {
+	if m.update.tag != "" && !m.filterMode {
+		return m.updateReview(width, height)
+	}
 	header := m.headerLines(width)
 	bodyHeight := height - len(header) - 4
 	if bodyHeight < 1 {
@@ -387,7 +451,7 @@ func (m tuiModel) apply(st lipgloss.Style, s string) string {
 }
 
 func (m tuiModel) headerLines(width int) []string {
-	plain := "OmaSeal · keys for your agents, kept in your keyring"
+	plain := "OmaSeal"
 	ver := fmt.Sprintf("%s · %s", version, target())
 	if m.height < 14 {
 		return []string{m.apply(tuiAccentStyle, truncatePlain(plain+"  "+ver, width))}
@@ -410,8 +474,7 @@ func (m tuiModel) headerLines(width int) []string {
 			lines = append(lines, truncatePlain(line, width))
 		}
 		indent := strings.Repeat(" ", ui.SealMarkWidth()+3)
-		lines = append(lines, m.apply(tuiDimStyle, truncatePlain(indent+"OmaSeal · keys for your agents, kept in your keyring", width)))
-		lines = append(lines, m.apply(tuiDimStyle, truncatePlain(indent+ver, width)))
+		lines = append(lines, m.apply(tuiDimStyle, truncatePlain(indent+"OmaSeal  /  "+ver, width)))
 		return lines
 	}
 	if width >= 40 && m.height >= 18 {
@@ -420,7 +483,7 @@ func (m tuiModel) headerLines(width int) []string {
 		if rightWidth >= 12 {
 			right := []string{
 				"OmaSeal",
-				"keys for your agents, kept in your keyring",
+				"",
 				ver,
 				"",
 				"",
@@ -511,8 +574,13 @@ func (m tuiModel) footerLines(width int) (string, string) {
 	}
 	if m.filterMode {
 		hint = "type to filter · enter keep · esc close · backspace delete"
+	} else if m.update.status != "" {
+		return m.updateFooter(width)
 	}
 	status := "metadata only — no secret values are loaded here"
+	if m.sessionDetail != "" {
+		status = "u unlock · s settings · p requests  |  " + m.sessionDetail
+	}
 	statusStyle := tuiDimStyle
 	switch {
 	case m.tab == tabSecrets && m.secretErr != "":
@@ -523,7 +591,7 @@ func (m tuiModel) footerLines(width int) (string, string) {
 	case m.loadingSecrets:
 		status = "refreshing secret index…"
 	}
-	return m.apply(tuiDimStyle, truncatePlain(hint, width)),
+	return m.checkHint(width, hint),
 		m.apply(statusStyle, truncatePlain(status, width))
 }
 
@@ -889,6 +957,9 @@ func tuiHelpLines() []string {
 		"  enter        keep filter and leave typing",
 		"  esc          close filter input or clear the filter",
 		"  r            refresh the current panel",
+		"  c            check GitHub for updates",
+		"  i            install shown release",
+		"  esc          cancel update check",
 		"  ?            open this help",
 		"  q            quit",
 		"",
@@ -899,7 +970,7 @@ func tuiHelpLines() []string {
 		"Commands",
 		"  omaseal doctor             full health report",
 		"  omaseal doctor update      verify release pairing and availability",
-		"  omaseal update             atomically replace the Linux binary",
+		"  omaseal update             install a verified release",
 		"  omaseal agent status       agent mode and session window",
 		"  omaseal set / get / rm     manage secret values",
 	}

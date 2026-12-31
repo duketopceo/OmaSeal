@@ -25,6 +25,8 @@ jobs:
           sudo apt-get install -y qt6-declarative-dev-tools
       - name: Panel checks
         run: bash scripts/check-panel.sh
+      - name: Test release checks
+        run: python3 -B scripts/test-release-gate.py
       - name: Install Secret Service dependencies
         run: |
           sudo apt-get update

@@ -323,16 +323,27 @@ func toolOperation(name string) string {
 // reads and writes. DENY rejects outright; ASK requires an unlocked session
 // even when the global agent mode is open; ALLOW proceeds. A missing or
 // empty manifest applies no per-secret policy.
-func checkManifestPolicy(service, account string) error {
+// manifestPolicyOf is the single load-and-evaluate path shared by agent reads
+// and key-health tests so the manifest semantics cannot drift between gates.
+// An empty/missing manifest is the implicit allow used by both callers.
+func manifestPolicyOf(service, account string) (RulePolicy, string, error) {
 	m, err := LoadManifest()
 	if err != nil {
-		return newError("manifest_error", "omaseal manifest",
+		return "", "", newError("manifest_error", "omaseal manifest",
 			fmt.Errorf("AI manifest unreadable; refusing agent access: %w", err))
 	}
 	if m == nil || len(m.Rules) == 0 {
-		return nil
+		return PolicyAllow, "", nil
 	}
 	policy, desc := m.CheckPolicy(service, account)
+	return policy, desc, nil
+}
+
+func checkManifestPolicy(service, account string) error {
+	policy, desc, err := manifestPolicyOf(service, account)
+	if err != nil {
+		return err
+	}
 	switch policy {
 	case PolicyDeny:
 		return newError("manifest_denied", "omaseal manifest check "+service+" "+account,
@@ -353,15 +364,11 @@ func checkManifestPolicy(service, account string) error {
 // without a session prompt. The store must already be unlocked to read
 // the key, so per-secret ASK adds no gate the lock does not already impose.
 func checkManifestPolicyForTest(service, account string) error {
-	m, err := LoadManifest()
+	policy, desc, err := manifestPolicyOf(service, account)
 	if err != nil {
-		return newError("manifest_error", "omaseal manifest",
-			fmt.Errorf("AI manifest unreadable; refusing agent access: %w", err))
+		return err
 	}
-	if m == nil || len(m.Rules) == 0 {
-		return nil
-	}
-	if policy, desc := m.CheckPolicy(service, account); policy == PolicyDeny {
+	if policy == PolicyDeny {
 		return newError("manifest_denied", "omaseal manifest check "+service+" "+account,
 			fmt.Errorf("AI manifest denies testing %s/%s (%s)", service, account, desc))
 	}
@@ -424,6 +431,13 @@ func manifestDeniesPayload(m *Manifest, payload string) bool {
 	if m == nil {
 		return false
 	}
+	// Canonical escaped keys are unambiguous: decode before matching.
+	if strings.HasPrefix(payload, encodedStatKeyPrefix) {
+		if service, account, ok := parseStatKey(payload); ok {
+			return manifestDenies(m, service, account)
+		}
+	}
+	// Legacy raw payloads with "/" are ambiguous; hide on any DENY split.
 	for i := 0; i < len(payload); i++ {
 		if payload[i] == '/' && manifestDenies(m, payload[:i], payload[i+1:]) {
 			return true
@@ -436,7 +450,7 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 	r := mcpToolCallResponse{Content: []map[string]any{}}
 
 	op := toolOperation(req.Name)
-	if op != "" {
+	if op != "" && op != "get" && op != "resolve" {
 		if err := CheckAgentOperation(op); err != nil {
 			return toolErrorResp(req, err)
 		}
@@ -455,14 +469,14 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		if err := checkManifestPolicy(service, account); err != nil {
+		if err := checkPromptedRead(op, service, account); err != nil {
 			return toolErrorResp(req, err)
 		}
 		v, err := storeGet(service, account)
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		WriteLog("access %s/%s caller=mcp", service, account)
+		WriteLog("access %s caller=mcp", statKey(service, account))
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": v})
 		if w := rotationWarning(service, account); w != "" {
 			r.Content = append(r.Content, map[string]any{"type": "text", "text": w})
@@ -480,14 +494,14 @@ func callMCPTool(req mcpToolCall) *mcpResponse {
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		if err := checkManifestPolicy(service, account); err != nil {
+		if err := checkPromptedRead(op, service, account); err != nil {
 			return toolErrorResp(req, err)
 		}
 		v, err := Resolve(context.Background(), service, account, true, false)
 		if err != nil {
 			return toolErrorResp(req, err)
 		}
-		WriteLog("access %s/%s caller=mcp", service, account)
+		WriteLog("access %s caller=mcp", statKey(service, account))
 		r.Content = append(r.Content, map[string]any{"type": "text", "text": v})
 		if w := rotationWarning(service, account); w != "" {
 			r.Content = append(r.Content, map[string]any{"type": "text", "text": w})

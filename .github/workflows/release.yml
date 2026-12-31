@@ -7,8 +7,35 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require a stable version tag on main
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - name: Test release checks
+        run: python3 scripts/test-release-gate.py
+      - name: Require successful CI on this exact main push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-gate.py ci
+
   build:
+    needs: gate
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -16,11 +43,8 @@ jobs:
       # so no GITHUB_TOKEN write scope is required here.
     strategy:
       matrix:
-        include:
-          - goarch: amd64
-            release_name: x86_64
-          - goarch: arm64
-            release_name: aarch64
+        goos: [linux, darwin]
+        arch: [x86_64, aarch64]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -28,33 +52,14 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: engine/go.mod
-      - name: Build linux/${{ matrix.goarch }} (${{ matrix.release_name }})
-        run: |
-          mkdir -p dist/omaseal-linux-${{ matrix.release_name }}
-          cd engine
-          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.goarch }} go build \
-            -ldflags "-X main.version=${GITHUB_REF_NAME} -X main.commit=${GITHUB_SHA::7}" \
-            -o omaseal .
-          cd ..
-          # Stamp the plugin manifest version from the tag — same source as
-          # main.version above — so the tarball never reports a stale version.
-          # Double quotes: the parameter expansion must run inside the sed
-          # program, and the grep proves the stamp actually landed (sed exits
-          # 0 on zero substitutions).
-          sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"${GITHUB_REF_NAME#v}\"/" manifest.json
-          grep -q "\"version\": \"${GITHUB_REF_NAME#v}\"" manifest.json \
-            || { echo "manifest.json version stamp did not land" >&2; exit 1; }
-          cp engine/omaseal dist/omaseal-linux-${{ matrix.release_name }}/omaseal
-          cp BarWidget.qml Panel.qml PanelJobs.qml PanelModel.qml SecretsView.qml AgentSection.qml AddEditForm.qml manifest.json README.md LICENSE contrib/omaseal-provider.service dist/omaseal-linux-${{ matrix.release_name }}/
-          # install.sh installs units/ and hooks/ when present — keep in step with Makefile's tarball.
-          mkdir -p dist/omaseal-linux-${{ matrix.release_name }}/units dist/omaseal-linux-${{ matrix.release_name }}/hooks
-          cp contrib/systemd/omaseal-lockwatch.service dist/omaseal-linux-${{ matrix.release_name }}/units/
-          cp contrib/omarchy/omaseal-plugin-update.hook dist/omaseal-linux-${{ matrix.release_name }}/hooks/
-          tar -czf dist/omaseal-linux-${{ matrix.release_name }}.tar.gz -C dist omaseal-linux-${{ matrix.release_name }}
+          cache-dependency-path: engine/go.sum
+      - name: Package ${{ matrix.goos }} / ${{ matrix.arch }}
+        run: bash scripts/release-gate-build.sh "${{ matrix.goos }}" "${{ matrix.arch }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: omaseal-linux-${{ matrix.release_name }}
-          path: dist/omaseal-linux-${{ matrix.release_name }}.tar.gz
+          name: omaseal-${{ matrix.goos }}-${{ matrix.arch }}
+          path: dist/omaseal-${{ matrix.goos }}-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
 
   release:
     needs: build
@@ -70,10 +75,19 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Refuse to replace an existing release or draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$tags"; then
+            echo "Release already exists. Review any previous draft before retrying." >&2
+            exit 1
+          fi
       - name: Write checksums
         run: |
           cd dist
-          sha256sum *.tar.gz > sha256sums.txt
+          sha256sum -- *.tar.gz > sha256sums.txt
       - name: Sign checksums
         env:
           GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
@@ -86,61 +100,26 @@ jobs:
           echo "$GPG_PRIVATE_KEY" | gpg --batch --import
           cd dist
           gpg --batch --yes --armor --detach-sign --default-key "$GPG_KEY_ID" -o sha256sums.txt.asc sha256sums.txt
-      - name: Create GitHub release
+      - name: Upload a draft only
+        id: draft
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
+          draft: true
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          overwrite_files: false
           files: |
             dist/*.tar.gz
             dist/sha256sums*
           generate_release_notes: true
-      - name: Verify GitHub asset digests match sha256sums.txt
+      - name: Recheck CI, tag and draft digests before publishing
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
         run: |
-          # GitHub stores a sha256 digest for each uploaded asset. Pair every
-          # tarball's GitHub digest with its sha256sums.txt entry and pair the
-          # checksum file itself with its GitHub digest; fail the release if
-          # any asset is unpaired or disagrees.
-          for attempt in 1 2 3 4 5; do
-            gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${GITHUB_REF_NAME}" \
-              --jq '.assets[] | [.name, (.digest // "")] | @tsv' > /tmp/asset-digests.tsv
-            if [ -s /tmp/asset-digests.tsv ] && ! awk -F '\t' '$1 ~ /\.tar\.gz$/ && $2 == "" {missing=1} END {exit !missing}' /tmp/asset-digests.tsv; then
-              break
-            fi
-            if [ "$attempt" = "5" ]; then
-              echo "GitHub never reported a SHA-256 digest for every release tarball" >&2
-              cat /tmp/asset-digests.tsv >&2
-              exit 1
-            fi
-            sleep 2
-          done
-          python3 - <<'PY'
-          import hashlib
-          import pathlib
-          import sys
-
-          digests = {}
-          for line in pathlib.Path("/tmp/asset-digests.tsv").read_text().splitlines():
-              name, _, digest = line.partition("\t")
-              digests[name] = digest.strip()
-
-          sums_path = pathlib.Path("dist/sha256sums.txt")
-          sums_hash = hashlib.sha256(sums_path.read_bytes()).hexdigest()
-          if digests.get("sha256sums.txt") != f"sha256:{sums_hash}":
-              sys.exit("GitHub digest for sha256sums.txt does not match the uploaded file")
-
-          sums = {}
-          for line in sums_path.read_text().splitlines():
-              parts = line.split()
-              if len(parts) >= 2:
-                  sums[parts[1]] = parts[0]
-          if not sums:
-              sys.exit("sha256sums.txt has no entries")
-          for name, digest in sums.items():
-              if digests.get(name) != f"sha256:{digest}":
-                  sys.exit(f"sha256 pairing failed for {name}: GitHub={digests.get(name)!r} sums={digest!r}")
-          print(f"Verified GitHub SHA-256 pairing for {len(sums)} tarball(s) and sha256sums.txt")
-          PY
+          python3 scripts/release-gate.py draft
+          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" \
+            -F draft=false --jq '.draft' | grep -Fx false
 
   # Post-release packaging bump. Container jobs run as root and makepkg
   # refuses root — so the work runs as a non-root builder via runuser on
@@ -182,6 +161,8 @@ jobs:
           set -euo pipefail
           useradd -m builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
+          # Expand these variables in the builder shell, not as root.
+          # shellcheck disable=SC2016
           runuser -u builder -- env HOME=/home/builder bash -euo pipefail -c '
             cd "$GITHUB_WORKSPACE"
             git config user.name "github-actions[bot]"

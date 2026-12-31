@@ -1,9 +1,42 @@
 package ui
 
 import (
+	"io"
 	"strings"
 	"testing"
+
+	"charm.land/lipgloss/v2"
 )
+
+func TestResponsiveBanner(t *testing.T) {
+	for _, width := range []int{26, 40, 56, 64, 100} {
+		s := bannerText(io.Discard, width, "v0.7.3-11-g296926f", "linux/arm64")
+		if lipgloss.Width(s) > width || !strings.Contains(s, "OmaSeal") || !strings.Contains(s, "linux/arm64") || strings.Contains(s, "\x1b") {
+			t.Fatalf("%d: %q", width, s)
+		}
+		if strings.Contains(s, "██╔") != (width >= ArtWidth()+4) {
+			t.Fatal("wrong art size")
+		}
+	}
+}
+
+func TestNarrowSectionAndExpiry(t *testing.T) {
+	for _, width := range []int{24, 32, 52} {
+		var out strings.Builder
+		Section(&out, "▟█▙  OmaSeal / Unlock settings", width)
+		if lipgloss.Width(out.String()) > width {
+			t.Errorf("overflow at %d", width)
+		}
+	}
+	const expiry = "2026-12-31T12:00:00Z"
+	for _, cols := range []int{24, 32, 52, 80} {
+		var out strings.Builder
+		Field(&out, "session", "active until "+expiry, cols)
+		if !strings.Contains(out.String(), expiry) || lipgloss.Width(out.String()) > cols {
+			t.Errorf("split timestamp %d: %q", cols, out.String())
+		}
+	}
+}
 
 func TestArtLinesAreStableAndCopied(t *testing.T) {
 	lines := ArtLines()

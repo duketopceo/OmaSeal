@@ -495,6 +495,20 @@ Panel {
           }
         }
 
+        // Bulk-test progress has its own slot so paced progress lines never
+        // hide delete confirmation, copy, or save feedback in the notice.
+        Text {
+          textFormat: Text.PlainText
+          id: testAllProgressText
+          visible: jobs.testAllProgress !== ""
+          Layout.fillWidth: true
+          text: jobs.testAllProgress
+          color: root.readableAccent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.WordWrap
+        }
+
         // Status Notice Banner
         Text {
           textFormat: Text.PlainText

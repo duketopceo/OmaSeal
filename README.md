@@ -121,24 +121,90 @@ omarchy-restart-shell
 
 ## Update in place (verified)
 
-`omaseal update` self-updates Linux release binaries without touching the
-secret store, so it works while the store is locked:
+Click **Check updates** or press **c** in the terminal dashboard. If a newer stable
+release passes verification, review the tag and archive hash, then press
+**i** or click **Install** to confirm, or **Esc** to cancel. Nothing installs on startup. Local
+development builds are check-only in the dashboard.
+
+`omaseal update` updates standalone macOS and Linux release binaries
+without opening the vault. Windows and embedded app binaries are excluded.
 
 ```sh
 omaseal update --check          # current vs latest + checksum pairing check
 omaseal update                  # download, verify, atomically replace
-omaseal update --version v0.7.3 # pin a specific release
+omaseal update --version "$TAG" # pin a verified stable release
 omaseal doctor update --json    # update availability as a doctor check
 ```
 
-Before downloading the tarball, it requires three SHA-256 values to agree:
+The release workflow requires all five CI jobs on the exact main push and
+publishes only after the draft assets match local digests. The CLI resolves
+the tag independently, checks that commit against main CI, and rejects old
+releases without a pinned commit. Even `--force` cannot skip those gates.
+Before downloading the tarball, it checks:
 GitHub's API digest for the asset, GitHub's API digest for `sha256sums.txt`,
 and the tarball's entry inside that checksum file. A missing digest fails
 closed. The staged binary must report the release tag on `--version`, and the
-old binary is kept at `<path>.previous`. Self-update is Linux-only today
-because releases only publish Linux assets; local `dev` builds require
-`--force`. The release workflow runs the same GitHub-digest pairing check
-after upload and fails the release on any mismatch.
+installed binary must report the same version again. If the second check
+fails the installer restores the old binary and preserves the older backup.
+After success the last working binary is at `<path>.previous`. This is a
+binary rollback, not a vault backup or migration.
+
+## Desktop unlock requests
+
+Run `omaseal settings` in a local terminal or choose unlock settings in
+interactive `omaseal setup`. Existing installations stay manual until you
+opt in. Saving settings does not open a session or change its expiry immediately.
+A new idle timeout can extend an active session on the next authorized agent
+operation, up to the hard limit measured from the original unlock.
+
+1. Select **4** for a fixed 16-hour workday, or **C** for a custom duration
+   such as `45 idle`. A shorter configured hard limit is respected.
+2. Choose **D** for desktop or **H** for desktop plus Herdr. Confirm the
+   harmless preview reached the intended devices. **M** restores manual mode.
+3. Press **S**, confirm, and authenticate. Use `omaseal status` to check the
+   route, idle or fixed duration, and hard limit.
+
+In ask mode, eligible MCP reads and locked noninteractive CLI/IPC get and
+resolve operations can request a shared session. The dialog does not identify
+the caller. Approve only a request you expect: other agents can use the same
+session, subject to the existing policy. No write is automatically retried.
+Concurrent reads share a prompt. Denial suppresses automatic retries for 30
+seconds. A request waits at most 90 seconds for approval; clients with shorter
+timeouts may need to repeat the read. Use `omaseal requests` to inspect or
+`omaseal lock` to revoke. A native vault still needs its passphrase.
+
+In clients with shell escapes, use `! omaseal agentunlock` or
+`! omaseal agent unlock` after enabling desktop prompts. The leading
+`!` belongs to the client, not OmaSeal. Do not enter secrets in agent chat.
+
+### Herdr
+
+Choose in-app notifications in Herdr (`delivery = "herdr"` under
+`[ui.toast]` in its config). Select **H** in `omaseal settings` and confirm the preview in the Herdr
+session on this machine. Run these commands inside the target session:
+
+| Command | Purpose |
+|---|---|
+| `omaseal herdr status` | Inspect the configured route and pending state without sending anything. |
+| `omaseal herdr test` | Ask Herdr for a preview and verify its display receipt. No grant is created. |
+| `omaseal herdr watch` | Keep a read-only pane showing pending requests. Ctrl+C stops it. |
+
+The desktop prompt runs independently. A busy, rate-limited or unfocused
+Herdr client gets another chance every ten seconds while the same request
+is pending. A disabled client, malformed response or transport error stops
+retries. A display receipt does not prove the user read the message.
+
+Herdr relays a notice, not authorization. On a phone already connected to the
+same user and host, use `omaseal agentunlock --terminal` **only in a trusted,
+private, unrecorded interactive shell**, not an agent pane. This uses the
+native store's masked terminal prompt. A completed unlock dismisses the
+waiting request. If privacy cannot be confirmed, use the desktop. There is
+no phone-only approval link, new network listener, or mobile application.
+
+Desktop prompts use system dialogs on macOS, Zenity or graphical Pinentry
+on Linux, and Windows PowerShell on Windows. Windows is
+experimental: use the native backend, not D-Bus or Unix shell hooks. A
+successful cross-build does not establish Windows runtime support.
 
 ## Interactive console
 
@@ -152,6 +218,8 @@ and keyboard help. It reads metadata only — service, account, labels, usage,
 rotation flags, test verdicts — and never calls `get`, so refreshing cannot
 unlock the store or load a secret value into memory. Actions that change
 secrets, unlock an agent session, or edit policy remain in the CLI.
+Bare `omaseal` opens the console on an interactive terminal. Press `u`,
+`s` or `p` to exit into unlock, settings or pending requests.
 
 Keys: `1`/`2`/`3` or `tab` switch panels, `j`/`k` move, `/` filters, `r`
 refreshes the current panel, `?` opens help, and `q` quits. `NO_COLOR=1`
