@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -24,16 +25,19 @@ import (
 // recurse into a `secretservice` backend that would call itself.
 
 func handleProvider() {
+	if runtime.GOOS == "windows" {
+		fmt.Fprintln(os.Stderr, "provider: D-Bus Secret Service is unavailable on Windows")
+		os.Exit(1)
+	}
 	if len(os.Args) < 3 {
 		providerUsage()
 		os.Exit(1)
 	}
 	switch os.Args[2] {
 	case "serve":
-		if err := providerServe(); err != nil {
-			fmt.Fprintln(os.Stderr, "provider serve:", err)
-			os.Exit(1)
-		}
+		// Serve only returns on startup failure or loss of the bus name.
+		fmt.Fprintln(os.Stderr, "provider serve:", providerServe())
+		os.Exit(1)
 	case "status":
 		if err := providerStatus(os.Args[3:]); err != nil {
 			fmt.Fprintln(os.Stderr, "provider status:", err)
@@ -69,7 +73,9 @@ func providerUsage() {
 // until the name is lost. Startup failures are typed errors — under systemd
 // the unit simply fails rather than racing a foreign owner.
 func providerServe() error {
-	dropDumpable()
+	if err := prepareProvider(); err != nil {
+		return err
+	}
 
 	store := newNativeStore()
 	// An uninitialized store can never satisfy a bus Prompt — init needs a

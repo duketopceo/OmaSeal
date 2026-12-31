@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -86,10 +85,10 @@ func updateFlags(mut func(map[string]RotationFlag)) error {
 		return err
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lf, lockExclusive); err != nil {
 		return fmt.Errorf("locking flags file: %w", err)
 	}
-	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	defer func() { _ = unlockFile(lf) }()
 	flags, err := loadFlags()
 	if err != nil {
 		return err

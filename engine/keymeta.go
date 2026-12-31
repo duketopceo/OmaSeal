@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 // Item metadata sidecars: labels.json and tests.json live beside flags.json
@@ -120,10 +119,10 @@ func updateSidecar[T any](filePath func() (string, error), mut func(map[string]T
 		return err
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lf, lockExclusive); err != nil {
 		return fmt.Errorf("locking sidecar %s: %w", filepath.Base(path), err)
 	}
-	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	defer func() { _ = unlockFile(lf) }()
 	m := map[string]T{}
 	if err := loadSidecar(path, &m, true); err != nil {
 		return err

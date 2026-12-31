@@ -74,6 +74,10 @@ func main() {
 	// Before anything resolves a runtime dir or dials the bus: an SSH or
 	// headless shell must see the same sessions the desktop unlocked.
 	sessionEnv = recoverSessionEnv()
+	if len(os.Args) == 1 && stdinIsTTY() && term.IsTerminal(int(os.Stdout.Fd())) {
+		runLegacy([]string{"tui"})
+		return
+	}
 
 	// `--version` / `-v` keep their exact historic output and exit path.
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
@@ -212,6 +216,17 @@ func runLegacy(argv []string) {
 		handleBackup()
 	case "setup":
 		runSetup()
+	case "settings":
+		if err := runWorkdaySettings(); err != nil {
+			printError("", err)
+			os.Exit(1)
+		}
+	case "requests":
+		if requestPending() {
+			fmt.Println("Shared agent session requested · approve on desktop or run omaseal agentunlock in a private terminal")
+		} else {
+			fmt.Println("No pending requests.")
+		}
 	case "agent":
 		handleAgent()
 	case "jev":
@@ -302,6 +317,9 @@ func handleGet() {
 	}
 	start := time.Now()
 	secret, err := Get(service, account)
+	if retryLockedRead(err) {
+		secret, err = Get(service, account)
+	}
 	logOpResult("get", service+"/"+account, start, err)
 	if err != nil {
 		printError("retrieving secret: ", err)
@@ -1384,7 +1402,7 @@ func itemLabelText(it Item) string {
 		parts = append(parts, it.Label)
 	}
 	if it.Type != "" || it.Provider != "" {
-		b := it.Provider
+		var b string
 		switch {
 		case it.Type != "" && it.Provider != "":
 			b = it.Type + ":" + it.Provider // [api-key:github]
@@ -1496,6 +1514,9 @@ func handleResolve() {
 	}
 	start := time.Now()
 	secret, err := Resolve(context.Background(), service, account, true, true)
+	if retryLockedRead(err) {
+		secret, err = Resolve(context.Background(), service, account, true, true)
+	}
 	logOpResult("resolve", service+"/"+account, start, err)
 	if err != nil {
 		printError("resolving secret: ", err)
@@ -1718,15 +1739,7 @@ func handleSelfTest() {
 	ui.Done("selftest ok: set/get/delete round-trip passed", "keyring round-trip passed (set, get, delete)")
 }
 
-// readSecretDeadline reads stdin like readSecret but gives up after d, so
-// callers that cannot see their caller's stdin (IPC) fail instead of hanging
-// on a held-open pipe.
-func readSecretDeadline(d time.Duration) (string, error) {
-	return readSecretFrom(os.Stdin, d)
-}
-
-// readSecretFrom is readSecretDeadline on an injected reader so IPC tests
-// can drive the piped-secret path without a real stdin.
+// readSecretFrom bounds the IPC read so a held-open pipe cannot stall it.
 func readSecretFrom(r io.Reader, d time.Duration) (string, error) {
 	type result struct {
 		s   string

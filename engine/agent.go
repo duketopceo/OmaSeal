@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +55,7 @@ var agentNow = func() time.Time { return time.Now().UTC() }
 // `omaseal agent mode ask --ungated` and cleared by any other `agent mode`
 // invocation, so it is never on silently.
 type AgentPolicy struct {
+	PromptRoute    string `json:"prompt_route,omitempty"`
 	Mode           string `json:"mode"`
 	SessionMinutes int    `json:"session_minutes"`
 	KeepAlive      bool   `json:"keep_alive,omitempty"`
@@ -217,6 +219,17 @@ func isValidMode(mode string) bool {
 // agentRuntimeDir returns a per-user, non-persistent directory for the session
 // token. Prefer XDG_RUNTIME_DIR (tmpfs) so the session is cleared on logout.
 func agentRuntimeDir() string {
+	if runtime.GOOS == "windows" && os.Getenv("XDG_RUNTIME_DIR") == "" {
+		base, err := os.UserCacheDir()
+		if err != nil || !filepath.IsAbs(base) {
+			return "NUL:\\omaseal"
+		}
+		dir := filepath.Join(base, "OmaSeal", "runtime")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return "NUL:\\omaseal"
+		}
+		return dir
+	}
 	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
 		dir := filepath.Join(base, agentConfigDirName)
 		_ = os.MkdirAll(dir, 0700)
@@ -305,6 +318,7 @@ func wipeAgentSession() error {
 }
 
 func clearAgentSession() error {
+	cancelErr := removeIfExists(requestPath())
 	var nerr error
 	dirs := []string{agentRuntimeDir()}
 	if ns, ok := currentStore.(*nativeStore); ok {
@@ -318,7 +332,7 @@ func clearAgentSession() error {
 		// have left in the runtime dir.
 		nerr = wipeNativeSessionFiles(dirs[0])
 	}
-	errs := []error{nerr, wipeAgentSession(), removeIfExists(svcUnlockEpochPath())}
+	errs := []error{cancelErr, nerr, wipeAgentSession(), removeIfExists(svcUnlockEpochPath())}
 	for _, d := range dirs {
 		errs = append(errs, removeIfExists(sessionStartPath(d)))
 	}
@@ -741,6 +755,7 @@ func PrintAgentStatus() {
 	}
 	fmt.Fprintf(os.Stderr, "agent mode:       %s\n", p.Mode)
 	fmt.Fprintf(os.Stderr, "session minutes:  %d\n", p.SessionMinutes)
+	fmt.Fprintf(os.Stderr, "window:           %s\nprompts:          %s\n", windowSummary(p), promptRoute(p))
 	keepAlive := "off"
 	if p.KeepAlive {
 		keepAlive = "on"
@@ -794,6 +809,14 @@ func agentStatusJSON() (string, error) {
 		// passphrase field feeding --passphrase-stdin; secretservice's
 		// presence dialog asks for nothing.
 		"backend": backend,
+	}
+	if invokedVerb == "status" {
+		out["max_unlock_hours"] = int(p.maxUnlockWindow() / time.Hour)
+		out["prompt_route"] = promptRoute(p)
+		out["request_pending"] = requestPending()
+		if ns, ok := currentStore.(*nativeStore); ok {
+			out["store_session_active"] = ns.sessionLive()
+		}
 	}
 	// The presence probe spawns subprocesses; only ask mode consumes the fields.
 	if p.Mode == "ask" {
@@ -921,7 +944,7 @@ func handleAgent() {
 		WriteLog("agent mode set to %s (%dm)", mode, mins)
 		ui.Done(fmt.Sprintf("Agent mode set to %s.", mode), fmt.Sprintf("agent mode is now %s", mode))
 	case "unlock":
-		if err := UnlockAgent(hasFlag(os.Args, "--passphrase-stdin")); err != nil {
+		if err := interactiveUnlock(hasFlag(os.Args, "--passphrase-stdin"), hasFlag(os.Args, "--terminal")); err != nil {
 			printError("", err)
 			os.Exit(1)
 		}
