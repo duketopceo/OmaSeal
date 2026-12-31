@@ -7,12 +7,13 @@ fn err(msg: str) -> omaseal.store.Error {
     omaseal.store.Error.Code { code: "cli_error", msg: msg.clone() }
 }
 
-fn out(s: str) needs { std.sys.Stdio } {
+// A closed pipe is not an error; any other write failure is.
+fn out(s: str) needs { std.sys.Stdio } fails { omaseal.store.Error } {
     let b: Vec<u8> = std.bytes.of_str(s)
     let _ = try {
         std.sys.Stdio.write_out_or_broken_pipe(b.view_of())?
     } catch {
-        _ => false,
+        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot write to stdout" },
     }
     ()
 }
@@ -31,9 +32,9 @@ fn tail(args: Vec<str>, start: u64) -> Vec<str> {
     outv
 }
 
-fn usage() needs { std.sys.Stdio } {
+fn usage() needs { std.sys.Stdio } fails { omaseal.store.Error } {
     let text: str = "omaseal-blood 0.1.0 (pre-alpha, unaudited, not for production)\nusage:\n  omaseal-blood init\n  omaseal-blood set <service> <account>        secret on stdin\n  omaseal-blood set omaseal://<service>/<account>\n  omaseal-blood get <service> <account>\n  omaseal-blood get --version <N> <service> <account>\n  omaseal-blood getver <N> <service> <account>\n  omaseal-blood history <service> <account>\n  omaseal-blood del <service> <account>\n  omaseal-blood purge <service> <account>\n  omaseal-blood list [service] [--json]\n  omaseal-blood recipients local\n  omaseal-blood recipients list [--json]\n  omaseal-blood recipients add <age1...> --name <name>\n  omaseal-blood recipients rm <name|age1...>\n  omaseal-blood agent unlock [--passphrase-stdin]\n  omaseal-blood agent lock\n  omaseal-blood agent status [--json]\n  omaseal-blood version\n"
-    out(text)
+    out(text)?
 }
 
 fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
@@ -68,23 +69,30 @@ fn read_stdin_secret() -> str needs { std.sys.Stdio } fails { omaseal.store.Erro
     s
 }
 
-// Ephemeral age test and benchmark outputs match the Go harness: atomic, not durable.
-fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { omaseal.store.Error } {
-    try {
-        std.sys.Fs.write_atomic(path, bytes.view_of())?
+// Ephemeral age test and benchmark outputs match the Go harness: atomic, not
+// durable. The temp file is created 0600 so plaintext is never wider.
+fn write_output(path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Random } fails { omaseal.store.Error } {
+    let rnd: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
     } catch {
-        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot write output file" },
+        _ => fail omaseal.store.Error.Code { code: "random_failed", msg: "cannot name output temp file" },
     }
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-    } catch {
-        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot open output file" },
-    }
-    defer std.sys.Fs.close_quiet(fd)
+    let tmp: str = "${path}.tmp-${std.text.to_hex(rnd)}"
     try {
-        std.sys.set_file_mode(fd, 0o600u32)?
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.CreateNew, 0o600u32)?
+        defer std.sys.Fs.close_quiet(fd)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        std.sys.Fs.rename(tmp, path)?
     } catch {
-        _ => {},
+        _ => {
+            let _ = try {
+                std.sys.Fs.remove(tmp)?
+                true
+            } catch {
+                _ => false,
+            }
+            fail omaseal.store.Error.Code { code: "io_error", msg: "cannot write output file" }
+        },
     }
 }
 
@@ -143,16 +151,16 @@ fn parse_creds(rest: Vec<str>) -> (str, str) fails { omaseal.store.Error } {
 
 fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } fails { omaseal.store.Error } {
     if args.len() < 1u64 {
-        usage()
+        usage()?
         return 2u8
     }
     let cmd: str = args[0].clone()
     if cmd == "version" || cmd == "--version" {
-        out("omaseal-blood 0.1.0 pre-alpha unaudited\n")
+        out("omaseal-blood 0.1.0 pre-alpha unaudited\n")?
         return 0u8
     }
     if cmd == "help" || cmd == "--help" || cmd == "-h" {
-        usage()
+        usage()?
         return 0u8
     }
     let rest: Vec<str> = tail(args, 1u64)
@@ -162,7 +170,7 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
         }
         let pass: str = required_pass()?
         omaseal.store.init_store(pass)?
-        out("ok initialized\n")
+        out("ok initialized\n")?
         return 0u8
     }
     if cmd == "set" {
@@ -174,7 +182,7 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
             fail err("secret cannot be empty")
         }
         omaseal.store.set_secret(service, account, secret)?
-        out("ok saved ${service}/${account}\n")
+        out("ok saved ${service}/${account}\n")?
         return 0u8
     }
     if cmd == "get" {
@@ -185,12 +193,12 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
             let n: u64 = parse_version_num(rest[1])?
             let (service, account) = parse_creds(tail(rest, 2u64))?
             let value: str = omaseal.store.get_version(service, account, n)?
-            out(value)
+            out(value)?
             return 0u8
         }
         let (service, account) = parse_creds(rest)?
         let value: str = omaseal.store.get_secret(service, account)?
-        out(value)
+        out(value)?
         return 0u8
     }
     if cmd == "getver" {
@@ -200,7 +208,7 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
         let n: u64 = parse_version_num(rest[0])?
         let (service, account) = parse_creds(tail(rest, 1u64))?
         let value: str = omaseal.store.get_version(service, account, n)?
-        out(value)
+        out(value)?
         return 0u8
     }
     if cmd == "history" {
@@ -208,28 +216,28 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
         let (vers, tomb) = omaseal.store.history(service, account)?
         if tomb {
             if vers.len() == 0u64 {
-                out("(deleted — history purged)\n")
+                out("(deleted — history purged)\n")?
             } else {
-                out("(deleted — history retained)\n")
+                out("(deleted — history retained)\n")?
             }
         }
         for i: u64 in 0u64..vers.len() {
             let v: omaseal.store.VersionInfo = vers[i]
             let marker: str = if v.active { "* " } else { "  " }
-            out("${marker}v${v.v}  ${omaseal.store.fmt_unix(v.created)}\n")
+            out("${marker}v${v.v}  ${omaseal.store.fmt_unix(v.created)}\n")?
         }
         return 0u8
     }
     if cmd == "del" || cmd == "delete" {
         let (service, account) = parse_creds(rest)?
         omaseal.store.delete_secret(service, account)?
-        out("ok deleted ${service}/${account}\n")
+        out("ok deleted ${service}/${account}\n")?
         return 0u8
     }
     if cmd == "purge" {
         let (service, account) = parse_creds(rest)?
         omaseal.store.purge_secret(service, account)?
-        out("ok purged ${service}/${account}\n")
+        out("ok purged ${service}/${account}\n")?
         return 0u8
     }
     if cmd == "list" {
@@ -252,18 +260,18 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
         let service: str = if have_service { positionals[0].clone() } else { "" }
         let items: Vec<omaseal.store.ListItem> = omaseal.store.list_items(service, have_service)?
         if mjw {
-            out(omaseal.store.list_json(items))
-            out("\n")
+            out(omaseal.store.list_json(items))?
+            out("\n")?
             return 0u8
         }
         if items.len() == 0u64 {
-            out("No secrets stored.\n")
+            out("No secrets stored.\n")?
             return 0u8
         }
-        out("SERVICE\tACCOUNT\tLABEL\n")
+        out("SERVICE\tACCOUNT\tLABEL\n")?
         for i: u64 in 0u64..items.len() {
             let it: omaseal.store.ListItem = items[i]
-            out("${it.service}\t${it.account}\t${it.label}\n")
+            out("${it.service}\t${it.account}\t${it.label}\n")?
         }
         return 0u8
     }
@@ -275,7 +283,7 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
         let rargs: Vec<str> = tail(rest, 1u64)
         if sub == "local" {
             if rargs.len() != 0u64 { fail err("recipients local takes no arguments") }
-            out("${omaseal.store.local_recipient_string()?}\n")
+            out("${omaseal.store.local_recipient_string()?}\n")?
             return 0u8
         }
         if sub == "list" {
@@ -292,26 +300,26 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
             let replica: bool = omaseal.store.is_replica()
             if mjw {
                 let j: str = "{\"local\":${omaseal.store.json_escape(local_key)},\"replica\":${if replica { "true" } else { "false" }},\"recipients\":["
-                out(j)
+                out(j)?
                 let first: bool = true
                 for i: u64 in 0u64..all.len() {
                     let e: omaseal.store.RecipientInfo = all[i]
                     if !e.local {
-                        if !first { out(",") }
+                        if !first { out(",")? }
                         first = false
-                        out("{\"name\":${omaseal.store.json_escape(e.name)},\"pubkey\":${omaseal.store.json_escape(e.pubkey)}}")
+                        out("{\"name\":${omaseal.store.json_escape(e.name)},\"pubkey\":${omaseal.store.json_escape(e.pubkey)}}")?
                     }
                 }
-                out("]}\n")
+                out("]}\n")?
                 return 0u8
             }
-            out("LOCAL  ${local_key}\n")
-            if replica { out("(replica — read-only)\n") }
+            out("LOCAL  ${local_key}\n")?
+            if replica { out("(replica — read-only)\n")? }
             let extra_count: u64 = 0u64
             for i: u64 in 0u64..all.len() {
                 let e: omaseal.store.RecipientInfo = all[i]
                 if !e.local {
-                    out("${e.name}  ${e.pubkey}\n")
+                    out("${e.name}  ${e.pubkey}\n")?
                     extra_count += 1u64
                 }
             }
@@ -341,13 +349,13 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
                 fail err("want recipients add <age1...> --name <name>")
             }
             omaseal.store.add_recipient(name, pk)?
-            out("ok added recipient ${name}\n")
+            out("ok added recipient ${name}\n")?
             return 0u8
         }
         if sub == "rm" || sub == "remove" {
             if rargs.len() != 1u64 { fail err("want recipients rm <name|age1...>") }
             omaseal.store.remove_recipient(rargs[0])?
-            out("ok removed recipient\n")
+            out("ok removed recipient\n")?
             return 0u8
         }
         fail err("unknown recipients command; want local|list|add|rm")
@@ -372,13 +380,13 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
                 fail err("passphrase cannot be empty")
             }
             let exp: i64 = omaseal.store.unlock_session(pass)?
-            out("unlocked until ${omaseal.store.fmt_unix(exp)}\n")
+            out("unlocked until ${omaseal.store.fmt_unix(exp)}\n")?
             return 0u8
         }
         if sub == "lock" {
             if aargs.len() != 0u64 { fail err("agent lock takes no arguments") }
             omaseal.store.lock_session()?
-            out("ok agent locked\n")
+            out("ok agent locked\n")?
             return 0u8
         }
         if sub == "status" {
@@ -396,9 +404,9 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
                     .Some(exp) => {
                         let rem: i64 = exp - omaseal.store.now_unix()
                         let left: i64 = if rem > 0i64 { rem } else { 0i64 }
-                        out("{\"session_active\":true,\"expires\":${exp},\"expires_at\":${omaseal.store.json_escape(omaseal.store.fmt_unix(exp))},\"remaining_seconds\":${left}}\n")
+                        out("{\"session_active\":true,\"expires\":${exp},\"expires_at\":${omaseal.store.json_escape(omaseal.store.fmt_unix(exp))},\"remaining_seconds\":${left}}\n")?
                     },
-                    .None => out("{\"session_active\":false}\n"),
+                    .None => out("{\"session_active\":false}\n")?,
                 }
                 return 0u8
             }
@@ -406,9 +414,9 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
                 .Some(exp) => {
                     let rem: i64 = exp - omaseal.store.now_unix()
                     let left: i64 = if rem > 0i64 { rem } else { 0i64 }
-                    out("session active; expires ${omaseal.store.fmt_unix(exp)} (${left}s remaining, ${exp})\n")
+                    out("session active; expires ${omaseal.store.fmt_unix(exp)} (${left}s remaining, ${exp})\n")?
                 },
-                .None => out("session inactive\n"),
+                .None => out("session inactive\n")?,
             }
             return 0u8
         }

@@ -483,6 +483,11 @@ fn parse_format2(root: std.json.DocNode, code: str) -> Store fails { Error } {
         .None => fail .Code { code: code.clone(), msg: "store items missing" },
     }
     let items: Vec<Item> = Vec.new()
+    // elems() is empty for a non-array, which the next write would persist as
+    // data loss. Go also writes and accepts null for "no items".
+    if !items_node.is_array() && !items_node.is_null() {
+        fail .Code { code: code.clone(), msg: "store items must be an array" }
+    }
     let elems: std.json.DocElems = items_node.elems()
     while true {
         let next: Option<std.json.DocNode> = elems.next(items_node)
@@ -492,6 +497,9 @@ fn parse_format2(root: std.json.DocNode, code: str) -> Store fails { Error } {
                 let versions: Vec<Version> = Vec.new()
                 match versions_node {
                     .Some(vn) => {
+                        if !vn.is_array() && !vn.is_null() {
+                            fail .Code { code: code.clone(), msg: "item versions must be an array" }
+                        }
                         let ve: std.json.DocElems = vn.elems()
                         while true {
                             let vnext: Option<std.json.DocNode> = ve.next(vn)
@@ -525,6 +533,9 @@ fn parse_format1(root: std.json.DocNode, code: str) -> Store fails { Error } {
         .Some(v) => v,
         .None => fail .Code { code: code.clone(), msg: "legacy store items missing" },
     }
+    if !items_node.is_object() && !items_node.is_null() {
+        fail .Code { code: code.clone(), msg: "legacy store items must be an object" }
+    }
     let items: Vec<Item> = Vec.new()
     let fields: std.json.DocFields = items_node.fields()
     while true {
@@ -535,7 +546,7 @@ fn parse_format1(root: std.json.DocNode, code: str) -> Store fails { Error } {
                 let n: std.json.DocNode = f.value
                 let versions: Vec<Version> = Vec.new()
                 items.push(Item {
-                    key: unesc_key_part(key.clone()),
+                    key: key.clone(),
                     ct: req_str(n, "ct", code.clone())?,
                     created: req_i64(n, "created", code.clone())?,
                     updated: req_i64(n, "updated", code.clone())?,
@@ -620,9 +631,25 @@ fn write_identity(secret: [u8; 32], pass: str) needs { std.sys.Fs, std.sys.Env, 
 }
 
 pub fn init_store(pass: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { Error } {
+    let (fd, _) = acquire_lock()?
+    defer std.sys.Fs.close_quiet(fd)
+    init_locked(pass)?
+}
+
+// The caller holds the store lock.
+fn init_locked(pass: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } fails { Error } {
     if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
     if pass.len() == 0u64 { fail .Code { code: "passphrase_required", msg: "passphrase cannot be empty" } }
-    if is_initialized()? { fail .Code { code: "already_initialized", msg: "native store already initialized" } }
+    if is_initialized()? {
+        let (_, pub_path) = identity_paths()?
+        if exists(pub_path)? { fail .Code { code: "already_initialized", msg: "native store already initialized" } }
+        // An interrupted init left only identity.age: rebuild the public half
+        // from it, never a new identity.
+        let old: omaseal.age.Identity = unwrap_identity_with(pass)?
+        let pub_s: str = omaseal.age.recipient_string(old.public) catch { _ => fail age_err("recipient encode failed") }
+        write_secure(pub_path, std.bytes.of_str("${pub_s}\n"))?
+        return ()
+    }
     let id: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail age_err("identity generation failed") }
     write_identity(id.secret, pass)?
 }
@@ -733,14 +760,25 @@ fn write_atomic_secure(path: str, bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Ra
     }
 }
 
+// Re-reads under the lock so a session minted after the caller saw the expired
+// one is kept.
+fn clear_expired_session() needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
+    let (fd, _) = acquire_session_lock()?
+    defer std.sys.Fs.close_quiet(fd)
+    match read_session_header() {
+        .Some(h) => if now_unix() >= h.expires { clear_session_files()? },
+        .None => {},
+    }
+}
+
 fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let header: SessionHeader = match read_session_header() {
         .Some(v) => v,
         .None => return .None,
     }
-    if now_unix() > header.expires {
+    if now_unix() >= header.expires {
         let _ = try {
-            clear_session_files()?
+            clear_expired_session()?
             true
         } catch {
             _ => false,
@@ -772,6 +810,8 @@ fn seed_session(id: omaseal.age.Identity) -> i64 needs { std.sys.Fs, std.sys.Env
     let secret_s: str = omaseal.age.identity_string(id.secret) catch { _ => fail age_err("identity encode failed") }
     let plain: Vec<u8> = std.bytes.of_str(secret_s)
     let ct: Vec<u8> = omaseal.age.encrypt_x25519(recs.view_of(), plain.view_of()) catch { _ => fail age_err("session encryption failed") }
+    let (fd, _) = acquire_session_lock()?
+    defer std.sys.Fs.close_quiet(fd)
     let now: i64 = now_unix()
     let exp: i64 = now + SESSION_TTL_SECONDS
     let eph_s: str = omaseal.age.identity_string(eph.secret) catch { _ => fail age_err("session key encode failed") }
@@ -791,6 +831,8 @@ pub fn unlock_session(pass: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys
 }
 
 pub fn lock_session() needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let (fd, _) = acquire_session_lock()?
+    defer std.sys.Fs.close_quiet(fd)
     clear_session_files()?
 }
 
@@ -944,13 +986,24 @@ fn write_store_unlocked(store: Store) needs { std.sys.Fs, std.sys.Env } fails { 
 }
 
 fn acquire_lock() -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
-    let d: str = native_dir()?
-    ensure_dir(d)?
-    let path: str = lock_path()?
+    ensure_dir(native_dir()?)?
+    lock_file(lock_path()?)?
+}
+
+// Serializes session writes, lock, and expired-session cleanup.
+fn acquire_session_lock() -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let d: str = runtime_dir()?
+    // Leave an existing directory's mode alone: a lock that cannot remove its
+    // files must still report that.
+    if !exists(d.clone())? { ensure_dir(d.clone())? }
+    lock_file("${d}/session.lock")?
+}
+
+fn lock_file(path: str) -> (std.os.Fd, str) needs { std.sys.Fs } fails { Error } {
     let fd: std.os.Fd = try {
         std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
     } catch {
-        _ => fail .Code { code: "io_error", msg: "cannot open store lock" },
+        _ => fail .Code { code: "io_error", msg: "cannot open lock file" },
     }
     let locked: bool = try {
         std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
@@ -960,14 +1013,14 @@ fn acquire_lock() -> (std.os.Fd, str) needs { std.sys.Fs, std.sys.Env } fails { 
     }
     if !locked {
         std.sys.Fs.close_quiet(fd)
-        fail .Code { code: "io_error", msg: "cannot lock store" }
+        fail .Code { code: "io_error", msg: "cannot take file lock" }
     }
     try {
         std.sys.set_file_mode(fd, 0o600u32)?
     } catch {
         _ => {},
     }
-    (fd, path)
+    (fd, path.clone())
 }
 
 fn find_item(store: Store, key: str) -> Option<u64> {
@@ -1001,14 +1054,15 @@ pub fn set_secret(service: str, account: str, secret: str) needs { std.sys.Fs, s
         fail .Code { code: "invalid_name", msg: "service, account, and secret must be non-empty" }
     }
     if is_replica() { fail .Code { code: "replica_read_only", msg: "replica store is read-only" } }
-    if !is_initialized()? {
-        let p: str = passphrase()?
-        init_store(p)?
-    }
-    let local: [u8; 32] = read_local_public()?
     let key: str = item_key(service, account)
     let (fd, _) = acquire_lock()?
     defer std.sys.Fs.close_quiet(fd)
+    let (_, pub_path) = identity_paths()?
+    if !is_initialized()? || !exists(pub_path)? {
+        let p: str = passphrase()?
+        init_locked(p)?
+    }
+    let local: [u8; 32] = read_local_public()?
     let store: Store = read_store_unlocked("bad_store")?
     let now: i64 = now_unix()
     let ct: str = encrypt_envelope(service, account, secret, local)?

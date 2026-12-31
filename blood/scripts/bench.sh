@@ -66,7 +66,8 @@ BLOODENV=(env "XDG_STATE_HOME=$BLOOD_STATE" "XDG_CONFIG_HOME=$BLOOD_CONFIG" "XDG
 
 # Go has no noninteractive init command, so seed its native identity with the
 # reference age tool in the same file layout. Blood initializes its own store.
-mkdir -p "$GO_STATE/omaseal/native"
+mkdir -p "$GO_STATE/omaseal/native" "$GO_CONFIG/omaseal"
+printf '{"backend":"native"}' > "$GO_CONFIG/omaseal/config.json"
 chmod 700 "$GO_STATE/omaseal/native"
 "$AGE_CLI" keygen > "$TMP/go-native.keys"
 sed -n 1p "$TMP/go-native.keys" | tr -d '\n' > "$TMP/go-native.id"
@@ -147,11 +148,11 @@ bench 'store-get-go' \
 bench 'store-get-blood' \
   "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
 bench 'store-cold-unlock-get-go' \
-  "$GO_PREFIX \"$GO_CLI\" agent lock >/dev/null 2>&1; printf '%s' \"$PASS\" | $GO_PREFIX \"$GO_CLI\" agent unlock --passphrase-stdin >/dev/null 2>&1; $GO_PREFIX \"$GO_CLI\" get bench acct >/dev/null 2>&1"
+  "$GO_PREFIX \"$GO_CLI\" agent lock >/dev/null 2>&1 && printf '%s' \"$PASS\" | $GO_PREFIX \"$GO_CLI\" agent unlock --passphrase-stdin >/dev/null 2>&1 && $GO_PREFIX \"$GO_CLI\" get bench acct >/dev/null 2>&1"
 bench 'store-cold-unlock-get-blood' \
-  "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent lock >/dev/null; printf '%s' \"$PASS\" | $BLOOD_PREFIX \"$BLOOD_CLI\" agent unlock --passphrase-stdin >/dev/null; $BLOOD_WARM_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
+  "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent lock >/dev/null && printf '%s' \"$PASS\" | $BLOOD_PREFIX \"$BLOOD_CLI\" agent unlock --passphrase-stdin >/dev/null && $BLOOD_WARM_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
 bench 'store-get-blood-cold-env' \
-  "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent lock >/dev/null; $BLOOD_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
+  "$BLOOD_WARM_PREFIX \"$BLOOD_CLI\" agent lock >/dev/null && $BLOOD_PREFIX \"$BLOOD_CLI\" get bench acct >/dev/null"
 bench 'agent-unlock-go' \
   "printf '%s' \"$PASS\" | $GO_PREFIX \"$GO_CLI\" agent unlock --passphrase-stdin >/dev/null 2>&1"
 bench 'agent-unlock-blood' \

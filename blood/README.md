@@ -31,10 +31,10 @@ Native store state lives under `$XDG_STATE_HOME/omaseal/native` (default `~/.loc
 Only an explicit unlock mints a session:
 
 ```bash
-omaseal-blood agent unlock --passphrase-stdin
-omaseal-blood agent status --json
-omaseal-blood get <service> <account>
-omaseal-blood agent lock
+./cli agent unlock --passphrase-stdin
+./cli agent status --json
+./cli get <service> <account>
+./cli agent lock
 ```
 
 Sessions last 900 seconds. The runtime directory is `$XDG_RUNTIME_DIR/omaseal-blood`; fallbacks are `$TMPDIR/omaseal-blood-<uid>` and `$HOME/.run/omaseal-blood`. It is deliberately separate from Go OmaSeal's runtime directory.

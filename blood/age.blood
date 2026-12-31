@@ -619,9 +619,9 @@ fn parse_header(data: [u8]) -> ParsedHeader fails { Error } {
             if s.body.len() != 32u64 { fail .Msg("invalid X25519 stanza body") }
             let ep: Vec<u8> = base64_raw_decode(bytes_of(s.args[0u64]).view_of())?
             if ep.len() != 32u64 { fail .Msg("invalid X25519 ephemeral key") }
-        } else {
-            fail .Msg("unsupported age stanza")
         }
+        // age requires unknown stanza types to be ignored; the header MAC
+        // still covers them.
     }
     if scrypt_count > 0u64 && (scrypt_count != 1u64 || stanzas.len() != 1u64) {
         fail .Msg("scrypt stanza must be the only stanza")

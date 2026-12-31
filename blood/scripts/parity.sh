@@ -25,7 +25,10 @@ export XDG_CONFIG_HOME="$TMP/config"
 export XDG_RUNTIME_DIR="$TMP/run"
 export HOME="$TMP/home"
 export OMASEAL_PASSPHRASE="$PASS"
-mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$HOME"
+mkdir -p "$XDG_STATE_HOME" "$XDG_CONFIG_HOME/omaseal" "$XDG_RUNTIME_DIR" "$HOME"
+# Go defaults to the desktop keyring on Linux; every check here is native.
+NATIVE_CONFIG='{"backend":"native"}'
+printf '%s' "$NATIVE_CONFIG" > "$XDG_CONFIG_HOME/omaseal/config.json"
 GO_ENV=(env "HOME=$HOME" "GOMODCACHE=${GOMODCACHE:-$REAL_HOME/go/pkg/mod}" "GOCACHE=${GOCACHE:-$REAL_HOME/Library/Caches/go-build}")
 
 echo "== toolchains =="
@@ -91,13 +94,14 @@ expect_fail() {
 }
 "$AGE_CLI" keygen > "$AGE_TMP/other.keys"
 OTHER_ID="$(sed -n 1p "$AGE_TMP/other.keys")"
+printf '%s\n' "$OTHER_ID" > "$AGE_TMP/other.idfile"
 printf 'tamper payload fixture' > "$AGE_TMP/tamper.plain"
 "$AGE_CLI" encrypt-x25519 "$GO_PUB" "$AGE_TMP/tamper.plain" "$AGE_TMP/go.base.age"
 "$BLOOD_CLI" age-encrypt-x25519 "$AGE_TMP/blood.pub" "$AGE_TMP/tamper.plain" "$AGE_TMP/blood.base.age"
 "$AGE_CLI" encrypt-scrypt "$PASS" 10 "$AGE_TMP/tamper.plain" "$AGE_TMP/go.base.scrypt.age"
 "$BLOOD_CLI" age-encrypt-scrypt 10 "$AGE_TMP/tamper.plain" "$AGE_TMP/blood.base.scrypt.age"
 expect_fail "go x25519 wrong identity" "$AGE_CLI" decrypt-x25519 "$OTHER_ID" "$AGE_TMP/blood.base.age" "$AGE_TMP/out"
-expect_fail "blood x25519 wrong identity" "$BLOOD_CLI" age-decrypt-x25519 "$AGE_TMP/other.keys" "$AGE_TMP/go.base.age" "$AGE_TMP/out"
+expect_fail "blood x25519 wrong identity" "$BLOOD_CLI" age-decrypt-x25519 "$AGE_TMP/other.idfile" "$AGE_TMP/go.base.age" "$AGE_TMP/out"
 expect_fail "go scrypt wrong passphrase" "$AGE_CLI" decrypt-scrypt wrong "$AGE_TMP/blood.base.scrypt.age" "$AGE_TMP/out"
 expect_fail "blood scrypt wrong passphrase" env OMASEAL_PASSPHRASE=wrong "$BLOOD_CLI" age-decrypt-scrypt "$AGE_TMP/go.base.scrypt.age" "$AGE_TMP/out"
 python3 - "$AGE_TMP" <<'PY'
@@ -110,9 +114,14 @@ for name in ('go.base.age','blood.base.age','go.base.scrypt.age','blood.base.scr
     if i < 0: raise SystemExit('no age header MAC')
     bad[i+len(marker)+5]^=1; open(f'{p}/{name}.mac','wb').write(bad)
 PY
+# Positive controls: the tamper checks below must fail only because of tamper.
+"$AGE_CLI" decrypt-x25519 "$BLOOD_ID" "$AGE_TMP/blood.base.age" "$AGE_TMP/out"
+"$BLOOD_CLI" age-decrypt-x25519 "$AGE_TMP/go.idfile" "$AGE_TMP/go.base.age" "$AGE_TMP/out"
+"$AGE_CLI" decrypt-scrypt "$PASS" "$AGE_TMP/blood.base.scrypt.age" "$AGE_TMP/out"
+"$BLOOD_CLI" age-decrypt-scrypt "$AGE_TMP/go.base.scrypt.age" "$AGE_TMP/out"
 for t in payload mac; do
-  expect_fail "go decrypt blood x25519 tampered $t" "$AGE_CLI" decrypt-x25519 "$GO_ID" "$AGE_TMP/blood.base.age.$t" "$AGE_TMP/out"
-  expect_fail "blood decrypt go x25519 tampered $t" "$BLOOD_CLI" age-decrypt-x25519 "$AGE_TMP/blood.key" "$AGE_TMP/go.base.age.$t" "$AGE_TMP/out"
+  expect_fail "go decrypt blood x25519 tampered $t" "$AGE_CLI" decrypt-x25519 "$BLOOD_ID" "$AGE_TMP/blood.base.age.$t" "$AGE_TMP/out"
+  expect_fail "blood decrypt go x25519 tampered $t" "$BLOOD_CLI" age-decrypt-x25519 "$AGE_TMP/go.idfile" "$AGE_TMP/go.base.age.$t" "$AGE_TMP/out"
   expect_fail "go decrypt blood scrypt tampered $t" "$AGE_CLI" decrypt-scrypt "$PASS" "$AGE_TMP/blood.base.scrypt.age.$t" "$AGE_TMP/out"
   expect_fail "blood decrypt go scrypt tampered $t" "$BLOOD_CLI" age-decrypt-scrypt "$AGE_TMP/go.base.scrypt.age.$t" "$AGE_TMP/out"
 done
@@ -166,7 +175,7 @@ expect_fail "blood replica set refused" bash -c 'printf "nope" | "$1" set cross 
 expect_fail "blood replica recipients add refused" "$BLOOD_CLI" recipients add "$RECIPIENT_PUB" --name blocked
 expect_fail "blood replica recipients rm refused" "$BLOOD_CLI" recipients rm replica
 [ "$("$BLOOD_CLI" get cross account1)" = "go-v3" ]
-rm "$XDG_CONFIG_HOME/omaseal/config.json"
+printf '%s' "$NATIVE_CONFIG" > "$XDG_CONFIG_HOME/omaseal/config.json"
 "$BLOOD_CLI" recipients rm replica
 "$BLOOD_CLI" recipients list --json | python3 -c 'import json,sys; assert json.load(sys.stdin)["recipients"]==[]'
 echo "ok replica mutations refused, reads allowed, recipients rm works"
@@ -192,8 +201,27 @@ import json,sys
 s=json.load(open(sys.argv[1])); s['format']=3; open(sys.argv[1],'w').write(json.dumps(s))
 PY
 expect_fail "unknown store format refused" "$BLOOD_CLI" get cross account2
+printf '{"format":2,"items":{}}' > "$STORE_JSON"
+expect_fail "non-array store items refused" bash -c 'printf x | "$1" set cross account1' _ "$BLOOD_CLI"
+[ "$(cat "$STORE_JSON")" = '{"format":2,"items":{}}' ]
 cp "$TMP/store-v2.json" "$STORE_JSON"
-echo "ok legacy read/upgrade and unknown-format refusal"
+printf 'slash-value' | "$BLOOD_CLI" set cross team/token >/dev/null
+python3 - "$STORE_JSON" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))
+legacy={'format':1,'items':{it['key']:{'ct':it['ct'],'created':it['created'],'updated':it['updated']} for it in s['items']}}
+open(sys.argv[1],'w').write(json.dumps(legacy))
+PY
+[ "$("$BLOOD_CLI" get cross team/token)" = "slash-value" ]
+"$BLOOD_CLI" list --json >/dev/null
+cp "$TMP/store-v2.json" "$STORE_JSON"
+PUB_FILE="$XDG_STATE_HOME/omaseal/native/identity.pub"
+cp "$PUB_FILE" "$TMP/identity.pub.orig"
+rm "$PUB_FILE"
+"$BLOOD_CLI" init >/dev/null
+cmp "$PUB_FILE" "$TMP/identity.pub.orig"
+expect_fail "blood double init refused" "$BLOOD_CLI" init
+echo "ok legacy read/upgrade, slash account, bad containers, partial init recovery"
 
 echo "== blood agent session =="
 BLOOD_RUN="$XDG_RUNTIME_DIR/omaseal-blood"
@@ -261,8 +289,11 @@ printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --pa
 env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
 for i in 1 2 3 4 5; do
   (printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null) &
+  first=$!
   (printf '%s\n' "$PASS" | env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent unlock --passphrase-stdin >/dev/null) &
-  wait
+  second=$!
+  wait "$first"
+  wait "$second"
   [ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" get cross account1)" = "go-v3" ] || { echo "FAIL concurrent unlock left invalid session"; exit 1; }
   env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
 done
