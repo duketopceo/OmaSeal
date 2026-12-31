@@ -1593,3 +1593,58 @@ func TestFeatureEmbeddedAssetsMatchRepo(t *testing.T) {
 		t.Fatal("embedded omaseal-sync differs from contrib/sync/omaseal-sync")
 	}
 }
+
+func TestManagedRollbackKeepsLaterEdits(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	replaced := filepath.Join(dir, "replaced")
+	created := filepath.Join(dir, "created")
+	for _, p := range []string{replaced, created} {
+		if err := os.WriteFile(p, []byte("user edit\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := restoreManagedFileSnapshots([]managedFileSnapshot{
+		{Path: replaced, Existed: true, Data: []byte("old\n"), Mode: 0o600, Installed: []byte("new\n")},
+		{Path: created, Installed: []byte("new\n")},
+	})
+	if err == nil || !strings.Contains(err.Error(), "left in place") {
+		t.Fatalf("restore error = %v", err)
+	}
+	for _, p := range []string{replaced, created} {
+		if got, err := os.ReadFile(p); err != nil || string(got) != "user edit\n" {
+			t.Fatalf("rollback touched %s: %q %v", p, got, err)
+		}
+	}
+}
+
+func TestHermesDisableLeavesSwappedHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink setup requires Unix semantics")
+	}
+	env := newHermesTestEnv(t)
+	env.writeConfig(t, hermesTestBaseline, 0o644)
+	if code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes"); code != 0 {
+		t.Fatalf("enable: code=%d stderr=%s", code, stderr)
+	}
+	// Swap the Hermes home itself for a link to a tree with identical files.
+	external := filepath.Join(t.TempDir(), "other-hermes")
+	if err := os.Rename(env.hermesHome, external); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(external, env.hermesHome); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runFeatureCLI("disable", "hermes"); code != 0 {
+		t.Fatalf("disable: code=%d stderr=%s", code, stderr)
+	}
+	names, err := hermesEmbeddedNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if _, err := os.Stat(filepath.Join(external, "plugins", hermesPluginDirName, name)); err != nil {
+			t.Errorf("disable removed %s through the swapped home: %v", name, err)
+		}
+	}
+}

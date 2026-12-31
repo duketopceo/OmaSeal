@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,40 @@ import (
 type featureOwnedState struct {
 	Files         map[string]string `json:"files,omitempty"`
 	ReplicaBefore *bool             `json:"replica_before,omitempty"`
+	// Dirs records where each file's directory resolved at install time, so a
+	// later symlink swap at or above a managed base cannot redirect overwrite
+	// or removal to files OmaSeal did not install.
+	Dirs map[string]string `json:"dirs,omitempty"`
+}
+
+func (st *featureOwnedState) recordFile(path, hash string) error {
+	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("resolve directory of %s: %w", path, err)
+	}
+	if st.Dirs == nil {
+		st.Dirs = map[string]string{}
+	}
+	st.Files[path] = hash
+	st.Dirs[path] = dir
+	return nil
+}
+
+// relocated reports whether an owned path now resolves to a different
+// directory than the one OmaSeal installed into.
+func (st featureOwnedState) relocated(path string) (bool, error) {
+	want, ok := st.Dirs[path]
+	if !ok {
+		return false, nil
+	}
+	got, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return got != want, nil
 }
 
 func featureStateDir() string {
@@ -150,6 +185,13 @@ func validateManagedTarget(st featureOwnedState, path string, data []byte, allow
 	}
 	hash := bytesSHA256(data)
 	if recorded, owned := st.Files[path]; owned {
+		moved, err := st.relocated(path)
+		if err != nil {
+			return err
+		}
+		if moved {
+			return fmt.Errorf("%s now resolves to a different directory than at install; refusing to overwrite it", path)
+		}
 		existing, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -192,8 +234,7 @@ func writeManagedFile(st *featureOwnedState, path string, data []byte, mode os.F
 	if err := writeFileMode(path, data, mode); err != nil {
 		return err
 	}
-	st.Files[path] = hash
-	return nil
+	return st.recordFile(path, hash)
 }
 
 // removeManagedFiles removes only files whose current hash still matches the
@@ -217,6 +258,16 @@ func removeManagedFiles(st *featureOwnedState, paths []string) (left []string, e
 			continue
 		}
 		if link != "" {
+			left = append(left, p)
+			continue
+		}
+		moved, err := st.relocated(p)
+		if err != nil {
+			errs = append(errs, err)
+			left = append(left, p)
+			continue
+		}
+		if moved {
 			left = append(left, p)
 			continue
 		}
@@ -347,6 +398,9 @@ type managedFileSnapshot struct {
 	Existed bool
 	Data    []byte
 	Mode    os.FileMode
+	// Installed is what the update writes. Rollback only replaces a file that
+	// still holds exactly these bytes.
+	Installed []byte
 }
 
 func snapshotManagedFile(path string) (managedFileSnapshot, error) {
@@ -374,10 +428,20 @@ func restoreManagedFileSnapshot(snap managedFileSnapshot) error {
 	if err := rejectManagedSymlink(snap.Path); err != nil {
 		return err
 	}
+	current, err := os.ReadFile(snap.Path)
+	if errors.Is(err, os.ErrNotExist) && !snap.Existed {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, snap.Installed) {
+		return errors.New("changed after OmaSeal wrote it; left in place")
+	}
 	if snap.Existed {
 		return writeFileMode(snap.Path, snap.Data, snap.Mode)
 	}
-	err := os.Remove(snap.Path)
+	err = os.Remove(snap.Path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

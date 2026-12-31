@@ -2073,3 +2073,28 @@ func TestTailscaleConcurrentEnableSerializes(t *testing.T) {
 		t.Fatalf("final feature state = %+v err=%v", state, err)
 	}
 }
+
+func TestTailscaleDisableStopsRunningUnitsWithoutUnitFiles(t *testing.T) {
+	h := newPrimaryHarness(t)
+	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	if _, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes"); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	paths := h.env.paths
+	for _, p := range []string{paths.serviceUnit, paths.pathUnit, paths.timerUnit} {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.workerStatus = "ActiveState=activating\n"
+	h.calls = nil
+	if progress, err := h.disable("--yes"); err != nil {
+		t.Fatalf("disable: %v\n%s", err, progress)
+	}
+	calls := strings.Join(h.calls, "\n")
+	for _, unit := range []string{"omaseal-sync.path", "omaseal-sync.timer", "omaseal-sync.service"} {
+		if !strings.Contains(calls, "systemctl --user stop "+unit) {
+			t.Errorf("%s was not stopped: %v", unit, h.calls)
+		}
+	}
+}

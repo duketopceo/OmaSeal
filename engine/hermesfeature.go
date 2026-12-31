@@ -596,6 +596,13 @@ func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer)
 			}
 			continue
 		}
+		moved, err := st.relocated(path)
+		if err != nil {
+			return false, nil, err
+		}
+		if owned && moved {
+			return false, nil, fmt.Errorf("%s now resolves to a different directory than at install; refusing to overwrite it", path)
+		}
 		if owned && gotHash == recorded {
 			// Ours and unmodified: safe to upgrade to the embedded version.
 			pending = append(pending, pendingFile{path, want})
@@ -612,14 +619,17 @@ func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer)
 		if err != nil {
 			return false, nil, err
 		}
+		snap.Installed = p.data
 		snapshots = append(snapshots, snap)
 	}
 	for i, p := range pending {
 		if err := writeFileMode(p.path, p.data, 0o644); err != nil {
-			restoreErr := restoreManagedFileSnapshots(snapshots[:i+1])
+			restoreErr := restoreManagedFileSnapshots(snapshots[:i])
 			return false, nil, errors.Join(fmt.Errorf("install plugin file: %w", err), restoreErr)
 		}
-		st.Files[p.path] = bytesSHA256(p.data)
+		if err := st.recordFile(p.path, bytesSHA256(p.data)); err != nil {
+			return false, nil, errors.Join(err, restoreManagedFileSnapshots(snapshots[:i+1]))
+		}
 	}
 	return false, func() error {
 		return restoreManagedFileSnapshots(snapshots)

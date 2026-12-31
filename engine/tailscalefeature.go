@@ -535,11 +535,13 @@ func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, prog
 		if err != nil {
 			return err
 		}
+		snap.Installed = f.data
 		snapshots = append(snapshots, snap)
 	}
-	for _, f := range files {
+	for i, f := range files {
 		if err := writeManagedFile(&st, f.path, f.data, f.mode, true); err != nil {
-			return errors.Join(err, restoreManagedFileSnapshots(snapshots))
+			// Writes are atomic, so only the earlier files changed.
+			return errors.Join(err, restoreManagedFileSnapshots(snapshots[:i]))
 		}
 	}
 	if err := saveFeatureState("tailscale-sync", st); err != nil {
@@ -1026,6 +1028,21 @@ func tailscaleUnitActive(rt *tailscaleRuntime, unit string) (bool, string) {
 	return false, unit + " " + status
 }
 
+// tailscaleUnitRunning reports whether systemd still has a unit doing work.
+// Unlike `stop`, `show` succeeds for units that are not loaded.
+func tailscaleUnitRunning(rt *tailscaleRuntime, unit string) (bool, error) {
+	stdout, _, err := rt.Run("systemctl", "--user", "show", unit, "--property=ActiveState")
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(stdout), "\n") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && k == "ActiveState" {
+			return v != "inactive" && v != "failed", nil
+		}
+	}
+	return false, errors.New("systemctl show returned no ActiveState")
+}
+
 func tailscaleWorkerHealth(rt *tailscaleRuntime) (bool, string) {
 	stdout, stderr, err := rt.Run("systemctl", "--user", "show", "omaseal-sync.service",
 		"--property=LoadState", "--property=ActiveState", "--property=Result", "--property=ExecMainStatus")
@@ -1123,6 +1140,32 @@ func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progre
 			return fmt.Errorf("stop omaseal-sync units: %w (no files were removed)", err)
 		}
 		fmt.Fprintln(progress, "  stopped omaseal-sync.path and omaseal-sync.timer")
+	}
+	// systemd keeps a unit loaded and running after its file is deleted, so a
+	// missing file does not prove there is nothing to stop.
+	if rt.GOOS == "linux" && (role == "primary" || len(st.Files) > 0) {
+		if !triggerPresent {
+			for _, unit := range []string{"omaseal-sync.path", "omaseal-sync.timer"} {
+				running, err := tailscaleUnitRunning(rt, unit)
+				if err != nil {
+					return fmt.Errorf("check %s: %w (no files were removed)", unit, err)
+				}
+				if !running {
+					continue
+				}
+				if _, _, err := rt.Run("systemctl", "--user", "stop", unit); err != nil {
+					return fmt.Errorf("stop %s: %w (no files were removed)", unit, err)
+				}
+				fmt.Fprintf(progress, "  stopped %s\n", unit)
+			}
+		}
+		if !servicePresent {
+			running, err := tailscaleUnitRunning(rt, "omaseal-sync.service")
+			if err != nil {
+				return fmt.Errorf("check omaseal-sync.service: %w (no files were removed)", err)
+			}
+			servicePresent = running
+		}
 	}
 	if servicePresent && rt.GOOS == "linux" {
 		if _, _, err := rt.Run("systemctl", "--user", "stop", "omaseal-sync.service"); err != nil {
