@@ -65,7 +65,7 @@ func TestChainWriterGenesisAndSequence(t *testing.T) {
 
 func TestChainResumeAcrossProcesses(t *testing.T) {
 	dir := t.TempDir()
-	logPath, _, _ := writeChainedLog(t, dir, []string{"first"})
+	writeChainedLog(t, dir, []string{"first"})
 	// New "process": fresh writer resumes from the file tail.
 	logPath, statePath, _ := writeChainedLog(t, dir, []string{"second"})
 	rep, err := verifyLogChain(logPath, statePath, "")

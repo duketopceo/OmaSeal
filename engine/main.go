@@ -74,6 +74,10 @@ func main() {
 	// Before anything resolves a runtime dir or dials the bus: an SSH or
 	// headless shell must see the same sessions the desktop unlocked.
 	sessionEnv = recoverSessionEnv()
+	if len(os.Args) == 1 && stdinIsTTY() && term.IsTerminal(int(os.Stdout.Fd())) {
+		runLegacy([]string{"tui"})
+		return
+	}
 
 	// `--version` / `-v` keep their exact historic output and exit path.
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "-v") {
@@ -85,6 +89,10 @@ func main() {
 		invokedVerb = os.Args[1]
 	}
 	root := newRootCmd()
+	// Fang installs its own help renderer at execution time.
+	if len(os.Args) == 2 && wantsHelp(os.Args[1:]) {
+		ui.Banner(root.OutOrStdout(), version, target())
+	}
 	err := fang.Execute(context.Background(), root,
 		fang.WithVersion(version), fang.WithCommit(commit))
 	if err != nil {
@@ -220,6 +228,25 @@ func runLegacy(argv []string) {
 		handleBackup()
 	case "setup":
 		runSetup()
+	case "settings":
+		if err := runWorkdaySettings(); err != nil {
+			printError("", err)
+			os.Exit(1)
+		}
+	case "requests":
+		if requestPending() {
+			fmt.Println("Shared agent session requested · approve on desktop or run omaseal agentunlock in a private terminal")
+		} else {
+			fmt.Println("No pending requests.")
+		}
+	case "herdr":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runHerdr(ctx, os.Args[2:], os.Stdout)
+		stop()
+		if err != nil {
+			printError("", err)
+			os.Exit(1)
+		}
 	case "agent":
 		handleAgent()
 	case "jev":
@@ -310,6 +337,9 @@ func handleGet() {
 	}
 	start := time.Now()
 	secret, err := Get(service, account)
+	if retryLockedRead(err) {
+		secret, err = Get(service, account)
+	}
 	logOpResult("get", service+"/"+account, start, err)
 	if err != nil {
 		printError("retrieving secret: ", err)
@@ -560,7 +590,7 @@ func labelsWriteForbidden() error {
 // when no type is stored yet: provider is only meaningful for testable keys.
 func applyLabelFlags(service, account string, lf labelFlags) error {
 	if err := updateLabels(func(m map[string]ItemLabels) {
-		l := m[statKey(service, account)]
+		l, _ := lookupStatEntry(m, service, account)
 		if lf.typeSet {
 			l.Type = lf.typeVal
 		}
@@ -578,7 +608,7 @@ func applyLabelFlags(service, account string, lf labelFlags) error {
 				l.Attrs["cf_auth"] = lf.cfVal
 			}
 		}
-		m[statKey(service, account)] = l
+		setStatEntry(m, service, account, l)
 	}); err != nil {
 		return err
 	}
@@ -682,7 +712,7 @@ func handleLabel() {
 			os.Exit(1)
 		}
 		if err := updateLabels(func(m map[string]ItemLabels) {
-			delete(m, statKey(service, account))
+			deleteStatEntry(m, service, account)
 		}); err != nil {
 			printError("clearing labels: ", err)
 			os.Exit(1)
@@ -750,7 +780,7 @@ func runLabelSuggest(apply bool, w io.Writer) int {
 			unreadable++
 			continue
 		}
-		WriteLog("access %s/%s caller=cli op=label_suggest", it.Service, it.Account)
+		WriteLog("access %s caller=cli op=label_suggest", statKey(it.Service, it.Account))
 		for _, name := range names {
 			if providerRegistry[name].matchesPrefix(val) {
 				props = append(props, proposal{it.Service, it.Account, name})
@@ -929,6 +959,23 @@ type testAllSummary struct {
 func emitTestAllSummary(w io.Writer, s testAllSummary) {
 	b, _ := json.Marshal(s)
 	fmt.Fprintln(w, string(b))
+}
+
+// watchTestInterrupt turns the first termination signal into a graceful
+// bulk-test interrupt, then force-exits on the second so a worker stalled in
+// egress cannot make `test --all` unkillable. It returns when done is closed.
+func watchTestInterrupt(sig <-chan os.Signal, interrupted *atomic.Bool, done <-chan struct{}, exit func(int)) {
+	select {
+	case <-sig:
+		interrupted.Store(true)
+	case <-done:
+		return
+	}
+	select {
+	case <-sig:
+		exit(130)
+	case <-done:
+	}
 }
 
 // enumerateTestable filters enriched items down to testable api-key rows:
@@ -1112,17 +1159,18 @@ func runTestAllFiltered(w io.Writer, providerFilter string, limit int, jsonOut, 
 	}
 
 	var interrupted atomic.Bool
-	sig := make(chan os.Signal, 1)
+	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sig)
-	go func() {
-		<-sig
-		interrupted.Store(true)
+	done := make(chan struct{})
+	defer func() {
+		signal.Stop(sig)
+		close(done)
 	}()
+	go watchTestInterrupt(sig, &interrupted, done, os.Exit)
 
 	counts := map[string]int{}
 	completed := 0
-	runTestBatch(cands, "cli", &interrupted, func(it Item, res TestResult) {
+	berr := runTestBatch(cands, "cli", &interrupted, func(it Item, res TestResult) {
 		completed++
 		counts[res.Verdict]++
 		if jsonOut {
@@ -1139,6 +1187,11 @@ func runTestAllFiltered(w io.Writer, providerFilter string, limit int, jsonOut, 
 			fmt.Fprintf(w, "%d/%d %s\n", completed, total, formatVerdictLine(it.Service, it.Account, res))
 		}
 	})
+	if berr != nil {
+		// stdout stays machine-readable for --json; the cause goes to stderr.
+		printError("testing: ", berr)
+		interrupted.Store(true)
+	}
 	wasInterrupted := interrupted.Load()
 	if jsonOut {
 		emitTestAllSummary(w, testAllSummary{
@@ -1238,7 +1291,7 @@ func handleTest() {
 // Best-effort: the delete already succeeded, so failures log and move on.
 func clearItemMeta(service, account string) {
 	if err := updateLabels(func(m map[string]ItemLabels) {
-		delete(m, statKey(service, account))
+		deleteStatEntry(m, service, account)
 	}); err != nil {
 		WriteLog("del %s/%s: labels clear failed: %v", service, account, err)
 	}
@@ -1392,7 +1445,7 @@ func itemLabelText(it Item) string {
 		parts = append(parts, it.Label)
 	}
 	if it.Type != "" || it.Provider != "" {
-		b := it.Provider
+		var b string
 		switch {
 		case it.Type != "" && it.Provider != "":
 			b = it.Type + ":" + it.Provider // [api-key:github]
@@ -1504,6 +1557,9 @@ func handleResolve() {
 	}
 	start := time.Now()
 	secret, err := Resolve(context.Background(), service, account, true, true)
+	if retryLockedRead(err) {
+		secret, err = Resolve(context.Background(), service, account, true, true)
+	}
 	logOpResult("resolve", service+"/"+account, start, err)
 	if err != nil {
 		printError("resolving secret: ", err)
@@ -1726,15 +1782,7 @@ func handleSelfTest() {
 	ui.Done("selftest ok: set/get/delete round-trip passed", "keyring round-trip passed (set, get, delete)")
 }
 
-// readSecretDeadline reads stdin like readSecret but gives up after d, so
-// callers that cannot see their caller's stdin (IPC) fail instead of hanging
-// on a held-open pipe.
-func readSecretDeadline(d time.Duration) (string, error) {
-	return readSecretFrom(os.Stdin, d)
-}
-
-// readSecretFrom is readSecretDeadline on an injected reader so IPC tests
-// can drive the piped-secret path without a real stdin.
+// readSecretFrom bounds the IPC read so a held-open pipe cannot stall it.
 func readSecretFrom(r io.Reader, d time.Duration) (string, error) {
 	type result struct {
 		s   string

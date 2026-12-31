@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -329,7 +328,9 @@ func providerDisable() error {
 			// owned: a directly Exec-activated daemon survives `systemctl
 			// stop`. The owner is verified omaseal — SIGTERM is the same-UID
 			// shutdown path.
-			_ = syscall.Kill(int(pid), syscall.SIGTERM)
+			if err := stopProvider(pid); err != nil {
+				return fmt.Errorf("stop provider: %w", err)
+			}
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
 				if !svcNameTaken(conn) {

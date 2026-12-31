@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/godbus/dbus/v5"
-	"golang.org/x/sys/unix"
 )
 
 // Suspend/lock watch (U1): an unlocked vault must not ride across a sleep
@@ -183,7 +182,7 @@ func (d *svcDaemon) suspendLoop(sys *dbus.Conn, ch chan *dbus.Signal, inhibit in
 			if sleeping {
 				d.relockForSuspend("suspend")
 				if inhibit >= 0 {
-					_ = unix.Close(inhibit)
+					closeInhibitor(inhibit)
 					inhibit = -1
 				}
 			} else if inhibit < 0 {
@@ -203,7 +202,7 @@ func (d *svcDaemon) suspendLoop(sys *dbus.Conn, ch chan *dbus.Signal, inhibit in
 	// A still-armed inhibitor fd would delay every future suspend for the
 	// daemon's remaining life — release it on teardown.
 	if inhibit >= 0 {
-		_ = unix.Close(inhibit)
+		closeInhibitor(inhibit)
 	}
 	WriteLog("provider: system bus signal channel closed — suspend lock watch ended")
 	// Shared conn: signal removal only, never Close — other in-process

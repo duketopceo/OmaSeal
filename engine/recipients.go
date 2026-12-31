@@ -144,7 +144,7 @@ func recipientSetHash(rs []namedRecipient) string {
 	type pair struct{ Name, Pubkey string }
 	pairs := make([]pair, len(rs))
 	for i, r := range rs {
-		pairs[i] = pair{r.Name, r.Pubkey}
+		pairs[i] = pair(r)
 	}
 	raw, _ := json.Marshal(pairs)
 	sum := sha256.Sum256(raw)

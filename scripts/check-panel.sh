@@ -21,9 +21,11 @@ done
 # 3. Plugin .qml files match every packaging surface's file list exactly — a
 #    new sibling file that misses any of them ships a broken panel.
 qml_files=$(ls ./*.qml | sed 's|^\./||' | sort)
-for surface in .github/workflows/release.yml .github/workflows/ci.yml \
+grep -qF 'run: bash scripts/release-gate-build.sh "${{ matrix.goos }}" "${{ matrix.arch }}"' \
+  .github/workflows/release.yml || fail "release workflow no longer invokes the checked package builder"
+for surface in scripts/release-gate-build.sh .github/workflows/ci.yml \
                Makefile packaging/aur/PKGBUILD packaging/aur/PKGBUILD-bin; do
-  surface_files=$(grep -o '[A-Za-z0-9_-]*\.qml' "$surface" | sort -u)
+  surface_files=$(grep -o '[A-Za-z0-9_-]*\.qml' "$surface" | sort -u) || fail "no panel files found in $surface"
   [[ "$qml_files" == "$surface_files" ]] || fail ".qml files differ from $surface file list:
 $(diff <(echo "$qml_files") <(echo "$surface_files"))"
 done

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 // Item metadata sidecars: labels.json and tests.json live beside flags.json
@@ -60,42 +59,44 @@ var (
 	testsFile  = func() (string, error) { return sidecarPath("tests.json") }
 )
 
-// loadSidecar reads a JSON-map sidecar. Corrupt input yields the empty map:
-// the documented policy is "treat corrupt as empty". Repair (the .bak move)
-// runs only under repair=true — callers holding the writer flock — so a
-// reader can never move aside a file a concurrent writer just repaired.
-func loadSidecar[T any](path string, out *map[string]T, repair bool) error {
+// loadMapFile is the shared reader for the flock-protected JSON maps
+// (flags.json plus the labels/tests sidecars). Strict mode reports corruption
+// so rotation flags never silently disappear; sidecars quarantine corrupt
+// input to .bak and treat it as empty. Repair only runs under the writer lock.
+func loadMapFile[T any](path string, strict, repair bool) (map[string]T, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return map[string]T{}, nil
 		}
-		return err
+		return nil, err
 	}
-	if err := json.Unmarshal(b, out); err != nil {
-		// Unmarshal can populate the map before failing — discard the
-		// partial decode so callers see the documented empty map.
-		*out = map[string]T{}
+	m := map[string]T{}
+	if err := json.Unmarshal(b, &m); err != nil {
+		if strict {
+			return nil, fmt.Errorf("flags file corrupt: %w", err)
+		}
+		m = map[string]T{}
 		if !repair {
 			WriteLog("sidecar: corrupt %s ignored (reader)", filepath.Base(path))
-			return nil
+			return m, nil
 		}
 		bak := path + ".bak"
 		if rerr := os.Rename(path, bak); rerr != nil {
-			return fmt.Errorf("sidecar %s corrupt and .bak move failed: %w", path, rerr)
+			return nil, fmt.Errorf("sidecar %s corrupt and .bak move failed: %w", path, rerr)
 		}
 		WriteLog("sidecar: corrupt %s moved aside to .bak", filepath.Base(path))
 	}
 	// Literal `null` decodes to a nil map without error — normalize so
 	// writer mutators never insert into nil.
-	if *out == nil {
-		*out = map[string]T{}
+	if m == nil {
+		m = map[string]T{}
 	}
-	return nil
+	return m, nil
 }
 
-// saveSidecar writes the map atomically: temp file + rename, mode 0600.
-func saveSidecar[T any](path string, m map[string]T) error {
+// saveMapFile writes the map atomically: temp file + rename, mode 0600.
+func saveMapFile[T any](path string, m map[string]T) error {
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -107,10 +108,9 @@ func saveSidecar[T any](path string, m map[string]T) error {
 	return os.Rename(tmp, path)
 }
 
-// updateSidecar serializes a load-modify-save cycle behind a flock on
-// <path>.lock — same pattern as updateFlags, so concurrent writers merge
-// instead of clobbering each other's full-map replacement.
-func updateSidecar[T any](filePath func() (string, error), mut func(map[string]T)) error {
+// updateLockedMap serializes a load-modify-save cycle behind a flock on
+// <path>.lock so concurrent writers merge instead of clobbering the full map.
+func updateLockedMap[T any](filePath func() (string, error), strict bool, lockLabel string, mut func(map[string]T)) error {
 	path, err := filePath()
 	if err != nil {
 		return err
@@ -120,21 +120,45 @@ func updateSidecar[T any](filePath func() (string, error), mut func(map[string]T
 		return err
 	}
 	defer lf.Close()
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking sidecar %s: %w", filepath.Base(path), err)
+	if err := lockFile(lf, lockExclusive); err != nil {
+		return fmt.Errorf("locking %s: %w", lockLabel, err)
 	}
-	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
-	m := map[string]T{}
-	if err := loadSidecar(path, &m, true); err != nil {
+	defer func() { _ = unlockFile(lf) }()
+	m, err := loadMapFile[T](path, strict, !strict)
+	if err != nil {
 		return err
 	}
 	mut(m)
 	if len(m) == 0 {
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			return nil // don't create an empty sidecar file
+			return nil // don't create an empty map file
 		}
 	}
-	return saveSidecar(path, m)
+	return saveMapFile(path, m)
+}
+
+// loadSidecar reads a JSON-map sidecar. Corrupt input yields the empty map:
+// the documented policy is "treat corrupt as empty". Repair (the .bak move)
+// runs only under repair=true — callers holding the writer flock — so a
+// reader can never move aside a file a concurrent writer just repaired.
+func loadSidecar[T any](path string, out *map[string]T, repair bool) error {
+	m, err := loadMapFile[T](path, false, repair)
+	if err != nil {
+		return err
+	}
+	*out = m
+	return nil
+}
+
+// updateSidecar serializes a load-modify-save cycle behind a flock on
+// <path>.lock — same pattern as updateFlags, so concurrent writers merge
+// instead of clobbering each other's full-map replacement.
+func updateSidecar[T any](filePath func() (string, error), mut func(map[string]T)) error {
+	path, err := filePath()
+	if err != nil {
+		return err
+	}
+	return updateLockedMap(filePath, false, "sidecar "+filepath.Base(path), mut)
 }
 
 // loadLabels returns every item's labels keyed by statKey.
@@ -161,7 +185,7 @@ func LabelFor(service, account string) *ItemLabels {
 	if err != nil {
 		return nil
 	}
-	if l, ok := labels[statKey(service, account)]; ok {
+	if l, ok := lookupStatEntry(labels, service, account); ok {
 		label := l
 		return &label
 	}
@@ -189,7 +213,7 @@ func updateTestResults(mut func(map[string]TestResult)) error {
 // saveTestResult persists one item's verdict under its statKey.
 func saveTestResult(service, account string, r TestResult) error {
 	return updateTestResults(func(m map[string]TestResult) {
-		m[statKey(service, account)] = r
+		setStatEntry(m, service, account, r)
 	})
 }
 
@@ -197,7 +221,7 @@ func saveTestResult(service, account string, r TestResult) error {
 // changed provider label makes any cached verdict stale.
 func clearTestResult(service, account string) error {
 	return updateTestResults(func(m map[string]TestResult) {
-		delete(m, statKey(service, account))
+		deleteStatEntry(m, service, account)
 	})
 }
 
@@ -207,7 +231,7 @@ func TestResultFor(service, account string) *TestResult {
 	if err != nil {
 		return nil
 	}
-	if r, ok := results[statKey(service, account)]; ok {
+	if r, ok := lookupStatEntry(results, service, account); ok {
 		res := r
 		return &res
 	}

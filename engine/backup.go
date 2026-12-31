@@ -115,7 +115,7 @@ func parseBackupRecipients(args []string) ([]string, string, error) {
 		switch {
 		case args[i] == "--recipient":
 			if i+1 >= len(args) {
-				return nil, "", fmt.Errorf("--recipient needs age1...")
+				return nil, "", fmt.Errorf("--recipient needs an age1 public key")
 			}
 			recipients = append(recipients, args[i+1])
 			i++

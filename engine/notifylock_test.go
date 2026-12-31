@@ -74,6 +74,15 @@ func TestNotifyLockedFiresOncePerCooldown(t *testing.T) {
 	}
 }
 
+func TestExpiredAskNotifies(t *testing.T) {
+	mcpFixture(t)
+	calls := setupNotifyEnv(t)
+	writeNotifyConfig(t, `{"backend":"native","notify_locked_cmd":"echo fired"}`)
+	if err := CheckAgentOperation("get"); codeFromError(err) != "agent_unauthorized" || atomic.LoadInt64(calls) != 1 {
+		t.Fatalf("expired ask: %v, notifications=%d", err, *calls)
+	}
+}
+
 func TestNotifyAgentLockedFires(t *testing.T) {
 	calls := setupNotifyEnv(t)
 	writeNotifyConfig(t, `{"backend":"native","notify_locked_cmd":"echo fired"}`)

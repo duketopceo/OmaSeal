@@ -294,6 +294,20 @@ func TestMCPManifestDeniesPayloadAmbiguousSlash(t *testing.T) {
 	if manifestDeniesPayload(m, "x/y/z") {
 		t.Fatal("unrelated payload should not be hidden")
 	}
+	if !manifestDeniesPayload(m, statKey("a", "b/c")) {
+		t.Fatal("DENY a/* should hide canonical key with slash in account")
+	}
+	if manifestDeniesPayload(m, statKey("x/y", "z")) {
+		t.Fatal("unrelated canonical key should not be hidden")
+	}
+	writeManifest(t, cfg, "DENY a/b/*\n")
+	m, err = LoadManifest()
+	if err != nil || m == nil {
+		t.Fatalf("manifest reload: %v", err)
+	}
+	if !manifestDeniesPayload(m, statKey("a/b", "c")) {
+		t.Fatal("DENY a/b/* should hide canonical key for service a/b")
+	}
 }
 
 func TestMCPListHidesDeniedEntries(t *testing.T) {
@@ -660,15 +674,24 @@ func TestMCPTestAllPartialInterrupted(t *testing.T) {
 	labelItem(t, "c", "three", ItemLabels{Type: "api-key", Provider: "github"})
 	_ = fs
 
-	// The first key read succeeds; every later read hits a re-locked store —
-	// deterministic: exactly one item completes before the sweep interrupts.
-	var calls int64
+	// a/one starts before the store re-locks, so its initial read and its
+	// post-egress verification read succeed. Other workers wait for that
+	// first read before hitting the locked store, making "one completes"
+	// deterministic regardless of goroutine scheduling.
+	aOneStarted := make(chan struct{})
+	var aOneStartOnce sync.Once
+	var aOneReads int64
 	old := storeGet
 	storeGet = func(svc, acct string) (string, error) {
-		if atomic.AddInt64(&calls, 1) > 1 {
+		if svc == "a" && acct == "one" {
+			aOneStartOnce.Do(func() { close(aOneStarted) })
+			if atomic.AddInt64(&aOneReads, 1) <= 2 {
+				return fs.Get(svc, acct)
+			}
 			return "", errNativeLocked
 		}
-		return fs.Get(svc, acct)
+		<-aOneStarted
+		return "", errNativeLocked
 	}
 	t.Cleanup(func() { storeGet = old })
 

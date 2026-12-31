@@ -134,10 +134,10 @@ func replicaEnabled(cfg omasealConfig) bool {
 
 // defaultBackend is the backend used when config omits or leaves
 // "backend" empty. Linux stays secretservice (existing installs,
-// gnome-keyring consumers). macOS has no Secret Service bus, so the
+// gnome-keyring consumers). macOS and Windows have no Secret Service bus, so the
 // default is the native file store — never Keychain, which is opt-in.
 func defaultBackend() string {
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
 		return "native"
 	}
 	return "secretservice"

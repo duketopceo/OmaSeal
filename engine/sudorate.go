@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 )
 
@@ -35,12 +34,12 @@ func checkSudoRate(now time.Time) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("rate lock unavailable: %w", err)
 	}
-	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFile(lf, lockExclusive|lockNonblock); err != nil {
 		lf.Close()
 		return nil, fmt.Errorf("another omaseal sudo is still pending")
 	}
 	unlock := func() {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = unlockFile(lf)
 		lf.Close()
 	}
 	fail := func(err error) (func(), error) {

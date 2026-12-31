@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +56,7 @@ var agentNow = func() time.Time { return time.Now().UTC() }
 // `omaseal agent mode ask --ungated` and cleared by any other `agent mode`
 // invocation, so it is never on silently.
 type AgentPolicy struct {
+	PromptRoute    string `json:"prompt_route,omitempty"`
 	Mode           string `json:"mode"`
 	SessionMinutes int    `json:"session_minutes"`
 	KeepAlive      bool   `json:"keep_alive,omitempty"`
@@ -186,6 +189,41 @@ func readSessionStart(dir string) (time.Time, bool) {
 	return time.Unix(ts, 0).UTC(), true
 }
 
+// updateAgentPolicy serializes writers across processes, even when their
+// runtime directories differ. Keep dialogs outside the lock and pass the
+// policy they were based on as expected. Edits replace fields, not slice elements.
+func updateAgentPolicy(expected *AgentPolicy, edit func(*AgentPolicy)) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	release, err := acquireFileGate(ctx, agentPolicyPath()+".lock", nil)
+	if err != nil {
+		return fmt.Errorf("lock agent policy: %w", err)
+	}
+	defer release()
+	current, err := loadAgentPolicy()
+	if err != nil {
+		return err
+	}
+	if expected != nil && !reflect.DeepEqual(*expected, current) {
+		return errors.New("agent policy changed; retry the command")
+	}
+	next := current
+	edit(&next)
+	if reflect.DeepEqual(current, next) {
+		return nil
+	}
+	return saveAgentPolicy(next)
+}
+
+func demoteOpenPolicy() error {
+	return updateAgentPolicy(nil, func(p *AgentPolicy) {
+		if p.Mode == "open" {
+			p.Mode, p.AllowUngated = "ask", false
+		}
+	})
+}
+
+// saveAgentPolicy requires the policy lock outside isolated test setup.
 func saveAgentPolicy(p AgentPolicy) error {
 	path := agentPolicyPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -217,6 +255,17 @@ func isValidMode(mode string) bool {
 // agentRuntimeDir returns a per-user, non-persistent directory for the session
 // token. Prefer XDG_RUNTIME_DIR (tmpfs) so the session is cleared on logout.
 func agentRuntimeDir() string {
+	if runtime.GOOS == "windows" && os.Getenv("XDG_RUNTIME_DIR") == "" {
+		base, err := os.UserCacheDir()
+		if err != nil || !filepath.IsAbs(base) {
+			return "NUL:\\omaseal"
+		}
+		dir := filepath.Join(base, "OmaSeal", "runtime")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return "NUL:\\omaseal"
+		}
+		return dir
+	}
 	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
 		dir := filepath.Join(base, agentConfigDirName)
 		_ = os.MkdirAll(dir, 0700)
@@ -305,6 +354,7 @@ func wipeAgentSession() error {
 }
 
 func clearAgentSession() error {
+	cancelErr := removeIfExists(requestPath())
 	var nerr error
 	dirs := []string{agentRuntimeDir()}
 	if ns, ok := currentStore.(*nativeStore); ok {
@@ -318,7 +368,7 @@ func clearAgentSession() error {
 		// have left in the runtime dir.
 		nerr = wipeNativeSessionFiles(dirs[0])
 	}
-	errs := []error{nerr, wipeAgentSession(), removeIfExists(svcUnlockEpochPath())}
+	errs := []error{cancelErr, nerr, wipeAgentSession(), removeIfExists(svcUnlockEpochPath())}
 	for _, d := range dirs {
 		errs = append(errs, removeIfExists(sessionStartPath(d)))
 	}
@@ -331,17 +381,16 @@ func clearAgentSession() error {
 // ask — LockAgent's non-printing core, shared with the lock-watch path
 // (`omaseal agent watch` calls it on every OS lock/sleep event).
 func lockAllSessions() error {
-	if err := clearAgentSession(); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("clear sessions: %w", err)
-	}
-	p, err := loadAgentPolicy()
+	// A desktop commit must finish before the final clear. Interactive
+	// terminal unlocks can hold this gate while waiting for human input.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	release, err := acquireUnlockGate(ctx, nil)
 	if err != nil {
-		return err
+		return errors.Join(fmt.Errorf("revocation incomplete: %w; retry locking", err), clearAgentSession(), demoteOpenPolicy())
 	}
-	if p.Mode == "open" {
-		return SetAgentMode("ask", p.SessionMinutes, false)
-	}
-	return nil
+	defer release()
+	return errors.Join(clearAgentSession(), demoteOpenPolicy())
 }
 
 // AgentMode returns the current mode for use in status/CLI output.
@@ -417,19 +466,33 @@ func renewUnlockWindow(p AgentPolicy, current time.Time) {
 // user-presence confirmation — it is only meaningful with "ask" and is reset
 // to false by every call that does not explicitly pass it.
 func SetAgentMode(mode string, sessionMinutes int, allowUngated bool) error {
-	if !isValidMode(mode) {
-		return fmt.Errorf("invalid mode %q; use open, ask, or lock", mode)
-	}
-	p, err := loadAgentPolicy()
+	return setAgentModeIfCurrent(nil, mode, sessionMinutes, allowUngated)
+}
+
+// The CLI evaluates even apparently harmless transitions against a snapshot:
+// an open -> open request must not undo a demotion that raced the command.
+func changeAgentMode(ctx context.Context, mode string, minutes int, ungated bool) error {
+	original, err := loadAgentPolicy()
 	if err != nil {
 		return err
 	}
-	p.Mode = mode
-	p.AllowUngated = mode == "ask" && allowUngated
-	if sessionMinutes > 0 {
-		p.SessionMinutes = sessionMinutes
+	if err := gateModeChange(ctx, original, mode, ungated); err != nil {
+		return fmt.Errorf("mode change denied: %w", err)
 	}
-	return saveAgentPolicy(p)
+	return setAgentModeIfCurrent(&original, mode, minutes, ungated)
+}
+
+func setAgentModeIfCurrent(expected *AgentPolicy, mode string, sessionMinutes int, allowUngated bool) error {
+	if !isValidMode(mode) {
+		return fmt.Errorf("invalid mode %q; use open, ask, or lock", mode)
+	}
+	return updateAgentPolicy(expected, func(p *AgentPolicy) {
+		p.Mode = mode
+		p.AllowUngated = mode == "ask" && allowUngated
+		if sessionMinutes > 0 {
+			p.SessionMinutes = sessionMinutes
+		}
+	})
 }
 
 // modeChangeWeakens reports whether switching policy p to (mode, ungated)
@@ -719,6 +782,10 @@ func UnlockAgent(passphraseStdin bool) error {
 }
 
 func printAgentUnlocked(expiry time.Time) {
+	if ui.Fancy(os.Stdout) {
+		fmt.Fprintf(os.Stdout, "  %s  %s  %s (%d minutes)\n", ui.Mark(os.Stdout, "ok"), ui.Accent(os.Stdout, "Agent access unlocked until"), expiry.Format(time.RFC3339), int(expiry.Sub(agentNow()).Round(time.Minute)/time.Minute))
+		return
+	}
 	fmt.Printf("Agent access unlocked until %s (%d minutes).\n", expiry.Format(time.RFC3339), int(expiry.Sub(agentNow()).Round(time.Minute)/time.Minute))
 }
 
@@ -739,22 +806,36 @@ func PrintAgentStatus() {
 		fmt.Fprintf(os.Stderr, "error: cannot load agent policy: %v\n", err)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "agent mode:       %s\n", p.Mode)
-	fmt.Fprintf(os.Stderr, "session minutes:  %d\n", p.SessionMinutes)
+	out := os.Stderr
+	fancy := ui.Fancy(out)
+	if fancy {
+		ui.Section(out, "▟█▙  OmaSeal / Agent access", ui.Width(out))
+	}
+	field := func(name, value string) {
+		if !fancy {
+			fmt.Fprintf(out, "%-18s%s\n", name+":", value)
+			return
+		}
+		ui.Field(out, name, value, ui.Width(out))
+	}
+	field("agent mode", p.Mode)
+	field("session minutes", strconv.Itoa(p.SessionMinutes))
+	field("window", windowSummary(p))
+	field("prompts", promptRoute(p))
 	keepAlive := "off"
 	if p.KeepAlive {
 		keepAlive = "on"
 	}
-	fmt.Fprintf(os.Stderr, "keep-alive:       %s\n", keepAlive)
+	field("keep-alive", keepAlive)
 	if p.PrimaryAgent != "" {
-		fmt.Fprintf(os.Stderr, "primary agent:    %s\n", p.PrimaryAgent)
+		field("primary agent", p.PrimaryAgent)
 	}
 	if len(p.Agents) > 0 {
-		fmt.Fprintf(os.Stderr, "default agents:   %s\n", strings.Join(p.Agents, ", "))
+		field("default agents", strings.Join(p.Agents, ", "))
 	}
 	if p.Mode == "ask" {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		fmt.Fprintf(os.Stderr, "presence gate:    %s\n", presenceMechanism(ctx, p, fprintdUsableFunc(ctx)))
+		field("presence gate", presenceMechanism(ctx, p, fprintdUsableFunc(ctx)))
 		cancel()
 		if p.AllowUngated {
 			fmt.Fprintln(os.Stderr, "allow_ungated:    on (deliberate — unlock proceeds without confirmation when no mechanism is available)")
@@ -762,9 +843,9 @@ func PrintAgentStatus() {
 	}
 	expiry, ok := readSessionExpiry()
 	if ok && time.Now().UTC().Before(expiry) {
-		fmt.Fprintf(os.Stderr, "session:          active until %s\n", expiry.Format(time.RFC3339))
+		field("session", "active until "+expiry.Format(time.RFC3339))
 	} else {
-		fmt.Fprintln(os.Stderr, "session:          none")
+		field("session", "none")
 	}
 }
 
@@ -794,6 +875,14 @@ func agentStatusJSON() (string, error) {
 		// passphrase field feeding --passphrase-stdin; secretservice's
 		// presence dialog asks for nothing.
 		"backend": backend,
+	}
+	if invokedVerb == "status" {
+		out["max_unlock_hours"] = int(p.maxUnlockWindow() / time.Hour)
+		out["prompt_route"] = promptRoute(p)
+		out["request_pending"] = requestPending()
+		if ns, ok := currentStore.(*nativeStore); ok {
+			out["store_session_active"] = ns.sessionLive()
+		}
 	}
 	// The presence probe spawns subprocesses; only ask mode consumes the fields.
 	if p.Mode == "ask" {
@@ -825,12 +914,9 @@ func SetPrimaryAgent(name string) error {
 	if !ok {
 		return unknownAgentError(name)
 	}
-	p, err := loadAgentPolicy()
-	if err != nil {
-		return err
-	}
-	p.PrimaryAgent = spec.name
-	return saveAgentPolicy(p)
+	return updateAgentPolicy(nil, func(p *AgentPolicy) {
+		p.PrimaryAgent = spec.name
+	})
 }
 
 // SetDefaultAgents replaces the assigned default agent list. An empty list
@@ -848,24 +934,18 @@ func SetDefaultAgents(names []string) error {
 			clean = append(clean, spec.name)
 		}
 	}
-	p, err := loadAgentPolicy()
-	if err != nil {
-		return err
-	}
-	p.Agents = clean
-	return saveAgentPolicy(p)
+	return updateAgentPolicy(nil, func(p *AgentPolicy) {
+		p.Agents = clean
+	})
 }
 
 // SetKeepAlive toggles the sliding session window for ask mode. When on, each
 // authorized agent operation renews the session; it expires after
 // SessionMinutes of inactivity. When off, the expiry set at unlock is fixed.
 func SetKeepAlive(on bool) error {
-	p, err := loadAgentPolicy()
-	if err != nil {
-		return err
-	}
-	p.KeepAlive = on
-	return saveAgentPolicy(p)
+	return updateAgentPolicy(nil, func(p *AgentPolicy) {
+		p.KeepAlive = on
+	})
 }
 
 func handleAgent() {
@@ -906,11 +986,7 @@ func handleAgent() {
 			fmt.Fprintln(os.Stderr, "error: --ungated only applies to `agent mode ask`")
 			os.Exit(1)
 		}
-		if err := gateModeChange(context.Background(), loadAgentPolicyOrDefault(), mode, ungated); err != nil {
-			fmt.Fprintf(os.Stderr, "error: mode change denied: %v\n", err)
-			os.Exit(1)
-		}
-		if err := SetAgentMode(mode, mins, ungated); err != nil {
+		if err := changeAgentMode(context.Background(), mode, mins, ungated); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
@@ -921,7 +997,7 @@ func handleAgent() {
 		WriteLog("agent mode set to %s (%dm)", mode, mins)
 		ui.Done(fmt.Sprintf("Agent mode set to %s.", mode), fmt.Sprintf("agent mode is now %s", mode))
 	case "unlock":
-		if err := UnlockAgent(hasFlag(os.Args, "--passphrase-stdin")); err != nil {
+		if err := interactiveUnlock(hasFlag(os.Args, "--passphrase-stdin"), hasFlag(os.Args, "--terminal")); err != nil {
 			printError("", err)
 			os.Exit(1)
 		}

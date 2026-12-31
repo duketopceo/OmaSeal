@@ -60,6 +60,11 @@ func runSetup() {
 	if isStdinTTY() || yes {
 		maybeInstallDetected(detected, yes)
 		maybeSetPrimary(rows, p, yes)
+		if !yes && ui.IsTTY(os.Stderr) && confirm("Customize unlocks and requests?") {
+			if err := runWorkdaySettings(); err != nil {
+				fmt.Fprintf(os.Stderr, "  Unlock settings unchanged: %v\n", err)
+			}
+		}
 		maybeOfferJev(yes)
 		maybeOfferClaudeKeyHelper(detected, yes)
 	} else {

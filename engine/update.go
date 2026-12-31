@@ -33,12 +33,15 @@ const (
 	updateMaxArchiveFiles  = 4096
 )
 
+var errUnpinnedRelease = errors.New("release has no pinned commit; refusing unverified update")
+
 // updateOptions is the parsed `omaseal update` flag set.
 type updateOptions struct {
-	check   bool
-	force   bool
-	version string
-	jsonOut bool
+	expectedHash string
+	check        bool
+	force        bool
+	version      string
+	jsonOut      bool
 }
 
 // updateResult is both the human summary and the --json contract.
@@ -55,6 +58,7 @@ type updateResult struct {
 }
 
 type githubRelease struct {
+	Commit     string        `json:"target_commitish"`
 	TagName    string        `json:"tag_name"`
 	Draft      bool          `json:"draft"`
 	Prerelease bool          `json:"prerelease"`
@@ -132,6 +136,15 @@ func parseUpdateArgs(args []string) (updateOptions, error) {
 			opts.force = true
 		case arg == "--json":
 			opts.jsonOut = true
+		case arg == "--expected-sha256":
+			i++
+			if i >= len(args) || len(args[i]) != 64 {
+				return opts, errors.New("expected a SHA-256 digest")
+			}
+			if _, e := hex.DecodeString(args[i]); e != nil {
+				return opts, errors.New("invalid SHA-256 digest")
+			}
+			opts.expectedHash = args[i]
 		case arg == "--version" || arg == "-V":
 			if i+1 >= len(args) {
 				return opts, errors.New("--version requires a release tag")
@@ -160,6 +173,9 @@ func (u *updater) run(ctx context.Context, opts updateOptions) error {
 	plan, err := u.prepare(ctx, opts.version)
 	if err != nil {
 		return err
+	}
+	if opts.expectedHash != "" && !hashEqual(opts.expectedHash, plan.ExpectedHash) {
+		return errors.New("release changed since confirmation; check again")
 	}
 	res := updateResult{
 		Current:         u.current,
@@ -194,6 +210,18 @@ func (u *updater) run(ctx context.Context, opts updateOptions) error {
 	if err != nil {
 		return err
 	}
+	if strings.Contains(filepath.ToSlash(exe), ".app/Contents/") {
+		return errors.New("update the signed app bundle instead of replacing its embedded CLI")
+	}
+	lock, err := openGateFile(exe + ".update.lock")
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := lockFile(lock, lockExclusive|lockNonblock); err != nil {
+		return fmt.Errorf("cannot acquire update lock: %w", err)
+	}
+	defer unlockFile(lock)
 	tmp, err := u.downloadAndStage(ctx, plan, filepath.Dir(exe))
 	if err != nil {
 		return err
@@ -207,7 +235,16 @@ func (u *updater) run(ctx context.Context, opts updateOptions) error {
 	if !u.sameVersion(gotVersion, plan.Tag) {
 		return fmt.Errorf("staged binary reports %q, expected %s", gotVersion, plan.Tag)
 	}
-	if err := swapBinary(exe, tmp); err != nil {
+	if err := swapBinary(exe, tmp, func() error {
+		got, e := u.versionRunner(ctx, exe)
+		if e != nil {
+			return e
+		}
+		if !u.sameVersion(got, plan.Tag) {
+			return fmt.Errorf("installed version %q does not match %s", got, plan.Tag)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	res.Updated = true
@@ -277,15 +314,21 @@ func (u *updater) prepare(ctx context.Context, tag string) (releasePlan, error) 
 	if err != nil {
 		return releasePlan{}, err
 	}
-	if rel.Draft {
-		return releasePlan{}, fmt.Errorf("release %s is a draft", rel.TagName)
+	if rel.Draft || rel.Prerelease {
+		return releasePlan{}, fmt.Errorf("release %s is a draft or prerelease", rel.TagName)
 	}
 	normalized, err := normalizeReleaseTag(rel.TagName)
 	if err != nil {
 		return releasePlan{}, fmt.Errorf("release has invalid tag %q: %w", rel.TagName, err)
 	}
+	if rel.TagName != normalized || !tuiStableTag(normalized) {
+		return releasePlan{}, errors.New("release tag is not a canonical stable version")
+	}
 	if tag != "" && normalized != tag {
 		return releasePlan{}, fmt.Errorf("release metadata returned tag %s for requested %s", normalized, tag)
+	}
+	if err := u.verifyReleaseCI(ctx, normalized, rel.Commit); err != nil {
+		return releasePlan{}, err
 	}
 	binAsset, err := findAsset(rel.Assets, assetName)
 	if err != nil {
@@ -328,6 +371,44 @@ func (u *updater) prepare(ctx context.Context, tag string) (releasePlan, error) 
 		ExpectedHash: binHash,
 		SumsHash:     sumsHash,
 	}, nil
+}
+
+// A passing PR build is not proof that the merged commit passed. Resolve the
+// tag independently and check the most recent main push run for that SHA.
+func (u *updater) verifyReleaseCI(ctx context.Context, tag, sha string) error {
+	if b, e := hex.DecodeString(sha); e != nil || len(b) != 20 {
+		return errUnpinnedRelease
+	}
+	base := strings.TrimRight(u.apiBase, "/") + "/repos/" + updateRepo
+	body, err := u.fetchBytes(ctx, base+"/commits/"+url.PathEscape(tag), updateMaxMetadataBytes)
+	if err != nil {
+		return fmt.Errorf("verify release tag: %w", err)
+	}
+	var commit struct {
+		SHA string `json:"sha"`
+	}
+	if json.Unmarshal(body, &commit) != nil || commit.SHA != sha {
+		return errors.New("release tag and pinned commit disagree")
+	}
+	body, err = u.fetchBytes(ctx, base+"/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=1&head_sha="+sha, updateMaxMetadataBytes)
+	if err != nil {
+		return fmt.Errorf("verify release CI: %w", err)
+	}
+	var result struct {
+		Runs []struct {
+			SHA                       string `json:"head_sha"`
+			Branch                    string `json:"head_branch"`
+			Event, Status, Conclusion string
+		} `json:"workflow_runs"`
+	}
+	if json.Unmarshal(body, &result) != nil || len(result.Runs) != 1 {
+		return errors.New("no verifiable main CI run for release")
+	}
+	run := result.Runs[0]
+	if run.SHA != sha || run.Branch != "main" || run.Event != "push" || run.Status != "completed" || run.Conclusion != "success" {
+		return errors.New("release commit has not passed main CI")
+	}
+	return nil
 }
 
 func (u *updater) fetchRelease(ctx context.Context, tag string) (githubRelease, error) {
@@ -481,16 +562,15 @@ func (u *updater) sameVersion(a, b string) bool {
 }
 
 // releaseAssetName maps the release matrix names to the running platform.
-// Only Linux release assets are published today.
 func releaseAssetName(goos, goarch string) (string, error) {
-	if goos != "linux" {
-		return "", fmt.Errorf("self-update supports Linux release builds only (running %s/%s); update the macOS app through its package", goos, goarch)
+	if goos != "linux" && goos != "darwin" {
+		return "", fmt.Errorf("in-place updates are unavailable for %s/%s", goos, goarch)
 	}
 	switch goarch {
 	case "amd64":
-		return "omaseal-linux-x86_64.tar.gz", nil
+		return "omaseal-" + goos + "-x86_64.tar.gz", nil
 	case "arm64":
-		return "omaseal-linux-aarch64.tar.gz", nil
+		return "omaseal-" + goos + "-aarch64.tar.gz", nil
 	default:
 		return "", fmt.Errorf("no release asset for %s/%s", goos, goarch)
 	}
@@ -724,7 +804,7 @@ func extractReleaseBinary(tarPath, tag, goos, goarch string) ([]byte, error) {
 		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
 			return nil, fmt.Errorf("release binary %q is a link, not a regular file", hdr.Name)
 		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		if hdr.Typeflag != tar.TypeReg {
 			return nil, fmt.Errorf("release binary %q is not a regular file", hdr.Name)
 		}
 		if binary != nil {
@@ -767,24 +847,41 @@ func resolveExecutable(exePath func() (string, error)) (string, error) {
 	return real, nil
 }
 
-func swapBinary(exe, staged string) error {
-	backup := exe + ".previous"
-	if err := os.Remove(backup); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove old backup %s: %w", backup, err)
+func swapBinary(exe, staged string, verify func() error) error {
+	dir, err := os.MkdirTemp(filepath.Dir(exe), ".omaseal-rollback-*")
+	if err != nil {
+		return err
 	}
+	defer os.Remove(dir)
+	backup := filepath.Join(dir, "original")
 	if err := os.Link(exe, backup); err != nil {
 		if err := copyExecutable(exe, backup); err != nil {
 			return fmt.Errorf("back up current binary: %w", err)
 		}
 	}
 	if err := os.Rename(staged, exe); err != nil {
-		return fmt.Errorf("replace %s: %w", exe, err)
+		return errors.Join(fmt.Errorf("replace %s: %w", exe, err), os.Remove(backup))
+	}
+	// Keep the previous known-good backup intact until the new executable
+	// passes in its final location. A failed restore retains the rescue copy.
+	if err := verify(); err != nil {
+		return restoreUpdate(exe, backup, err)
+	}
+	if err := os.Rename(backup, exe+".previous"); err != nil {
+		return restoreUpdate(exe, backup, err)
 	}
 	if dir, err := os.Open(filepath.Dir(exe)); err == nil {
 		_ = dir.Sync()
 		_ = dir.Close()
 	}
 	return nil
+}
+
+func restoreUpdate(exe, backup string, cause error) error {
+	if err := os.Rename(backup, exe); err != nil {
+		return fmt.Errorf("update failed (%w); recovery copy at %s: %w", cause, backup, err)
+	}
+	return fmt.Errorf("update rolled back: %w", cause)
 }
 
 func copyExecutable(src, dst string) error {
@@ -814,15 +911,20 @@ func copyExecutable(src, dst string) error {
 	return out.Close()
 }
 
-// runBinaryVersion runs the staged binary with a scrubbed environment so a
-// malicious archive can never read the caller's secrets during verification.
+// Give the version probe a disposable home. This isolates normal settings
+// and logs, not arbitrary code; release checks must precede execution.
 func runBinaryVersion(ctx context.Context, binary string) (string, error) {
+	home, err := os.MkdirTemp("", "omaseal-probe-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(home)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, binary, "--version")
 	cmd.Env = []string{
 		"PATH=/usr/bin:/bin",
-		"HOME=" + os.TempDir(),
+		"HOME=" + home,
 		"NO_COLOR=1",
 		"OMASEAL_GUI_PROMPT=off",
 	}

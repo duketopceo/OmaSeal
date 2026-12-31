@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -331,5 +334,32 @@ func TestKeyringTimeoutErrorCode(t *testing.T) {
 	err := keyringError(fmt.Errorf("%w: connect exceeded 12s", errKeyringTimeout))
 	if code := codeFromError(err); code != "keyring_timeout" {
 		t.Fatalf("timeout code = %q, want keyring_timeout", code)
+	}
+}
+
+func TestFatalListMetadataError(t *testing.T) {
+	if fatalListMetadataError(nil) {
+		t.Fatal("nil must not be fatal")
+	}
+	for name, err := range map[string]error{
+		"timeout":        fmt.Errorf("wrapped: %w", errKeyringTimeout),
+		"deadline":       fmt.Errorf("wrapped: %w", context.DeadlineExceeded),
+		"closed":         fmt.Errorf("wrapped: %w", dbus.ErrClosed),
+		"eof":            fmt.Errorf("wrapped: %w", io.EOF),
+		"connection rst": fmt.Errorf("wrapped: %w", syscall.ECONNRESET),
+		"broken pipe":    fmt.Errorf("wrapped: %w", syscall.EPIPE),
+	} {
+		if !fatalListMetadataError(err) {
+			t.Errorf("%s should be fatal: %v", name, err)
+		}
+	}
+	for name, err := range map[string]error{
+		"vanished item": dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownObject"},
+		"bad args":      dbus.Error{Name: "org.freedesktop.DBus.Error.InvalidArgs"},
+		"wrapped item":  keyringError(dbus.Error{Name: "org.freedesktop.DBus.Error.UnknownObject"}),
+	} {
+		if fatalListMetadataError(err) {
+			t.Errorf("%s should be skippable: %v", name, err)
+		}
 	}
 }
