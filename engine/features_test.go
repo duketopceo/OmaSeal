@@ -1635,16 +1635,54 @@ func TestHermesDisableLeavesSwappedHome(t *testing.T) {
 	if err := os.Symlink(external, env.hermesHome); err != nil {
 		t.Fatal(err)
 	}
-	if code, _, stderr := runFeatureCLI("disable", "hermes"); code != 0 {
-		t.Fatalf("disable: code=%d stderr=%s", code, stderr)
-	}
 	names, err := hermesEmbeddedNames()
 	if err != nil {
 		t.Fatal(err)
 	}
+	pluginDir := filepath.Join(external, "plugins", hermesPluginDirName)
+	config, err := os.ReadFile(filepath.Join(external, "config.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runFeatureCLI("disable", "hermes"); code != 1 || !strings.Contains(stderr, "nothing was changed") {
+		t.Fatalf("disable: code=%d stderr=%s", code, stderr)
+	}
+	if got, err := os.ReadFile(filepath.Join(external, "config.yaml")); err != nil || !bytes.Equal(got, config) {
+		t.Fatalf("disable edited the swapped config: %v\n%s", err, got)
+	}
 	for _, name := range names {
-		if _, err := os.Stat(filepath.Join(external, "plugins", hermesPluginDirName, name)); err != nil {
+		if _, err := os.Stat(filepath.Join(pluginDir, name)); err != nil {
 			t.Errorf("disable removed %s through the swapped home: %v", name, err)
 		}
+	}
+	// Neither a missing file nor a missing plugin directory is recreated there.
+	if err := os.RemoveAll(filepath.Join(external, "plugins")); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes"); code != 1 || !strings.Contains(stderr, "refusing to write") {
+		t.Fatalf("enable: code=%d stderr=%s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(external, "plugins")); !os.IsNotExist(err) {
+		t.Fatalf("enable wrote into the swapped home: %v", err)
+	}
+}
+
+func TestHermesYAMLRefusesShapesItWouldCorrupt(t *testing.T) {
+	m := []hermesEnvMapping{{Name: "ON", Ref: "svc/acct"}}
+	for _, body := range []string{"  model: x\n", "{model: x}\n", "model: x\n...\n", "a: 1\n---\nb: 2\n", "--- {a: 1}\n"} {
+		if out, err := enableHermesYAML([]byte(body), m); err == nil {
+			t.Errorf("accepted %q:\n%s", body, out)
+		}
+	}
+	out, err := enableHermesYAML([]byte("---\nmodel: x\n"), m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"ON": "svc/acct"`) {
+		t.Fatalf("boolean-like env name not quoted:\n%s", out)
+	}
+	view, err := parseHermesSecretView(out)
+	if err != nil || view.Env["ON"] != "svc/acct" {
+		t.Fatalf("quoted name did not read back: %v %v", view.Env, err)
 	}
 }

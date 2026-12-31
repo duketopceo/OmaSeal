@@ -904,6 +904,7 @@ func TestTailscalePrimaryEnableStatusDisable(t *testing.T) {
 		"systemctl --user daemon-reload",
 		"systemctl --user enable --now omaseal-sync.path",
 		"systemctl --user enable --now omaseal-sync.timer",
+		"systemctl --user start omaseal-sync.service",
 	}
 	var systemctlCalls []string
 	for _, c := range h.calls {
@@ -1635,7 +1636,7 @@ Environment=OMASEAL_REPLICA_HOSTS=alpha,beta
 Environment=OMASEAL_STORE=/home/tester/.local/state/omaseal/native/store.json
 ExecStart=/home/tester/.local/bin/omaseal-sync
 # Do not hang a user session if Tailscale SSH is down; the timer retries.
-TimeoutStartSec=60
+TimeoutStartSec=150
 `
 	if got := string(tailscaleServiceUnit([]string{"alpha", "beta"}, paths)); got != wantService {
 		t.Fatalf("service unit mismatch:\n--- got ---\n%s\n--- want ---\n%s", got, wantService)
@@ -2096,5 +2097,40 @@ func TestTailscaleDisableStopsRunningUnitsWithoutUnitFiles(t *testing.T) {
 		if !strings.Contains(calls, "systemctl --user stop "+unit) {
 			t.Errorf("%s was not stopped: %v", unit, h.calls)
 		}
+	}
+}
+
+func TestTailscalePrimaryReportsInitialSyncFailure(t *testing.T) {
+	h := newPrimaryHarness(t)
+	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	h.systemctlErrFor = func(args []string) error {
+		if args[1] == "start" {
+			return errors.New("exit status 1")
+		}
+		return nil
+	}
+	_, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "initial sync failed") {
+		t.Fatalf("enable error = %v", err)
+	}
+}
+
+func TestTailscaleDisableWithOneTriggerFileMissing(t *testing.T) {
+	h := newPrimaryHarness(t)
+	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
+	if _, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes"); err != nil {
+		t.Fatalf("enable: %v", err)
+	}
+	if err := os.Remove(h.env.paths.pathUnit); err != nil {
+		t.Fatal(err)
+	}
+	h.calls = nil
+	if progress, err := h.disable("--yes"); err != nil {
+		t.Fatalf("disable: %v\n%s", err, progress)
+	}
+	calls := strings.Join(h.calls, "\n")
+	if !strings.Contains(calls, "systemctl --user disable --now omaseal-sync.timer") ||
+		strings.Contains(calls, "disable --now omaseal-sync.path") {
+		t.Fatalf("disable named a unit with no file: %v", h.calls)
 	}
 }

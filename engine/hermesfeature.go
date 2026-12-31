@@ -398,7 +398,7 @@ func interactiveHermesMappings(existing map[string]string) error {
 	return nil
 }
 
-func enableHermesFeature(args []string, progress io.Writer) error {
+func enableHermesFeature(args []string, progress io.Writer) (retErr error) {
 	specs, yes, err := parseHermesEnableFlags(args)
 	if err != nil {
 		return err
@@ -416,6 +416,13 @@ func enableHermesFeature(args []string, progress io.Writer) error {
 		return fmt.Errorf("hermes home %s does not exist; install Hermes and run it once first", home)
 	}
 	configPath := hermesConfigPathAt(home)
+	// Held from the first config read through verification, so a concurrent
+	// run cannot write over this one's change.
+	lock, err := acquireFeatureOperationLock("hermes")
+	if err != nil {
+		return err
+	}
+	defer closeFeatureOperationLock(lock, &retErr)
 	data, mode, err := readConfigPreservingMode(configPath)
 	if err != nil {
 		return err
@@ -464,8 +471,16 @@ func enableHermesFeature(args []string, progress io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if moved, err := st.relocated(configPath); err != nil {
+		return err
+	} else if moved {
+		return fmt.Errorf("hermes home %s now resolves to a different directory than at install; refusing to write to it", home)
+	}
 	externalPlugin, rollback, err := installHermesPlugin(home, &st, progress)
 	if err != nil {
+		return err
+	}
+	if err := st.recordDir(configPath); err != nil {
 		return err
 	}
 	if err := saveFeatureState("hermes", st); err != nil {
@@ -518,6 +533,10 @@ func enableHermesFeature(args []string, progress io.Writer) error {
 // to overwrite a non-managed or user-edited copy. It returns a rollback that
 // restores files if persisting ownership state fails after the writes.
 func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer) (external bool, rollback func() error, err error) {
+	// Before any write: a swapped home must not receive files either.
+	if err := st.checkNotRelocated(); err != nil {
+		return false, nil, fmt.Errorf("%w; refusing to write to it", err)
+	}
 	dir := hermesPluginPathAt(home)
 	link, err := managedPathSymlink(dir)
 	if err != nil {
@@ -596,13 +615,6 @@ func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer)
 			}
 			continue
 		}
-		moved, err := st.relocated(path)
-		if err != nil {
-			return false, nil, err
-		}
-		if owned && moved {
-			return false, nil, fmt.Errorf("%s now resolves to a different directory than at install; refusing to overwrite it", path)
-		}
 		if owned && gotHash == recorded {
 			// Ours and unmodified: safe to upgrade to the embedded version.
 			pending = append(pending, pendingFile{path, want})
@@ -636,7 +648,7 @@ func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer)
 	}, nil
 }
 
-func disableHermesFeature(args []string, progress io.Writer) error {
+func disableHermesFeature(args []string, progress io.Writer) (retErr error) {
 	if len(args) > 0 {
 		a := args[0]
 		if a == "-h" || a == "--help" {
@@ -649,6 +661,22 @@ func disableHermesFeature(args []string, progress io.Writer) error {
 		return err
 	}
 	configPath := hermesConfigPathAt(home)
+	lock, err := acquireFeatureOperationLock("hermes")
+	if err != nil {
+		return err
+	}
+	defer closeFeatureOperationLock(lock, &retErr)
+	st, err := loadFeatureState("hermes")
+	if err != nil {
+		return err
+	}
+	// Checked before the config edit, which would also land in a swapped home.
+	// A swapped plugin directory alone is handled per file below.
+	if moved, err := st.relocated(configPath); err != nil {
+		return err
+	} else if moved {
+		return fmt.Errorf("hermes home %s now resolves to a different directory than at install; nothing was changed. Restore the original location, or remove the omaseal entries and plugin by hand and delete %s", home, featureStatePath("hermes"))
+	}
 	data, mode, err := readConfigPreservingMode(configPath)
 	if err != nil {
 		return err
@@ -670,10 +698,6 @@ func disableHermesFeature(args []string, progress io.Writer) error {
 		fmt.Fprintf(progress, "  Hermes config %s is absent; nothing to edit\n", configPath)
 	} else {
 		return statErr
-	}
-	st, err := loadFeatureState("hermes")
-	if err != nil {
-		return err
 	}
 	managedBefore := len(st.Files)
 	left, errs := removeManagedFiles(&st, ownedPaths(st))

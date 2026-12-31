@@ -44,7 +44,12 @@ func defaultTailscaleRuntime() *tailscaleRuntime {
 	return &tailscaleRuntime{
 		GOOS: runtime.GOOS,
 		Run: func(name string, args ...string) ([]byte, []byte, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			timeout := 30 * time.Second
+			if name == "systemctl" && len(args) > 1 && args[1] == "start" {
+				// Waits for a oneshot sync; systemd's own deadline is shorter.
+				timeout = time.Hour
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, name, args...)
 			var stdout, stderr bytes.Buffer
@@ -362,7 +367,9 @@ func tailscaleServiceUnit(hosts []string, paths tailscalePaths) []byte {
 	b.WriteString(systemdEnvironment("OMASEAL_STORE", paths.storePath) + "\n")
 	b.WriteString("ExecStart=" + systemdArg(paths.script) + "\n")
 	b.WriteString("# Do not hang a user session if Tailscale SSH is down; the timer retries.\n")
-	b.WriteString("TimeoutStartSec=60\n")
+	// Hosts sync one at a time; unreachable ones must not use up the time for
+	// those after them.
+	fmt.Fprintf(&b, "TimeoutStartSec=%d\n", 60+45*len(hosts))
 	return []byte(b.String())
 }
 
@@ -563,6 +570,11 @@ func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, prog
 		if _, _, err := rt.Run("systemctl", args...); err != nil {
 			return fmt.Errorf("systemctl %s failed: %w; files are installed, re-run `omaseal features enable tailscale-sync --role primary --hosts %s` or check `omaseal features status tailscale-sync`", strings.Join(args, " "), err, strings.Join(hosts, ","))
 		}
+	}
+	// Registering recipients changed the store before the watcher existed, so
+	// push once now instead of waiting for the next change or timer.
+	if _, _, err := rt.Run("systemctl", "--user", "start", "omaseal-sync.service"); err != nil {
+		return fmt.Errorf("initial sync failed: %w; units are installed and the timer will retry. Check `journalctl --user -u omaseal-sync.service`, then run `systemctl --user start omaseal-sync.service`", err)
 	}
 	fmt.Fprintf(progress, "  installed sync script at %s\n", paths.script)
 	fmt.Fprintf(progress, "  installed and enabled systemd user units in %s\n", paths.systemdDir)
@@ -1125,39 +1137,44 @@ func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progre
 	if err != nil {
 		return err
 	}
-	triggerPresent := false
-	for _, p := range []string{paths.pathUnit, paths.timerUnit} {
-		if _, err := os.Lstat(p); err == nil {
-			triggerPresent = true
+	var present, absent []string
+	for _, u := range []struct{ name, path string }{
+		{"omaseal-sync.path", paths.pathUnit},
+		{"omaseal-sync.timer", paths.timerUnit},
+	} {
+		if _, err := os.Lstat(u.path); err == nil {
+			present = append(present, u.name)
+		} else {
+			absent = append(absent, u.name)
 		}
 	}
 	servicePresent := false
 	if _, err := os.Lstat(paths.serviceUnit); err == nil {
 		servicePresent = true
 	}
-	if triggerPresent && rt.GOOS == "linux" {
-		if _, _, err := rt.Run("systemctl", "--user", "disable", "--now", "omaseal-sync.path", "omaseal-sync.timer"); err != nil {
+	// Only units with files go to `disable`: some systemd releases reject a
+	// missing unit file.
+	if len(present) > 0 && rt.GOOS == "linux" {
+		if _, _, err := rt.Run("systemctl", append([]string{"--user", "disable", "--now"}, present...)...); err != nil {
 			return fmt.Errorf("stop omaseal-sync units: %w (no files were removed)", err)
 		}
-		fmt.Fprintln(progress, "  stopped omaseal-sync.path and omaseal-sync.timer")
+		fmt.Fprintf(progress, "  stopped %s\n", strings.Join(present, " and "))
 	}
 	// systemd keeps a unit loaded and running after its file is deleted, so a
 	// missing file does not prove there is nothing to stop.
 	if rt.GOOS == "linux" && (role == "primary" || len(st.Files) > 0) {
-		if !triggerPresent {
-			for _, unit := range []string{"omaseal-sync.path", "omaseal-sync.timer"} {
-				running, err := tailscaleUnitRunning(rt, unit)
-				if err != nil {
-					return fmt.Errorf("check %s: %w (no files were removed)", unit, err)
-				}
-				if !running {
-					continue
-				}
-				if _, _, err := rt.Run("systemctl", "--user", "stop", unit); err != nil {
-					return fmt.Errorf("stop %s: %w (no files were removed)", unit, err)
-				}
-				fmt.Fprintf(progress, "  stopped %s\n", unit)
+		for _, unit := range absent {
+			running, err := tailscaleUnitRunning(rt, unit)
+			if err != nil {
+				return fmt.Errorf("check %s: %w (no files were removed)", unit, err)
 			}
+			if !running {
+				continue
+			}
+			if _, _, err := rt.Run("systemctl", "--user", "stop", unit); err != nil {
+				return fmt.Errorf("stop %s: %w (no files were removed)", unit, err)
+			}
+			fmt.Fprintf(progress, "  stopped %s\n", unit)
 		}
 		if !servicePresent {
 			running, err := tailscaleUnitRunning(rt, "omaseal-sync.service")

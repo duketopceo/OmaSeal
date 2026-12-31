@@ -587,6 +587,9 @@ func enableHermesYAML(data []byte, mappings []hermesEnvMapping) ([]byte, error) 
 	if strings.TrimSpace(text) != "" {
 		lines = strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 	}
+	if err := checkHermesYAMLShape(lines); err != nil {
+		return nil, err
+	}
 	var err error
 	lines, err = enableHermesPlugin(lines)
 	if err != nil {
@@ -597,6 +600,45 @@ func enableHermesYAML(data []byte, mappings []hermesEnvMapping) ([]byte, error) 
 		return nil, err
 	}
 	return []byte(ensureTrailingNewline(strings.Join(lines, "\n"))), nil
+}
+
+// checkHermesYAMLShape refuses documents the line editor would corrupt by
+// appending top-level blocks: an indented or flow-style root, a document-end
+// marker, or a second document.
+func checkHermesYAMLShape(lines []string) error {
+	seenContent := false
+	for _, raw := range lines {
+		if isYAMLBlankOrComment(raw) || strings.HasPrefix(raw, "%") {
+			continue
+		}
+		marker, rest := "", ""
+		if len(raw) >= 3 && (len(raw) == 3 || raw[3] == ' ' || raw[3] == '\t' || raw[3] == '\r') {
+			marker, rest = raw[:3], strings.TrimSpace(raw[3:])
+		}
+		switch {
+		case marker == "...":
+			return fmt.Errorf("config uses a YAML document-end marker; remove it before enabling Hermes")
+		case marker == "---" && (seenContent || (rest != "" && !strings.HasPrefix(rest, "#"))):
+			return fmt.Errorf("config holds more than a plain YAML document; simplify it before enabling Hermes")
+		case marker == "---":
+			continue
+		}
+		if !seenContent && strings.IndexAny(raw, " \t{[") == 0 {
+			return fmt.Errorf("config root must be an unindented block mapping to enable Hermes")
+		}
+		seenContent = true
+	}
+	return nil
+}
+
+// yamlEnvKey quotes names that YAML 1.1 (PyYAML, as Hermes uses) would load as
+// a boolean or null instead of a string.
+func yamlEnvKey(name string) string {
+	switch strings.ToLower(name) {
+	case "on", "off", "yes", "no", "true", "false", "null":
+		return strconv.Quote(name)
+	}
+	return name
 }
 
 func enableHermesPlugin(lines []string) ([]string, error) {
@@ -714,7 +756,7 @@ func mergeHermesSecretBlock(lines []string, mappings []hermesEnvMapping) ([]stri
 			"    env:",
 		}
 		for _, m := range mappings {
-			add = append(add, "      "+m.Name+": "+strconv.Quote(m.Ref))
+			add = append(add, "      "+yamlEnvKey(m.Name)+": "+strconv.Quote(m.Ref))
 		}
 		return append(lines, add...), nil
 	}
@@ -786,7 +828,7 @@ func mergeHermesSecretBlock(lines []string, mappings []hermesEnvMapping) ([]stri
 	if !envFound {
 		add := []string{strings.Repeat(" ", oBase) + "env:"}
 		for _, m := range mappings {
-			add = append(add, strings.Repeat(" ", oBase+2)+m.Name+": "+strconv.Quote(m.Ref))
+			add = append(add, strings.Repeat(" ", oBase+2)+yamlEnvKey(m.Name)+": "+strconv.Quote(m.Ref))
 		}
 		return insertYAMLLines(lines, oEnd, add), nil
 	}
@@ -830,10 +872,10 @@ func mergeHermesSecretBlock(lines []string, mappings []hermesEnvMapping) ([]stri
 		if i, ok := existing[m.Name]; ok {
 			_, rest, _ := yamlLineKey(lines[i])
 			_, comment := splitYAMLComment(rest)
-			lines[i] = appendYAMLComment(strings.Repeat(" ", envBase)+m.Name+": "+strconv.Quote(m.Ref), comment)
+			lines[i] = appendYAMLComment(strings.Repeat(" ", envBase)+yamlEnvKey(m.Name)+": "+strconv.Quote(m.Ref), comment)
 			continue
 		}
-		lines = insertYAMLLines(lines, envEnd, []string{strings.Repeat(" ", envBase) + m.Name + ": " + strconv.Quote(m.Ref)})
+		lines = insertYAMLLines(lines, envEnd, []string{strings.Repeat(" ", envBase) + yamlEnvKey(m.Name) + ": " + strconv.Quote(m.Ref)})
 		envEnd++
 	}
 	return lines, nil
@@ -848,7 +890,7 @@ func hermesSecretStanza(base int, mappings []hermesEnvMapping) []string {
 		ind + "  env:",
 	}
 	for _, m := range mappings {
-		add = append(add, ind+"    "+m.Name+": "+strconv.Quote(m.Ref))
+		add = append(add, ind+"    "+yamlEnvKey(m.Name)+": "+strconv.Quote(m.Ref))
 	}
 	return add
 }

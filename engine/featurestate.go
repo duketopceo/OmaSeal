@@ -27,15 +27,59 @@ type featureOwnedState struct {
 }
 
 func (st *featureOwnedState) recordFile(path, hash string) error {
-	dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err := st.recordDir(path); err != nil {
+		return err
+	}
+	st.Files[path] = hash
+	return nil
+}
+
+// recordDir remembers where path's directory resolves, without claiming the
+// file itself.
+func (st *featureOwnedState) recordDir(path string) error {
+	dir, err := resolveDir(filepath.Dir(path))
 	if err != nil {
 		return fmt.Errorf("resolve directory of %s: %w", path, err)
 	}
 	if st.Dirs == nil {
 		st.Dirs = map[string]string{}
 	}
-	st.Files[path] = hash
 	st.Dirs[path] = dir
+	return nil
+}
+
+// resolveDir resolves symlinks in dir, including in the existing ancestors of a
+// directory that has not been created (or was removed).
+func resolveDir(dir string) (string, error) {
+	real, err := filepath.EvalSymlinks(dir)
+	if !errors.Is(err, os.ErrNotExist) {
+		return real, err
+	}
+	if _, lerr := os.Lstat(dir); lerr == nil {
+		return "", fmt.Errorf("%s is a dangling symlink", dir)
+	}
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return "", err
+	}
+	real, err = resolveDir(parent)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(real, filepath.Base(dir)), nil
+}
+
+// checkNotRelocated fails when any owned file's directory moved since install.
+func (st featureOwnedState) checkNotRelocated() error {
+	for _, path := range ownedPaths(st) {
+		moved, err := st.relocated(path)
+		if err != nil {
+			return err
+		}
+		if moved {
+			return fmt.Errorf("%s now resolves to a different directory than at install", path)
+		}
+	}
 	return nil
 }
 
@@ -46,10 +90,7 @@ func (st featureOwnedState) relocated(path string) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	got, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
+	got, err := resolveDir(filepath.Dir(path))
 	if err != nil {
 		return false, err
 	}
