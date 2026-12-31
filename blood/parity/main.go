@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/hkdf"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +11,19 @@ import (
 	"strconv"
 
 	"filippo.io/age"
+	"golang.org/x/crypto/chacha20poly1305"
 )
+
+// capture records the file key, so the payload can be re-chunked.
+type capture struct {
+	age.Recipient
+	key []byte
+}
+
+func (c *capture) Wrap(fileKey []byte) ([]*age.Stanza, error) {
+	c.key = bytes.Clone(fileKey)
+	return c.Recipient.Wrap(fileKey)
+}
 
 func die(err error) {
 	if err != nil {
@@ -56,6 +70,37 @@ func main() {
 		plain, err := io.ReadAll(r)
 		die(err)
 		die(os.WriteFile(os.Args[4], plain, 0o600))
+	case "split-final":
+		// A 64 KiB plaintext as one non-final chunk followed by a final chunk
+		// holding TAIL. Both authenticate; an empty TAIL breaks the age format.
+		if len(os.Args) != 6 {
+			die(errors.New("usage: split-final RECIPIENT PLAIN_64K TAIL AGE_OUT"))
+		}
+		x25519, err := age.ParseX25519Recipient(os.Args[2])
+		die(err)
+		plain, err := os.ReadFile(os.Args[3])
+		die(err)
+		if len(plain) != 64*1024 {
+			die(errors.New("plaintext must be 65536 bytes"))
+		}
+		recipient := &capture{Recipient: x25519}
+		var whole bytes.Buffer
+		w, err := age.Encrypt(&whole, recipient)
+		die(err)
+		_, err = w.Write(plain)
+		die(err)
+		die(w.Close())
+		// header || 16-byte payload nonce || one sealed final chunk
+		start := whole.Len() - len(plain) - chacha20poly1305.Overhead
+		key, err := hkdf.Key(sha256.New, recipient.key, whole.Bytes()[start-16:start], "payload", chacha20poly1305.KeySize)
+		die(err)
+		aead, err := chacha20poly1305.New(key)
+		die(err)
+		var first, last [chacha20poly1305.NonceSize]byte
+		last[10], last[11] = 1, 1
+		out := aead.Seal(bytes.Clone(whole.Bytes()[:start]), first[:], plain, nil)
+		out = aead.Seal(out, last[:], []byte(os.Args[4]), nil)
+		die(os.WriteFile(os.Args[5], out, 0o600))
 	case "encrypt-scrypt":
 		if len(os.Args) != 6 {
 			die(errors.New("usage: encrypt-scrypt PASSPHRASE LOGN PLAIN AGE_OUT"))

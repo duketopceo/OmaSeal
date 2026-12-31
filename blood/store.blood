@@ -121,7 +121,7 @@ fn check_runtime_dir(path: str) needs { std.sys.Fs, std.os.Libc } fails { Error 
         .None => false,
     }
     if !safe {
-        fail .Code { code: "unsafe_runtime_dir", msg: "runtime directory is a symlink, not a directory, owned by another user, or writable by others" }
+        fail .Code { code: "unsafe_runtime_dir", msg: "runtime directory ${path} is a symlink, not a directory, owned by another user, or writable by others" }
     }
 }
 
@@ -166,7 +166,7 @@ fn ensure_runtime_dir(path: str) needs { std.sys.Fs, std.os.Libc } fails { Error
             }
         }
     } catch {
-        _ => fail .Code { code: "io_error", msg: "cannot create runtime directory" },
+        _ => fail .Code { code: "io_error", msg: "cannot create runtime directory ${path}" },
     }
     check_runtime_dir(path)?
 }

@@ -53,7 +53,7 @@ What this does not cover:
 - tmpfs can be swapped out.
 - `RLIMIT_CORE` 0 is advisory for piped core handlers. A crash can still record the process environment, including `OMASEAL_PASSPHRASE`, in the journal even when no core is stored; `--passphrase-stdin` keeps the passphrase out of the environment.
 - `agent lock` waits without limit while another process holds `session.lock` (for example an unlock suspended with Ctrl-Z), and the old session stays readable meanwhile.
-- Another local user can create the `/dev/shm` directory first. Unlock and lock then fail and the directory is not used; `OMASEAL_PASSPHRASE` still works.
+- Another local user can create `/dev/shm/omaseal-blood-<uid>` first. `agent unlock` and `agent lock` then both fail, naming that path, and the directory is not used; `OMASEAL_PASSPHRASE` still works. That user or root has to remove it.
 - Core dumps are disabled (`RLIMIT_CORE` 0), but keys and passphrases are not wiped from memory and the process can still be inspected by a debugger running as the same user.
 
 Scrypt work factors up to 19 are supported (512 MiB of memory; OmaSeal and `age` write 18). A file asking for more is refused by name before any memory is allocated; open it with the Go tools.

@@ -95,6 +95,17 @@ expect_fail() {
   local label="$1"; shift
   if "$@" >/dev/null 2>&1; then echo "FAIL expected rejection: $label"; FAILS=$((FAILS+1)); else echo "ok reject: $label"; fi
 }
+# Both files authenticate chunk by chunk and differ only in the final chunk's
+# length. The first one is the control that the construction is sound.
+"$AGE_CLI" split-final "$BLOOD_PUB" "$AGE_TMP/plain.65536" x "$AGE_TMP/split.age"
+"$AGE_CLI" split-final "$BLOOD_PUB" "$AGE_TMP/plain.65536" '' "$AGE_TMP/emptyfinal.age"
+{ cat "$AGE_TMP/plain.65536"; printf x; } > "$AGE_TMP/split.want"
+"$AGE_CLI" decrypt-x25519 "$BLOOD_ID" "$AGE_TMP/split.age" "$AGE_TMP/out"
+cmp "$AGE_TMP/split.want" "$AGE_TMP/out"
+"$BLOOD_CLI" age-decrypt-x25519 "$AGE_TMP/blood.key" "$AGE_TMP/split.age" "$AGE_TMP/out"
+cmp "$AGE_TMP/split.want" "$AGE_TMP/out"
+expect_fail "empty final chunk after data (go)" "$AGE_CLI" decrypt-x25519 "$BLOOD_ID" "$AGE_TMP/emptyfinal.age" "$AGE_TMP/out"
+expect_fail "empty final chunk after data (blood)" "$BLOOD_CLI" age-decrypt-x25519 "$AGE_TMP/blood.key" "$AGE_TMP/emptyfinal.age" "$AGE_TMP/out"
 "$AGE_CLI" keygen > "$AGE_TMP/other.keys"
 OTHER_ID="$(sed -n 1p "$AGE_TMP/other.keys")"
 printf '%s\n' "$OTHER_ID" > "$AGE_TMP/other.idfile"

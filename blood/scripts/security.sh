@@ -144,9 +144,22 @@ refused "writable runtime dir: lock says so" unsafe_runtime_dir "$B" agent lock
 check "writable runtime dir: lock still removes the session" test -z "$(session_files)"
 chmod 700 "$RUN"
 
-# A directory owned by another user: in this namespace root's files are.
-run with_bind /etc/ssl "$RUN" "$B" agent unlock --passphrase-stdin <<<"$PASS"
-check "foreign-owned runtime dir refused" bash -c '[ "$1" -eq 1 ] && grep -q unsafe_runtime_dir <<<"$2"' _ "$RC" "$OUT"
+# A directory another user created first: in this namespace root's are. One we
+# can look into and one we cannot. Both commands fail and name the path.
+mkdir -p -m 700 "$RUN"
+for theirs in /etc/ssl /root; do
+  for cmd in "unlock --passphrase-stdin" lock; do
+    run with_bind "$theirs" "$RUN" "$B" agent $cmd <<<"$PASS"
+    check "$cmd refuses a directory like $theirs made by another user (rc=$RC: $OUT)" \
+      bash -c '[ "$1" -eq 1 ] && grep -q "unsafe_runtime_dir.*$3 " <<<"$2" && ! grep -q "^ok " <<<"$2"' _ "$RC" "$OUT" "$RUN"
+  done
+done
+rm -rf "$RUN"; ln -s "$T/nowhere" "$RUN"
+for cmd in "unlock --passphrase-stdin" lock; do
+  run "$B" agent $cmd <<<"$PASS"
+  check "$cmd names a dangling symlink in the way (rc=$RC: $OUT)" bash -c '[ "$1" -eq 1 ] && grep -q "$3" <<<"$2"' _ "$RC" "$OUT" "$RUN"
+done
+rm "$RUN"
 
 echo "== session location =="
 unlock

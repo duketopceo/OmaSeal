@@ -789,6 +789,8 @@ fn decrypt_payload(file_key: [u8; 16], data: [u8], start: u64) -> Vec<u8> fails 
             done = true
         } else {
             if rem < 16u64 { fail .Msg("age payload final chunk too short") }
+            // Only an entirely empty payload may end in an empty chunk (as Go).
+            if rem == 16u64 && ctr > 0u64 { fail .Msg("age payload final chunk is empty") }
             let chunk: [u8] = data[pos..data.len()]
             let opened: Vec<u8> = aead_open(stream_key, stream_nonce(ctr, true), zero_slice(), chunk)?
             plain.push_bytes(opened.view_of())
