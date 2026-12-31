@@ -226,7 +226,7 @@ func trustedHerdr(path string) string {
 	return resolved
 }
 
-// A successful send is neither confirmation of phone delivery nor consent.
+// A displayed notification is not consent.
 func notifyHerdr(ctx context.Context) error {
 	return sendHerdrNotice(ctx, herdrPath(), false)
 }
@@ -246,8 +246,12 @@ func sendHerdrNotice(ctx context.Context, path string, preview bool) error {
 		body = "Preview only. No access was requested."
 	}
 	cmd := desktopCommand(ctx, path, "notification", "show", "OmaSeal", "--body", body, "--sound", "request")
-	if err := cmd.Run(); err != nil || ctx.Err() != nil {
+	if dir := os.Getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
+		cmd.Env = append(cmd.Env, "XDG_CONFIG_HOME="+dir)
+	}
+	out, err := cmd.Output()
+	if err != nil || ctx.Err() != nil {
 		return errors.New("cannot deliver Herdr notification")
 	}
-	return nil
+	return herdrReceipt(out)
 }

@@ -192,18 +192,28 @@ func requestDesktop(p AgentPolicy, explicit bool) error {
 		}
 	}()
 	WriteLog("desktop: shared session requested")
-	delivered := false
+	var notice <-chan error
 	if promptRoute(p) == "herdr" {
-		nctx, stop := context.WithTimeout(ctx, 3*time.Second)
-		delivered = sendHerdr(nctx) == nil
-		stop()
-		if !delivered {
-			WriteLog("desktop: Herdr notice unavailable")
-		}
+		notices, stop := context.WithCancel(ctx)
+		doneNotice := make(chan error, 1)
+		notice = doneNotice
+		go func() {
+			defer close(doneNotice)
+			err := deliverHerdr(notices, sendHerdr, func() bool { return active() && !sessionReady() }, 10*time.Second)
+			if err != nil && notices.Err() == nil {
+				WriteLog("desktop: Herdr notification not shown")
+			}
+			doneNotice <- err
+		}()
+		defer func() { stop(); <-doneNotice }()
 	}
 	if e := askDesktop(ctx, p, false); e != nil {
-		if delivered && errors.Is(e, errNoGUIPrompter) {
-			<-ctx.Done()
+		if notice != nil && errors.Is(e, errNoGUIPrompter) {
+			if err := <-notice; err == nil {
+				<-ctx.Done()
+			} else if ctx.Err() == nil {
+				e = errors.Join(e, err)
+			}
 		}
 		if sessionReady() {
 			return nil

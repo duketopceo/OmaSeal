@@ -143,6 +143,8 @@ var cliSpecs = []cmdSpec{
 	{path: "status", hidden: true, short: "Show session and prompt settings", flags: []string{"json|machine-readable output"}, legacy: []string{"agent", "status"}},
 	{path: "settings", hidden: true, short: "Choose session duration and unlock prompts", legacy: []string{"settings"}},
 	{path: "requests", hidden: true, short: "Show a pending desktop unlock request", legacy: []string{"requests"}},
+	{path: "herdr", hidden: true, use: "[status|test|watch]", short: "Inspect Herdr routing, test a notice or watch pending requests", legacy: []string{"herdr"}},
+	{path: "agent herdr", use: "[status|test|watch]", short: "Inspect Herdr routing, test a notice or watch pending requests", legacy: []string{"herdr"}},
 	{path: "agent unlock", short: "Unlock an agent session (ask mode)",
 		flags:  []string{"passphrase-stdin|native backend: read the store passphrase from stdin", "terminal|use a private, interactive terminal instead of the desktop"},
 		legacy: []string{"agent", "unlock"}},
