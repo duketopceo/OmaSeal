@@ -118,7 +118,9 @@ jobs:
       - name: Go parity
         run: bash blood/scripts/parity.sh
       - name: Security checks
-        run: bash blood/scripts/security.sh
+        run: |
+          command -v strace || { sudo apt-get update && sudo apt-get install -y strace; }
+          bash blood/scripts/security.sh
 
   build-macos:
     # Mac client groundwork: the engine must keep compiling on macOS.

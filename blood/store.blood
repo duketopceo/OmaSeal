@@ -557,8 +557,8 @@ fn req_i64(n: std.json.DocNode, field: str, code: str) -> i64 fails { Error } {
 
 const MAX_VERSION: u64 = 2_147_483_647u64
 
-// 9999-12-31T23:59:59Z. Larger or negative values trap the time formatter.
-const MAX_TIMESTAMP: i64 = 253_402_300_799i64
+// The formatter counts signed 64-bit nanoseconds; this is the last whole second.
+const MAX_TIMESTAMP: i64 = 9_223_372_036i64
 
 fn req_time(n: std.json.DocNode, field: str, code: str) -> i64 fails { Error } {
     let t: i64 = match n.get(field) {
@@ -699,7 +699,7 @@ fn parse_format1(root: std.json.DocNode, code: str) -> Store fails { Error } {
                     ct: req_str(n, "ct", code.clone())?,
                     created: req_time(n, "created", code.clone())?,
                     updated: req_time(n, "updated", code.clone())?,
-                    external: false,
+                    external: opt_bool(n, "external", code.clone())?,
                     versions: versions,
                     tomb: false,
                     last_v: 0u64,
@@ -818,7 +818,12 @@ fn unwrap_identity_with(pass: str) -> omaseal.age.Identity needs { std.sys.Fs, s
         fail .Code { code: "store_uninitialized", msg: "native store is not initialized" }
     }
     let blob: Vec<u8> = read_file(age_path)?
-    let plain: Vec<u8> = omaseal.age.decrypt_scrypt(pass, blob.view_of()) catch { _ => fail .Code { code: "unlock_denied", msg: "wrong passphrase" } }
+    let plain: Vec<u8> = omaseal.age.decrypt_scrypt(pass, blob.view_of()) catch {
+        e => {
+            let why: str = omaseal.age.failure_text(e, "wrong passphrase")
+            fail .Code { code: "unlock_denied", msg: why }
+        },
+    }
     let secret_s: str = try {
         std.text.from_utf8_slice(plain.view_of())?
     } catch {
@@ -836,16 +841,11 @@ fn current_uid() -> u32 fails { Error } {
     }
 }
 
-// One location per user, taken from the user id and never from the
-// environment, so that `agent lock` reaches the session from any shell.
-pub fn runtime_dir() -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
-    let uid: u32 = current_uid()?
-    let run_user: str = "/run/user/${uid}"
-    if own_dir(run_user.clone()) {
-        "${run_user}/omaseal-blood"
-    } else {
-        "/dev/shm/omaseal-blood-${uid}"
-    }
+// One fixed location per user, taken from the user id and never from the
+// environment or from what happens to exist. Every unlock and lock therefore
+// takes the same lock file, which is what lets `agent lock` wait for them.
+pub fn runtime_dir() -> str fails { Error } {
+    "/dev/shm/omaseal-blood-${current_uid()?}"
 }
 
 // Every place this or an earlier build may have left a session.
@@ -873,11 +873,11 @@ fn session_dirs() -> Vec<str> needs { std.sys.Env } fails { Error } {
     dirs
 }
 
-fn session_json_path() -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+fn session_json_path() -> str fails { Error } {
     "${runtime_dir()?}/native-session.json"
 }
 
-fn session_start_path() -> str needs { std.sys.Fs, std.os.Libc } fails { Error } {
+fn session_start_path() -> str fails { Error } {
     "${runtime_dir()?}/session-start"
 }
 
@@ -911,13 +911,29 @@ fn is_session_file(name: str) -> bool {
     false
 }
 
+// .None only when nothing is there. A path that cannot be examined is an error:
+// reading it as absent would let `lock` report success over a session.
+fn stat_if_present(path: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { Error } {
+    try {
+        .Some(std.os.lstat(path.clone())?)
+    } catch {
+        e => if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR {
+            .None
+        } else {
+            fail .Code { code: "io_error", msg: "cannot examine ${path}" }
+        },
+    }
+}
+
 // Symlinks and other users' directories are left alone: this build never
 // reads a session from them.
 fn clear_session_dir(dir: str) needs { std.sys.Fs, std.os.Libc } fails { Error } {
     // lstat, not open: a directory of ours that cannot be opened must be
     // reported below, not mistaken for someone else's.
-    let st: std.sys.CStat = std.sys.CStat { words: [0i64; 18] }
-    if std.os.lstat_code(dir.clone(), mut st) != 0i32 { return () }
+    let st: std.sys.CStat = match stat_if_present(dir.clone())? {
+        .Some(v) => v,
+        .None => return (),
+    }
     if (std.sys.stat_mode(st).to_u32() & 0o170000u32) != 0o040000u32 { return () }
     if std.sys.stat_uid(st) != current_uid()? { return () }
     let entries: Vec<std.sys.DirEntry> = try {
@@ -1072,10 +1088,8 @@ pub fn unlock_session(pass: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys
 }
 
 pub fn lock_session() needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Error } {
-    let uid: u32 = current_uid()?
-    // With neither memory-backed base, no session can exist there to lock.
-    let has_base: bool = own_dir("/run/user/${uid}") || dir_stat("/dev/shm").is_some()
-    if !has_base {
+    // Without /dev/shm no session can exist there to lock.
+    if stat_if_present("/dev/shm")?.is_none() {
         clear_session_files()?
         return ()
     }

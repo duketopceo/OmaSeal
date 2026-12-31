@@ -192,6 +192,8 @@ import json,sys
 s=json.load(open(sys.argv[1]))
 open(sys.argv[2],'w').write(json.dumps(s,separators=(',',':')))
 legacy={'format':1,'items':{it['key']:{'ct':it['ct'],'created':it['created'],'updated':it['updated']} for it in s['items']}}
+# A migrated record: provenance has to survive the upgrade.
+legacy['items']['cross/account2']['external']=True
 open(sys.argv[1],'w').write(json.dumps(legacy,separators=(',',':')))
 PY
 [ "$("$BLOOD_CLI" get cross account2)" = "go-v1-account2" ]
@@ -199,6 +201,9 @@ printf 'legacy-upgraded' | "$BLOOD_CLI" set cross account3
 python3 - "$STORE_JSON" <<'PY'
 import json,sys
 s=json.load(open(sys.argv[1])); assert s['format']==2 and isinstance(s['items'],list)
+ext={it['key']:it.get('external',False) for it in s['items']}
+assert ext['cross/account2'] is True, 'external:true lost in the format 1 upgrade'
+assert ext['cross/account1'] is False and ext['cross/account3'] is False
 PY
 [ "$("$BLOOD_CLI" get cross account3)" = "legacy-upgraded" ]
 python3 - "$STORE_JSON" <<'PY'
@@ -232,7 +237,7 @@ echo "== blood agent session =="
 if [ "$(uname -s)" != Linux ]; then
   echo "SKIP: agent sessions need Linux tmpfs"
 else
-BLOOD_RUN="/run/user/$(id -u)/omaseal-blood"
+BLOOD_RUN="/dev/shm/omaseal-blood-$(id -u)"
 cp -R "$XDG_RUNTIME_DIR/omaseal" "$TMP/go-runtime-before"
 env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent lock >/dev/null
 [ "$(env -u OMASEAL_PASSPHRASE "$BLOOD_CLI" agent status --json)" = '{"session_active":false}' ]

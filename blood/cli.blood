@@ -129,25 +129,6 @@ fn read_path_text(path: str) -> str needs { std.sys.Fs } fails { omaseal.store.E
     s
 }
 
-fn write_path(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { omaseal.store.Error } {
-    try {
-        std.sys.Fs.write(path, bytes)?
-    } catch {
-        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot write output file" },
-    }
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-    } catch {
-        _ => fail omaseal.store.Error.Code { code: "io_error", msg: "cannot open output file" },
-    }
-    defer std.sys.Fs.close_quiet(fd)
-    try {
-        std.sys.set_file_mode(fd, 0o600u32)?
-    } catch {
-        _ => {},
-    }
-}
-
 fn parse_version_num(s: str) -> u64 fails { omaseal.store.Error } {
     let n: u64 = try {
         std.num.parse_u64(s)?
@@ -420,8 +401,8 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs,
         let id: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail err("key generation failed") }
         let secret_s: str = omaseal.age.identity_string(id.secret) catch { _ => fail err("identity encoding failed") }
         let pub_s: str = omaseal.age.recipient_string(id.public) catch { _ => fail err("recipient encoding failed") }
-        write_path(rest[0], std.bytes.of_str("${secret_s}\n"))?
-        write_path(rest[1], std.bytes.of_str("${pub_s}\n"))?
+        write_output(rest[0], std.bytes.of_str("${secret_s}\n"))?
+        write_output(rest[1], std.bytes.of_str("${pub_s}\n"))?
         return 0u8
     }
     if cmd == "age-encrypt-x25519" {
@@ -456,7 +437,7 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs,
             fail err("age-encrypt-scrypt <log_n> <plain_in> <age_out>")
         }
         let log_u64: u64 = parse_version_num(rest[0])?
-        if log_u64 > 22u64 { fail err("log_n too large") }
+        if log_u64 > 19u64 { fail err("log_n too large: the supported maximum is 19") }
         let pass: str = required_pass()?
         let plain: Vec<u8> = read_path(rest[1])?
         let ct: Vec<u8> = omaseal.age.encrypt_scrypt_with_work(pass, plain.view_of(), log_u64.to_u8()) catch { _ => fail err("encryption failed") }
@@ -469,7 +450,12 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs,
         }
         let pass: str = required_pass()?
         let ct: Vec<u8> = read_path(rest[0])?
-        let plain: Vec<u8> = omaseal.age.decrypt_scrypt(pass, ct.view_of()) catch { _ => fail err("decryption failed") }
+        let plain: Vec<u8> = omaseal.age.decrypt_scrypt(pass, ct.view_of()) catch {
+            e => {
+                let why: str = omaseal.age.failure_text(e, "decryption failed")
+                fail err(why)
+            },
+        }
         write_output(rest[1], plain)?
         return 0u8
     }

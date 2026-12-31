@@ -34,7 +34,8 @@ S1='made-up-secret-MARKONE'
 S2='made-up-secret-MARKTWO'
 N="$XDG_STATE_HOME/omaseal/native"
 ME="$(id -u)"
-RUN="/run/user/$ME/omaseal-blood"
+RUN="/dev/shm/omaseal-blood-$ME"
+RUN_USER="/run/user/$ME/omaseal-blood"
 GORUN="$XDG_RUNTIME_DIR/omaseal"
 
 PASSED=0
@@ -157,7 +158,7 @@ returns "a session is found from any environment" "$S1" "$B" get svc a
 refused "lock after unlock from another environment" passphrase_required env -u XDG_RUNTIME_DIR TMPDIR="$T/othertmp" "$B" get svc a
 
 old_dirs=("$XDG_RUNTIME_DIR/omaseal-blood" "$TMPDIR/omaseal-blood-$ME" "$TMPDIR/omaseal-blood"
-  "$HOME/.run/omaseal-blood" "/tmp/omaseal-blood-$ME" "/dev/shm/omaseal-blood-$ME" "$RUN")
+  "$HOME/.run/omaseal-blood" "/tmp/omaseal-blood-$ME" "$RUN_USER" "$RUN")
 for d in "${old_dirs[@]}"; do
   mkdir -p -m 700 "$d"
   : > "$d/native-session.json"; : > "$d/native-session.age"; : > "$d/session-start"
@@ -187,6 +188,13 @@ for bad in 500 000; do
   chmod 700 "$locked_dir"; rm -rf "$locked_dir" "$later"
 done
 
+# A path that cannot be examined is not the same as one that is not there.
+mkdir -p "$T/blocked/tmp/omaseal-blood"; : > "$T/blocked/tmp/omaseal-blood/session-start"
+chmod 000 "$T/blocked"
+refused "lock reports a location it cannot examine" io_error env "TMPDIR=$T/blocked/tmp" "$B" agent lock
+chmod 700 "$T/blocked"; rm -rf "$T/blocked"
+returns "a location that is not there is not an error" "" env "TMPDIR=$T/absent" "$B" agent lock
+
 echo "== harness isolation =="
 # This /tmp is already the throwaway one, so the decoy is too. A harness started
 # from here with TMPDIR elsewhere must not be able to see it.
@@ -202,12 +210,12 @@ echo "== memory-backed storage and clock =="
 unlock; mkdir "$T/saved"; cp -p "$RUN/native-session.json" "$RUN/session-start" "$T/saved/"
 "$B" agent lock >/dev/null
 DISK="$(mktemp -d "$ROOT/blood/.disk-check.XXXXXX")"
-run with_bind "$DISK" "/run/user/$ME" "$B" agent unlock --passphrase-stdin <<<"$PASS"
+run with_bind "$DISK" /dev/shm "$B" agent unlock --passphrase-stdin <<<"$PASS"
 check "no session is created on disk (rc=$RC)" bash -c '[ "$1" -eq 1 ] && grep -q runtime_dir_not_memory <<<"$2"' _ "$RC" "$OUT"
-check "no session file on disk" test ! -e "$DISK/omaseal-blood/native-session.json"
-mkdir -p -m 700 "$DISK/omaseal-blood"
-cp -p "$T/saved/native-session.json" "$T/saved/session-start" "$DISK/omaseal-blood/"
-refused "a session found on disk is not used" passphrase_required with_bind "$DISK" "/run/user/$ME" "$B" get svc a
+check "no session file on disk" test ! -e "$DISK/omaseal-blood-$ME/native-session.json"
+mkdir -p -m 700 "$DISK/omaseal-blood-$ME"
+cp -p "$T/saved/native-session.json" "$T/saved/session-start" "$DISK/omaseal-blood-$ME/"
+refused "a session found on disk is not used" passphrase_required with_bind "$DISK" /dev/shm "$B" get svc a
 rm -rf "$DISK" "$T/saved"
 
 # Rewritten without a newline, as the CLI writes it.
@@ -229,6 +237,48 @@ sleep 0.15
 "$B" agent lock >/dev/null || fail "lock during unlock"
 wait "$unlocking"
 refused "lock cancels an unlock already running" passphrase_required "$B" get svc a
+
+# /run/user/<uid> appearing while an unlock runs must not give lock a different
+# lock file from the one the unlock holds.
+rm -rf "/run/user/$ME"
+"$B" agent unlock --passphrase-stdin <<<"$PASS" >/dev/null 2>&1 &
+unlocking=$!
+sleep 0.15
+mkdir -m 700 "/run/user/$ME"
+"$B" agent lock >/dev/null || fail "lock while /run/user appears"
+wait "$unlocking" || fail "unlock while /run/user appears"
+refused "lock cancels an unlock when /run/user appears meanwhile" passphrase_required "$B" get svc a
+check "and leaves no session in either place" test -z "$(find "$RUN" "$RUN_USER" -type f ! -name session.lock 2>/dev/null)"
+
+echo "== private key files =="
+# The rename is held open so the file can be looked at as soon as it exists.
+: > "$T/replaced.key"; chmod 644 "$T/replaced.key"
+timeout 60 strace -f -qq -o "$T/strace" -e trace=rename,renameat,renameat2 \
+  -e inject=rename,renameat,renameat2:delay_exit=1000000 \
+  "$B" age-keygen "$T/replaced.key" "$T/replaced.pub" >/dev/null 2>&1 &
+writing=$!
+seen=""
+while kill -0 "$writing" 2>/dev/null; do
+  if [ -s "$T/replaced.key" ]; then seen="$seen$(mode "$T/replaced.key") "; fi
+  sleep 0.05
+done
+check "age-keygen under strace succeeds" wait "$writing"
+check "the new key was looked at while being written" test -n "$seen"
+check "a replaced key file is never readable by others" bash -c '! tr " " "\n" <<<"$1" | grep -qv "^\(600\)\?$"' _ "$seen"
+rm -f "$T/replaced.key" "$T/replaced.pub" "$T/strace"
+
+echo "== scrypt work factor =="
+printf 'work-factor' > "$T/wf.plain"
+OMASEAL_PASSPHRASE="$PASS" "$B" age-encrypt-scrypt 19 "$T/wf.plain" "$T/wf.19" >/dev/null || fail "encrypt at 19"
+run env "OMASEAL_PASSPHRASE=$PASS" "$B" age-decrypt-scrypt "$T/wf.19" "$T/wf.out"
+check "the highest supported work factor round-trips" cmp -s "$T/wf.plain" "$T/wf.out"
+OMASEAL_PASSPHRASE="$PASS" "$B" age-encrypt-scrypt 10 "$T/wf.plain" "$T/wf.10" >/dev/null || fail "encrypt at 10"
+for n in 20 22 40; do
+  LC_ALL=C sed "2s/ 10\$/ $n/" "$T/wf.10" > "$T/wf.high"
+  refused "work factor $n is refused by name" 'supported maximum of 19' env "OMASEAL_PASSPHRASE=$PASS" "$B" age-decrypt-scrypt "$T/wf.high" "$T/wf.out"
+done
+refused "encrypting above the maximum says so" 'maximum is 19' env "OMASEAL_PASSPHRASE=$PASS" "$B" age-encrypt-scrypt 20 "$T/wf.plain" "$T/wf.20"
+rm -f "$T"/wf.*
 
 echo "== core dumps =="
 if ulimit -c unlimited 2>/dev/null; then
@@ -296,6 +346,9 @@ reset; sed 's/"ct":"\(....\)/"ct":"AAAA/g' "$T/pristine/store.json" > "$N/store.
 refused "altered ciphertext" 'decrypt_failed\|age' "$B" get svc a
 
 echo "== wrong and missing keys =="
+reset; "$B" agent lock >/dev/null
+LC_ALL=C sed '2s/ 18$/ 22/' "$T/pristine/identity.age" > "$N/identity.age"
+refused "an identity above the work factor limit is not called a wrong passphrase" 'supported maximum of 19' env "OMASEAL_PASSPHRASE=$PASS" "$B" get svc a
 reset; "$B" agent lock >/dev/null
 head -c 60 "$T/pristine/identity.age" > "$N/identity.age"
 run "$B" agent unlock --passphrase-stdin <<<"$PASS"

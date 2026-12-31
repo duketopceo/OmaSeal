@@ -14,7 +14,7 @@ This branch is a bounded Blood rewrite of OmaSeal's cryptographic and native-sto
 ### age v1 core (`age.blood`)
 - Bech32 identity and recipient encoding (`AGE-SECRET-KEY-1...`, `age1...`).
 - X25519 and scrypt recipient stanzas, header construction and authentication, exact MAC verification, STREAM payload encryption/decryption with 64 KiB chunks, and standard base64 framing.
-- Public APIs for key generation, parsing/formatting, encrypt/decrypt, and work-factor selection.
+- Public APIs for key generation, parsing/formatting, encrypt/decrypt, and work-factor selection. Scrypt work factors 1 to 19; higher ones are refused, although Go `age` accepts up to 22.
 - Uses Blood's `std.crypto` primitives. Both this implementation and `std.crypto` are unaudited; do not treat this as production cryptography.
 
 ### Native store (`store.blood`)
@@ -29,11 +29,11 @@ This branch is a bounded Blood rewrite of OmaSeal's cryptographic and native-sto
 ### Agent session (`store.blood`, `cli.blood`)
 - Explicit `agent unlock` verifies the passphrase before writing a session. `get` and `get --version` with `OMASEAL_PASSPHRASE` decrypt in memory and never mint a session.
 - Fixed 900-second TTL. Expired sessions are ignored and cleaned up; corrupt sessions are ignored and left untouched until lock or a successful explicit unlock.
-- Linux only. The session directory is `/run/user/<uid>/omaseal-blood`, else `/dev/shm/omaseal-blood-<uid>`, never taken from the environment; it must be on tmpfs or ramfs, owned by the user and not writable by others.
+- Linux only. The session directory is always `/dev/shm/omaseal-blood-<uid>`, never taken from the environment; it must be on tmpfs or ramfs, owned by the user and not writable by others.
 - Files are `0600`. `native-session.json` is one atomically replaced file containing the ephemeral age key, expiry, and base64 age ciphertext. `session-start` records the unlock time; a clock earlier than it, or a claimed life over 900 seconds, is refused.
 - Session runtime is deliberately separate from Go OmaSeal's `omaseal` runtime directory. Blood does not read or write Go agent policy or Go agent session files.
 - `agent lock` waits for an unlock already running, deletes session and temporary session files here and in earlier builds' locations, and reports an error if removal fails. Concurrent unlocks converge on one complete session file.
-- The session JSON contains the ephemeral key needed to decrypt the identity. It protects against offline storage reads, not against another process running as the same user. This is the same local threat model as Go's native session pair; it is not a keychain or presence boundary. There is no relock on screen lock or suspend, an expired file stays until a read or `lock`, and a process with a different view of `/run/user` or `/dev/shm` cannot lock sessions it cannot see.
+- The session JSON contains the ephemeral key needed to decrypt the identity. It protects against offline storage reads, not against another process running as the same user. This is the same local threat model as Go's native session pair; it is not a keychain or presence boundary. There is no relock on screen lock or suspend, an expired file stays until a read or `lock`, and a process with a different view of `/dev/shm` cannot lock sessions it cannot see.
 - No keychain, biometric gate, TTY prompt, Go-compatible agent policy mode, separate agent grant file, keep-alive renewal, or sliding expiry.
 
 ### CLI (`cli.blood`, built as `blood/cli`)
@@ -42,7 +42,7 @@ This branch is a bounded Blood rewrite of OmaSeal's cryptographic and native-sto
 - `recipients local`, `recipients list [--json]`; `recipients add`/`rm` fail with an explanation.
 - `agent unlock [--passphrase-stdin]`, `agent lock`, `agent status [--json]`.
 - Hidden differential test commands: `age-keygen`, `age-encrypt-x25519`, `age-decrypt-x25519`, `age-encrypt-scrypt`, `age-decrypt-scrypt`.
-- Errors use `error [code]: message` and exit status 1; usage errors exit 2.
+- Errors use `error [code]: message` and exit status 1, including unknown commands and wrong arguments; only running with no command prints usage and exits 2.
 
 ### Reference parity tool (`parity/`)
 - Go tool using `filippo.io/age` v1.3.2 for differential checks against the Blood implementation.
@@ -185,4 +185,4 @@ Interpretation and limits:
 4. Implement or explicitly decide against the cut feature list, especially transport sync, TTY/keychain unlock, health sweeps, and Hermes packaging.
 5. Validate on Windows if cross-platform release is intended.
 6. Secrets over 16 MiB are rejected, unlike Go. Secrets that are not valid UTF-8 are rejected, while Go stores them altered.
-7. Passphrases and keys are not wiped from memory. Core dumps are disabled with `RLIMIT_CORE`, but the process is not marked non-dumpable.
+7. Passphrases and keys are not wiped from memory. The CLI sets `RLIMIT_CORE` to 0, but the process is not marked non-dumpable, and a piped core handler can still record the environment in a crash report (see `README.md`).

@@ -8,7 +8,10 @@ pub enum Error {
 
 const AGE_INTRO: str = "age-encryption.org/v1\n"
 const BE_VERIFY_ERROR: str = "age format error"
-const MAX_SCRYPT_LOG_N: u8 = 22u8
+// scrypt needs 128 * 8 * 2^log_n bytes: 512 MiB at 19, within the 1 GiB budget
+// below. A file asking for more is refused before anything is allocated.
+const MAX_SCRYPT_LOG_N: u8 = 19u8
+const WORK_FACTOR_TOO_HIGH: str = "scrypt work factor is above the supported maximum of 19"
 const DEFAULT_SCRYPT_LOG_N: u8 = 18u8
 
 @derive(Copy)
@@ -20,6 +23,14 @@ pub struct Identity {
 @derive(Copy)
 pub struct Recipient {
     public: [u8; 32],
+}
+
+// The text to show for a failed decryption: the work-factor limit is named, so
+// that it is not mistaken for a wrong passphrase. Everything else stays vague.
+pub fn failure_text(e: Error, fallback: str) -> str {
+    match e {
+        .Msg(m) => if m == WORK_FACTOR_TOO_HIGH { m.clone() } else { fallback.clone() },
+    }
 }
 
 pub fn err(s: str) -> Error {
@@ -443,9 +454,8 @@ fn x25519_unwrap(identity_secret: [u8; 32], identity_public: [u8; 32], arg: str,
 // --- age scrypt stanza ---
 
 fn scrypt_derive(passphrase: [u8], salt16: [u8; 16], log_n: u8) -> [u8; 32] fails { Error } {
-    if log_n == 0u8 || log_n > MAX_SCRYPT_LOG_N {
-        fail .Msg("invalid scrypt work factor")
-    }
+    if log_n == 0u8 { fail .Msg("invalid scrypt work factor") }
+    if log_n > MAX_SCRYPT_LOG_N { fail .Msg(WORK_FACTOR_TOO_HIGH.clone()) }
     let full_salt: Vec<u8> = Vec.with_capacity(33u64)
     let prefix: Vec<u8> = bytes_of("age-encryption.org/v1/scrypt")
     full_salt.push_bytes(prefix.view_of())
@@ -480,9 +490,8 @@ fn scrypt_unwrap(passphrase: str, salt_arg: str, log_n_arg: str, body: [u8]) -> 
     } catch {
         _ => fail .Msg("invalid scrypt work factor"),
     }
-    if log_n_u64 == 0u64 || log_n_u64 > MAX_SCRYPT_LOG_N.to_u64() {
-        fail .Msg("invalid scrypt work factor")
-    }
+    if log_n_u64 == 0u64 { fail .Msg("invalid scrypt work factor") }
+    if log_n_u64 > MAX_SCRYPT_LOG_N.to_u64() { fail .Msg(WORK_FACTOR_TOO_HIGH.clone()) }
     let salt_bytes: Vec<u8> = base64_raw_decode(bytes_of(salt_arg).view_of())?
     let salt16: [u8; 16] = fixed16(salt_bytes)?
     let key: [u8; 32] = scrypt_derive(bytes_of(passphrase).view_of(), salt16, log_n_u64.to_u8())?

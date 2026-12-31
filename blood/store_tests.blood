@@ -26,5 +26,6 @@ test "parse_store refuses duplicate keys" {
 
 test "parse_store refuses timestamps the formatter cannot render" {
     assert refused("{\"format\":2,\"items\":[{\"key\":\"a/b\",\"ct\":\"x\",\"created\":-1,\"updated\":1}]}")
-    assert refused("{\"format\":2,\"items\":[{\"key\":\"a/b\",\"ct\":\"x\",\"created\":1,\"updated\":253402300800}]}")
+    assert !refused("{\"format\":2,\"items\":[{\"key\":\"a/b\",\"ct\":\"x\",\"created\":1,\"updated\":9223372036}]}")
+    assert refused("{\"format\":2,\"items\":[{\"key\":\"a/b\",\"ct\":\"x\",\"created\":1,\"updated\":9223372037}]}")
 }

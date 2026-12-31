@@ -39,7 +39,7 @@ Only an explicit unlock mints a session:
 ./cli agent lock
 ```
 
-Sessions last 900 seconds and need Linux. The session directory is `/run/user/<uid>/omaseal-blood`, or `/dev/shm/omaseal-blood-<uid>` where `/run/user/<uid>` does not exist. It comes from the user id, not from `XDG_RUNTIME_DIR` or `TMPDIR`, so `agent lock` reaches the session from any shell, cron job or sandbox that sees the same filesystem. It is separate from Go OmaSeal's runtime directory. No session is created or read outside tmpfs or ramfs, so there are no agent sessions on macOS.
+Sessions last 900 seconds and need Linux. The session directory is always `/dev/shm/omaseal-blood-<uid>`. It comes from the user id, not from `XDG_RUNTIME_DIR`, `TMPDIR` or whether `/run/user/<uid>` exists, so every unlock and lock share one lock file and `agent lock` reaches the session from any shell, cron job or sandbox that sees the same filesystem. It is separate from Go OmaSeal's runtime directory. No session is created or read outside tmpfs or ramfs, so there are no agent sessions on macOS.
 
 `native-session.json` is a `0600` file containing the ephemeral age key, expiry, and base64 ciphertext; `session-start` records the unlock time. A session is refused if the clock is earlier than that start, or if it claims more than 900 seconds of life. A runtime directory that is a symlink, is owned by another user, or is writable by group or others is refused. `agent lock` waits for an unlock already running, removes session and temporary session files here and in the locations earlier builds used, and fails if removal fails.
 
@@ -48,12 +48,14 @@ What this does not cover:
 - There is no relock on screen lock, suspend or logout.
 - An expired session file stays until a `get`, `agent status` or `agent lock` removes it. It still yields the long-term identity to anyone who can read it.
 - Setting the clock back to a time between unlock and expiry revives a session file that is still there.
-- A process whose view of `/run/user` or `/dev/shm` differs (a container or private mount) cannot lock sessions it cannot see.
+- A process whose view of `/dev/shm` differs (a container or private mount) cannot lock sessions it cannot see.
 - tmpfs can be swapped out.
 - `RLIMIT_CORE` 0 is advisory for piped core handlers. A crash can still record the process environment, including `OMASEAL_PASSPHRASE`, in the journal even when no core is stored; `--passphrase-stdin` keeps the passphrase out of the environment.
 - `agent lock` waits without limit while another process holds `session.lock` (for example an unlock suspended with Ctrl-Z), and the old session stays readable meanwhile.
-- Where `/run/user/<uid>` does not exist, another user can create the `/dev/shm` directory first. Unlock then fails; the directory is not used.
+- Another local user can create the `/dev/shm` directory first. Unlock and lock then fail and the directory is not used; `OMASEAL_PASSPHRASE` still works.
 - Core dumps are disabled (`RLIMIT_CORE` 0), but keys and passphrases are not wiped from memory and the process can still be inspected by a debugger running as the same user.
+
+Scrypt work factors up to 19 are supported (512 MiB of memory; OmaSeal and `age` write 18). A file asking for more is refused by name before any memory is allocated; open it with the Go tools.
 
 ## Recipients
 
