@@ -463,9 +463,13 @@ push_one() {
     return 0
   fi
 
-  local remote_dir tmp_name REMOTE_TMP q_tmp q_dest q_dir remote_hash
+  local remote_dir rand tmp_name REMOTE_TMP q_tmp q_dest q_dir remote_hash
   remote_dir="$(dirname -- "$remote_path")"
-  tmp_name="store.json.omaseal-sync.$$.tmp"
+  # Never reuse a name: an install left over from a lost connection must not
+  # find a later copy, still being written, under the name it was given.
+  rand="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" || rand=""
+  [[ "$rand" =~ ^[0-9a-f]{32}$ ]] || die "cannot make a random temporary file name"
+  tmp_name="store.json.omaseal-sync.$rand.tmp"
   REMOTE_TMP="$remote_dir/$tmp_name"
   q_tmp="$(quote_remote "$REMOTE_TMP")"
   q_dest="$(quote_remote "$remote_path")"
@@ -543,6 +547,8 @@ fi
 if ! ${state_env}omaseal recipients list --json 9>&- 2>/dev/null | grep -q '\"replica\":true'; then exit 9; fi
 # A newer push removes the file, and then there is nothing left to do here.
 [ -f $q_tmp ] || exit 1
+# Still the bytes that were checked.
+case \"\$(if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi < $q_tmp)\" in $local_hash*) ;; *) exit 1 ;; esac
 kept=
 if [ -f $q_dest ]; then
   if cmp -s $q_tmp $q_dest; then rm -f $q_tmp; chmod 600 $q_dest; exit; fi

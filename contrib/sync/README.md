@@ -113,6 +113,10 @@ receiving pushes.
 - A push that loses the connection can leave its temporary file
   (`store.json.omaseal-sync.*.tmp`, 0600) beside the store. The next push that
   reaches the replica's lock removes it.
+- If a replica's install is killed between putting the new store in place and
+  saving the old one, the old one is left as `store.json.prev.new`, and
+  `store.json.prev` is a generation older. Copy it elsewhere if you need it: the
+  next changed push overwrites it.
 - The store it had is kept beside it as `store.json.prev` (0600). Only one
   generation is kept, and it changes only when a push changes the store. It is
   also the way back from an older, non-empty primary store (a restored backup,

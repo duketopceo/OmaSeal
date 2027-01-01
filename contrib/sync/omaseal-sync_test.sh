@@ -107,7 +107,7 @@ if [ -n "${DROP_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
 fi
 # The connection drops mid-install, before the temporary file is moved, and the
 # remote command keeps running until "release" appears.
-if [ -n "${DROP_MID_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
+if [ -n "${DROP_MID_INSTALL:-}" ] && [ ! -f "$DROP_MID_INSTALL/paused" ] && [[ "$*" == *"recipients list"* ]]; then
   {
     (
       mv() {
@@ -128,6 +128,12 @@ fi
 # The connection is lost before the install starts.
 if [ -n "${DROP_BEFORE_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
   exit 255
+fi
+# The temporary file is cut short before the install reads it.
+if [ -n "${CUT_TMP:-}" ] && [[ "$*" == *"recipients list"* ]]; then
+  for f in "$(dirname -- "$OMASEAL_REPLICA_PATH")"/store.json.omaseal-sync.*.tmp; do
+    head -c 100 "$f" > "$f.cut" && cat "$f.cut" > "$f" && rm -f "$f.cut"
+  done
 fi
 # A rename that fails: of the new store into place, or of the saved copy.
 if [ -n "${FAIL_MV:-}" ]; then
@@ -198,6 +204,14 @@ src=$1
 dest=$2
 # strip host:
 dest="${dest#*:}"
+# This copy is half written when the abandoned install goes on, and then its
+# connection is lost too.
+if [ -n "${HALF_SCP:-}" ] && [ -f "$HALF_SCP/paused" ]; then
+  head -c 100 "$src" > "$dest"
+  touch "$HALF_SCP/release"
+  for _ in $(seq 200); do [ -f "$HALF_SCP/done" ] && break; sleep 0.05; done
+  exit 255
+fi
 cp -- "$src" "$dest"
 SH
 # The replica-mode check the sync script runs on the remote.
@@ -701,6 +715,45 @@ assert_eq "lost connection: the install succeeds" "$(cat "$tmpdir/mid/done")" "0
 assert_eq "lost connection: new store installed" "$(hash_of "$DST/store.json")" "$(hash_of "$SRC/store.json")"
 assert_eq "lost connection: replaced store kept" "$(hash_of "$DST/store.json.prev")" "$keep_hash"
 assert "lost connection: no temp file" no_temp_leftover "$DST"
+
+# One replica listed under two names, and the first connection is lost: the
+# abandoned install must not pick up the second copy.
+make_store "$SRC/store.json" 3 3
+make_store "$DST/store.json" 3 1
+mkdir -p "$tmpdir/twice"
+export DROP_MID_INSTALL="$tmpdir/twice" HALF_SCP="$tmpdir/twice"
+export OMASEAL_REPLICA_HOSTS="replica-name-1,replica-name-2"
+run_sync
+unset DROP_MID_INSTALL HALF_SCP OMASEAL_REPLICA_HOSTS
+assert_eq "two names: run exits 1" "$run_rc" "1"
+assert_eq "two names: abandoned install finished" "$(cat "$tmpdir/twice/done")" "0"
+assert_eq "two names: the store is whole" "$(hash_of "$DST/store.json")" "$(hash_of "$SRC/store.json")"
+rm -f "$DST"/store.json.omaseal-sync.*.tmp
+
+# A temporary file that changed after it was checked is not installed.
+make_store "$SRC/store.json" 2 3
+make_store "$DST/store.json" 2 1
+keep_hash="$(hash_of "$DST/store.json")"
+prev_hash="$(hash_of "$DST/store.json.prev")"
+export CUT_TMP=1
+run_sync
+unset CUT_TMP
+assert_eq "changed temp file: exits 1" "$run_rc" "1"
+assert_eq "changed temp file: store kept" "$(hash_of "$DST/store.json")" "$keep_hash"
+assert_eq "changed temp file: previous copy kept" "$(hash_of "$DST/store.json.prev")" "$prev_hash"
+
+# No random name, no copy.
+mkdir -p "$tmpdir/norand"
+printf '#!/bin/sh\nexit 1\n' > "$tmpdir/norand/od"
+chmod +x "$tmpdir/norand/od"
+old_path="$PATH"
+export PATH="$tmpdir/norand:$PATH"
+run_sync
+export PATH="$old_path"
+assert_eq "no random value: exits 1" "$run_rc" "1"
+assert "no random value: says so" output_has "$run_out" "random temporary file name"
+assert "no random value: nothing copied" no_temp_leftover "$DST"
+assert_eq "no random value: store kept" "$(hash_of "$DST/store.json")" "$keep_hash"
 
 # Left-over temporary files are private and the next push removes them, but
 # not one newer than its own.
