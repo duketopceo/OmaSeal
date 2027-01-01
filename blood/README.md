@@ -22,8 +22,14 @@ cd blood
 "$HOME/.blood/bin/blood" build
 ./scripts/parity.sh
 ./scripts/security.sh   # Linux only
-RUNS=8 WARMUP=2 ./scripts/bench.sh
+RUNS=8 WARMUP=2 ./scripts/bench.sh   # Linux only
 ```
+
+`bench.sh` needs Linux because it times `agent unlock` and warm-session reads, and sessions need tmpfs. It needs:
+
+- `unshare` and `setpriv` (util-linux), unprivileged user namespaces, and a checkout outside `/tmp`.
+- Blood 0.0.23 (`~/.blood/bin/blood` or `BLOOD_BIN`) and Go 1.25+ (`go` on `PATH` or `GO_BIN`), with the Go module cache or network access for the first build.
+- `python3` and `hyperfine`.
 
 The built CLI is `blood/cli` and is gitignored.
 
@@ -40,9 +46,19 @@ Only an explicit unlock mints a session:
 ./cli agent lock
 ```
 
+A session belongs to the store it was unlocked for. The store is the native directory itself (its device and inode) together with a digest of `identity.age`:
+
+- A symlink or another spelling of `XDG_STATE_HOME` that reaches the same directory is the same store.
+- A copy at another path is another store, even with the same identity. So is a different directory or a different `identity.age` put at the same path, including after a restore or an identity change.
+- For any other store, `get` and `get --version` ignore the session and use `OMASEAL_PASSPHRASE`, and `agent status` reports no session. The session is left in place until it expires, and writes never use it.
+- There is one session per user: `agent unlock` for a second store replaces the first, and `agent lock` removes it whichever store is configured.
+- A session written by an earlier build names no store, so it is ignored. Unlock again.
+
+The check stops one store's session being used for another by mistake. It is not a defence against someone who can edit the session file or the store.
+
 Sessions last 900 seconds and need Linux. The session directory is always `/dev/shm/omaseal-blood-<uid>`. It comes from the user id, not from `XDG_RUNTIME_DIR`, `TMPDIR` or whether `/run/user/<uid>` exists, so every unlock and lock share one lock file and `agent lock` reaches the session from any shell, cron job or sandbox that sees the same filesystem. It is separate from Go OmaSeal's runtime directory. No session is created or read outside tmpfs or ramfs, so there are no agent sessions on macOS.
 
-`native-session.json` is a `0600` file containing the ephemeral age key, expiry, and base64 ciphertext; `session-start` records the unlock time. A session is refused if the clock is earlier than that start, or if it claims more than 900 seconds of life. A runtime directory that is a symlink, is owned by another user, or is writable by group or others is refused. `agent lock` waits for an unlock already running, removes session and temporary session files here and in the locations earlier builds used, and fails if removal fails.
+`native-session.json` is a `0600` file containing the ephemeral age key, expiry, base64 ciphertext, and the store it belongs to; `session-start` records the unlock time. A session is refused if the clock is earlier than that start, or if it claims more than 900 seconds of life. A runtime directory that is a symlink, is owned by another user, or is writable by group or others is refused. `agent lock` waits for an unlock already running, removes session and temporary session files here and in the locations earlier builds used, and fails if removal fails.
 
 What this does not cover:
 

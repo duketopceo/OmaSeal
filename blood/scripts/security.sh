@@ -426,6 +426,58 @@ returns "recipients list still works" other "$B" recipients list
 returns "recipients local still works" age1 "$B" recipients local
 rm "$T/extra.key"
 
+echo "== a session belongs to one store =="
+reset
+printf '%s' 'made-up-secret-MARKONE-v2' | "$B" set svc a >/dev/null || fail "second version of a"
+unlock
+PASS_B='made-up-other-passphrase-MARKPASS'
+S_B='made-up-other-secret-MARKTWO'
+SB="$T/state-b"
+in_b() { env "XDG_STATE_HOME=$SB" "$@"; }
+in_b env "OMASEAL_PASSPHRASE=$PASS_B" "$B" init >/dev/null || fail "init b"
+printf '%s' "$S_B" | in_b env "OMASEAL_PASSPHRASE=$PASS_B" "$B" set svc a >/dev/null || fail "set b"
+session_sum() { sha256sum "$RUN/native-session.json" 2>/dev/null; }
+before="$(session_sum)"
+returns "other store: get falls back to its passphrase" "$S_B" in_b env "OMASEAL_PASSPHRASE=$PASS_B" "$B" get svc a
+returns "other store: get --version falls back" "$S_B" in_b env "OMASEAL_PASSPHRASE=$PASS_B" "$B" get --version 1 svc a
+returns "other store: getver falls back" "$S_B" in_b env "OMASEAL_PASSPHRASE=$PASS_B" "$B" getver 1 svc a
+returns "other store as a replica: get falls back" "$S_B" in_b env OMASEAL_REPLICA=1 "OMASEAL_PASSPHRASE=$PASS_B" "$B" get svc a
+refused "other store without a passphrase: get" passphrase_required in_b "$B" get svc a
+refused "other store without a passphrase: history get" passphrase_required in_b "$B" get --version 1 svc a
+returns "other store: status is inactive" '"session_active":false' in_b "$B" agent status --json
+check "the other store leaves the session as it was" test "$(session_sum)" = "$before"
+returns "the session still serves its own store" MARKONE-v2 "$B" get svc a
+returns "and still reports on it" '"session_active":true' "$B" agent status --json
+
+# The same store under another spelling is the same store.
+ln -s "$XDG_STATE_HOME" "$T/state-link"
+returns "a symlinked state directory is the same store" MARKONE-v2 env "XDG_STATE_HOME=$T/state-link/." "$B" get svc a
+# A copy is another store, even with the same identity.
+mkdir -p "$T/state-copy/omaseal"; cp -a "$N" "$T/state-copy/omaseal/native"
+refused "a copy at another path" passphrase_required env "XDG_STATE_HOME=$T/state-copy" "$B" get svc a
+# So is a copy put where the unlocked store was.
+mv "$N" "$T/moved-away"; cp -a "$T/moved-away" "$N"
+refused "a store replaced by a copy at the same path" passphrase_required "$B" get svc a
+rm -rf "$N"; mv "$T/moved-away" "$N"
+returns "the original, back in place, is served again" MARKONE-v2 "$B" get svc a
+# And another identity inside the same directory.
+cp -p "$N/identity.age" "$T/identity.a"
+cp "$SB/omaseal/native/identity.age" "$N/identity.age"
+refused "another identity in the same directory" passphrase_required "$B" get svc a
+cp -p "$T/identity.a" "$N/identity.age"
+
+# A session written by an earlier build names no store.
+sed 's/,"store":"[^"]*"//' "$RUN/native-session.json" > "$T/old-session"
+cat "$T/old-session" > "$RUN/native-session.json"
+refused "a session that names no store is not used" passphrase_required "$B" get svc a
+returns "nor reported" '"session_active":false' "$B" agent status --json
+check "nor deleted" cmp -s "$RUN/native-session.json" "$T/old-session"
+unlock
+returns "unlocking again replaces it" MARKONE-v2 "$B" get svc a
+in_b "$B" agent lock >/dev/null || fail "lock from the other store"
+check "lock clears the session whichever store is configured" test ! -e "$RUN/native-session.json"
+rm -rf "$SB" "$T/state-link" "$T/state-copy" "$T/identity.a" "$T/old-session"
+
 echo "== lock removal failure =="
 reset; chmod 500 "$RUN"
 refused "lock reports files it cannot remove" io_error "$B" agent lock

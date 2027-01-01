@@ -28,9 +28,10 @@ This branch is a bounded Blood rewrite of OmaSeal's cryptographic and native-sto
 
 ### Agent session (`store.blood`, `cli.blood`)
 - Explicit `agent unlock` verifies the passphrase before writing a session. `get` and `get --version` with `OMASEAL_PASSPHRASE` decrypt in memory and never mint a session.
+- A session is used, and reported by `agent status`, only for the store it was unlocked for: the same store directory (device and inode) and the same `identity.age`. Other stores fall back to the passphrase and leave it in place. Sessions from earlier builds name no store and are ignored (see `README.md`).
 - Fixed 900-second TTL. Expired sessions are ignored and cleaned up; corrupt sessions are ignored and left untouched until lock or a successful explicit unlock.
 - Linux only. The session directory is always `/dev/shm/omaseal-blood-<uid>`, never taken from the environment; it must be on tmpfs or ramfs, owned by the user and not writable by others. Another local user can create it first; `agent unlock` and `agent lock` then fail and name the path.
-- Files are `0600`. `native-session.json` is one atomically replaced file containing the ephemeral age key, expiry, and base64 age ciphertext. `session-start` records the unlock time; a clock earlier than it, or a claimed life over 900 seconds, is refused.
+- Files are `0600`. `native-session.json` is one atomically replaced file containing the ephemeral age key, expiry, base64 age ciphertext, and the store it belongs to. `session-start` records the unlock time; a clock earlier than it, or a claimed life over 900 seconds, is refused.
 - Session runtime is deliberately separate from Go OmaSeal's `omaseal` runtime directory. Blood does not read or write Go agent policy or Go agent session files.
 - `agent lock` waits for an unlock already running, deletes session and temporary session files here and in earlier builds' locations, and reports an error if removal fails. Concurrent unlocks converge on one complete session file.
 - The session JSON contains the ephemeral key needed to decrypt the identity. Anyone who can read that file can recover the identity, including another process running as the same user. It lives on tmpfs, which can be swapped to disk, so it may be readable from storage afterwards. This is the same local threat model as Go's native session pair; it is not a keychain or presence boundary. There is no relock on screen lock or suspend, an expired file stays until a read or `lock`, and a process with a different view of `/dev/shm` cannot lock sessions it cannot see.
@@ -175,7 +176,7 @@ Interpretation and limits:
 - `store-list-*` and `store-history-*` are metadata operations and do not unwrap the identity.
 - Hyperfine warns that some runs are under 5 ms, where shell and process startup noise dominates. Do not over-read small differences.
 - Build outputs are compiler-cache dependent; benchmark numbers are not a clean-room comparison.
-- Re-run with `RUNS=12 WARMUP=3 ./scripts/bench.sh`; requirements: Blood 0.0.23, Go 1.25+ (tested 1.27.4), `python3`, `hyperfine`, and access to the Go module cache/network for first-time Go downloads.
+- Re-run with `RUNS=12 WARMUP=3 ./scripts/bench.sh`, on Linux only: it times agent sessions, which need tmpfs. The figures above are from the earlier macOS run and cannot be reproduced there now. Requirements: Linux with `unshare` and `setpriv` (util-linux) and unprivileged user namespaces, a checkout outside `/tmp`, Blood 0.0.23, Go 1.25+ (tested 1.27.4), `python3`, `hyperfine`, and access to the Go module cache/network for first-time Go downloads.
 
 ## Follow-up risks
 

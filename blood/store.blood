@@ -812,13 +812,21 @@ fn init_locked(pass: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.s
     write_identity(id.secret, pass)?
 }
 
-fn unwrap_identity_with(pass: str) -> omaseal.age.Identity needs { std.sys.Fs, std.sys.Env } fails { Error } {
+fn read_identity_blob() -> Vec<u8> needs { std.sys.Fs, std.sys.Env } fails { Error } {
     let (age_path, _) = identity_paths()?
     if !exists(age_path)? {
         fail .Code { code: "store_uninitialized", msg: "native store is not initialized" }
     }
-    let blob: Vec<u8> = read_file(age_path)?
-    let plain: Vec<u8> = omaseal.age.decrypt_scrypt(pass, blob.view_of()) catch {
+    read_file(age_path)?
+}
+
+fn unwrap_identity_with(pass: str) -> omaseal.age.Identity needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let blob: Vec<u8> = read_identity_blob()?
+    decrypt_identity(pass, blob.view_of())?
+}
+
+fn decrypt_identity(pass: str, blob: [u8]) -> omaseal.age.Identity fails { Error } {
+    let plain: Vec<u8> = omaseal.age.decrypt_scrypt(pass, blob) catch {
         e => {
             let why: str = omaseal.age.failure_text(e, "wrong passphrase")
             fail .Code { code: "unlock_denied", msg: why }
@@ -964,10 +972,28 @@ fn clear_session_files() needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { 
     }
 }
 
+// Names the store a session belongs to: the store directory itself (device and
+// inode, so a symlink or another spelling of the path is the same store) and a
+// digest of identity.age (so another store put at the same place is not).
+fn store_binding(identity_blob: [u8]) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Error } {
+    let dir: str = native_dir()?
+    let st: std.sys.CStat = try {
+        let fd: std.os.Fd = std.sys.Fs.open(dir, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(fd)
+        fd.fstat()?
+    } catch {
+        _ => fail .Code { code: "io_error", msg: "cannot examine the native store directory" },
+    }
+    let digest: [u8; 32] = std.crypto.sha256(identity_blob)
+    "${std.sys.stat_dev(st)}:${std.sys.stat_ino(st)}:${omaseal.age.base64_standard_encode(digest[0u64..32u64])}"
+}
+
 struct SessionHeader {
     key: str,
     expires: i64,
     ct: str,
+    // Empty in a session written by an earlier build: it matches no store.
+    store: str,
 }
 
 fn read_session_header() -> Option<SessionHeader> needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -986,7 +1012,14 @@ fn read_session_header() -> Option<SessionHeader> needs { std.os.Libc, std.sys.F
         // claims a longer life than a session is ever given.
         let start: i64 = std.text.parse_u64(std.sys.Fs.read_text(session_start_path()?)?)?.to_i64()
         if start > now_unix() || exp > start + SESSION_TTL_SECONDS { return .None }
-        .Some(SessionHeader { key: key, expires: exp, ct: ct })
+        let store: str = match root.get("store") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s.clone(),
+                .None => "",
+            },
+            .None => "",
+        }
+        .Some(SessionHeader { key: key, expires: exp, ct: ct, store: store })
     } catch {
         _ => .None,
     }
@@ -1026,7 +1059,14 @@ fn clear_expired_session() needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys
     }
 }
 
-fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+struct LiveSession {
+    id: omaseal.age.Identity,
+    expires: i64,
+}
+
+// The cached session, if it is current and was unlocked for the configured
+// store. One for another store is left where it is.
+fn load_session() -> Option<LiveSession> needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let header: SessionHeader = match read_session_header() {
         .Some(v) => v,
         .None => return .None,
@@ -1041,6 +1081,8 @@ fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.os.Libc, 
         return .None
     }
     try {
+        let blob: Vec<u8> = read_identity_blob()?
+        if header.store != store_binding(blob.view_of())? { return .None }
         let ct: Vec<u8> = omaseal.age.base64_standard_decode(header.ct)?
         let eph_secret: [u8; 32] = omaseal.age.identity_from_string(header.key)?
         let eph_public: [u8; 32] = omaseal.age.identity_public(eph_secret)
@@ -1050,14 +1092,14 @@ fn load_session_identity() -> Option<omaseal.age.Identity> needs { std.os.Libc, 
         let secret_s: str = std.text.from_utf8_slice(plain.view_of())?
         let secret: [u8; 32] = omaseal.age.identity_from_string(secret_s.trim())?
         let public: [u8; 32] = omaseal.age.identity_public(secret)
-        .Some(omaseal.age.Identity { secret: secret, public: public })
+        .Some(LiveSession { id: omaseal.age.Identity { secret: secret, public: public }, expires: header.expires })
     } catch {
         _ => .None,
     }
 }
 
 // The caller holds the session lock.
-fn seed_session(id: omaseal.age.Identity) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Error } {
+fn seed_session(id: omaseal.age.Identity, store: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc } fails { Error } {
     let eph: omaseal.age.Identity = omaseal.age.generate_identity() catch { _ => fail age_err("session key generation failed") }
     let recs: Vec<omaseal.age.Recipient> = Vec.with_capacity(1u64)
     recs.push(omaseal.age.Recipient { public: eph.public })
@@ -1068,7 +1110,7 @@ fn seed_session(id: omaseal.age.Identity) -> i64 needs { std.sys.Fs, std.sys.Env
     let exp: i64 = now + SESSION_TTL_SECONDS
     let eph_s: str = omaseal.age.identity_string(eph.secret) catch { _ => fail age_err("session key encode failed") }
     let ct_s: str = omaseal.age.base64_standard_encode(ct.view_of())
-    let raw: str = "{\"key\":${json_escape(eph_s)},\"expires\":${exp},\"ct\":${json_escape(ct_s)}}"
+    let raw: str = "{\"key\":${json_escape(eph_s)},\"expires\":${exp},\"ct\":${json_escape(ct_s)},\"store\":${json_escape(store)}}"
     write_atomic_secure(session_start_path()?, std.bytes.of_str("${now}"))?
     write_atomic_secure(session_json_path()?, std.bytes.of_str(raw))?
     exp
@@ -1083,8 +1125,10 @@ pub fn unlock_session(pass: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys
     let (fd, _) = acquire_session_lock()?
     defer std.sys.Fs.close_quiet(fd)
     require_memory_backed(runtime_dir()?)?
-    let id: omaseal.age.Identity = unwrap_identity_with(pass)?
-    seed_session(id)?
+    let blob: Vec<u8> = read_identity_blob()?
+    let store: str = store_binding(blob.view_of())?
+    let id: omaseal.age.Identity = decrypt_identity(pass, blob.view_of())?
+    seed_session(id, store)?
 }
 
 pub fn lock_session() needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Error } {
@@ -1112,18 +1156,15 @@ pub fn lock_session() needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { Err
 }
 
 pub fn session_status() -> Option<i64> needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    match load_session_identity() {
-        .Some(_) => match read_session_header() {
-            .Some(h) => .Some(h.expires),
-            .None => .None,
-        },
+    match load_session() {
+        .Some(s) => .Some(s.expires),
         .None => .None,
     }
 }
 
 pub fn resolve_identity() -> omaseal.age.Identity needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Error } {
-    match load_session_identity() {
-        .Some(id) => id,
+    match load_session() {
+        .Some(s) => s.id,
         .None => {
             let pass: str = passphrase()?
             unwrap_identity_with(pass)?
