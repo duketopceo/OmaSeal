@@ -73,6 +73,11 @@ cat > "$BIN/ssh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 # Drop ssh options and an optional --, then host, then the remote command.
+printf 'ssh %s\n' "$*" >> "${SSH_LOG:-/dev/null}"
+if [ -n "${SSH_NOISE:-}" ]; then
+  printf 'remote\033]0;owned\007 says: %s\n' "$SSH_NOISE" >&2
+  exit 255
+fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --) shift; break ;;
@@ -110,6 +115,11 @@ cat > "$BIN/scp" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 # Drop scp options and an optional --, then src and host:dest.
+printf 'scp %s\n' "$*" >> "${SSH_LOG:-/dev/null}"
+# A write to the live store while a transfer is running, once.
+if [ -n "${SCP_HOOK:-}" ] && [ -f "$SCP_HOOK" ]; then
+  mv -- "$SCP_HOOK" "$OMASEAL_STORE"
+fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --) shift; break ;;
@@ -128,7 +138,13 @@ dest=$2
 dest="${dest#*:}"
 cp -- "$src" "$dest"
 SH
-chmod +x "$BIN/ssh" "$BIN/scp"
+# The replica-mode check the sync script runs on the remote.
+cat > "$BIN/omaseal" <<'SH'
+#!/usr/bin/env bash
+[ "$*" = "recipients list --json" ] || exit 2
+printf '{"local":"age1fake","replica":%s,"recipients":[]}\n' "${FAKE_REPLICA:-true}"
+SH
+chmod +x "$BIN/ssh" "$BIN/scp" "$BIN/omaseal"
 
 export PATH="$BIN:$PATH"
 export OMASEAL_SSH="$BIN/ssh"
@@ -426,6 +442,94 @@ assert "replica-check newer format says upgrade" output_has "$out_out" "upgrade 
 run_check_on f2badrec
 assert "replica-check format 2 record without key exits non-zero" bash -c "[ $rc_out -ne 0 ]"
 assert "replica-check record without key records ok=false" status_is false 0
+# --- replica safety, SSH pinning and snapshots ---
+run_sync() {
+  set +e
+  run_out="$("$SYNC" "$@" 2>&1)"
+  run_rc=$?
+  set -e
+}
+
+# A valid store under another name: only the basename check can refuse it.
+make_store "$tmpdir/identity.age" 2 1
+keep_hash="$(hash_of "$DST/store.json")"
+set +e
+guard_out="$(OMASEAL_STORE="$tmpdir/identity.age" "$SYNC" 2>&1)"
+guard_rc=$?
+set -e
+assert_eq "identity.age with store contents is refused" "$guard_rc" "1"
+assert "refusal is the store-only guard" output_has "$guard_out" "only store.json may be synced"
+assert_eq "identity.age refusal leaves dest unchanged" "$(hash_of "$DST/store.json")" "$keep_hash"
+
+# The previous replica store is kept, and an unchanged push does not lose it.
+make_store "$DST/store.json" 2 1
+old_hash="$(hash_of "$DST/store.json")"
+make_store "$SRC/store.json" 2 2
+rm -f "$DST/store.json.prev"
+export SSH_LOG="$tmpdir/ssh.log"
+run_sync
+unset SSH_LOG
+assert_eq "changed push exits 0" "$run_rc" "0"
+assert_eq "previous store is kept" "$(hash_of "$DST/store.json.prev")" "$old_hash"
+assert_eq "previous store is 0600" "$(stat -c %a "$DST/store.json.prev" 2>/dev/null || stat -f %Lp "$DST/store.json.prev")" "600"
+run_sync
+assert_eq "unchanged push exits 0" "$run_rc" "0"
+assert_eq "unchanged push keeps the older copy" "$(hash_of "$DST/store.json.prev")" "$old_hash"
+assert "unchanged push leaves no temp file" no_temp_leftover "$DST"
+
+for tool in ssh scp; do
+  for opt in BatchMode=yes StrictHostKeyChecking=yes ForwardAgent=no ForwardX11=no ClearAllForwardings=yes; do
+    assert "every $tool call pins $opt" bash -c \
+      "grep -q '^$tool ' '$tmpdir/ssh.log' && ! grep '^$tool ' '$tmpdir/ssh.log' | grep -qv -- '-o $opt '"
+  done
+done
+
+# A machine that left replica mode is not overwritten.
+make_store "$SRC/store.json" 2 3
+keep_hash="$(hash_of "$DST/store.json")"
+export FAKE_REPLICA=false
+run_sync
+unset FAKE_REPLICA
+assert_eq "writable remote exits 1" "$run_rc" "1"
+assert_eq "writable remote keeps its store" "$(hash_of "$DST/store.json")" "$keep_hash"
+assert "writable remote message says what to change" output_has "$run_out" "recipients rm"
+assert "writable remote leaves no temp file" no_temp_leftover "$DST"
+
+# A store with no live item is refused unless asked for.
+for empty in '{"format":2,"items":[]}' \
+  '{"format":2,"items":[{"key":"a/b","ct":"","tomb":true,"last_v":1}]}'; do
+  printf '%s\n' "$empty" > "$SRC/store.json"
+  keep_hash="$(hash_of "$DST/store.json")"
+  run_sync
+  assert_eq "empty store exits 1" "$run_rc" "1"
+  assert "empty store message names the override" output_has "$run_out" "allow-empty"
+  assert_eq "empty store leaves dest unchanged" "$(hash_of "$DST/store.json")" "$keep_hash"
+done
+run_sync --allow-empty
+assert_eq "allowed empty store exits 0" "$run_rc" "0"
+assert_eq "allowed empty store is installed" "$(hash_of "$DST/store.json")" "$(hash_of "$SRC/store.json")"
+assert_eq "allowed empty store keeps the previous copy" "$(hash_of "$DST/store.json.prev")" "$keep_hash"
+
+# A write during the transfer: what was checked is what is sent, then the
+# newer store follows.
+make_store "$SRC/store.json" 2 2
+make_store "$tmpdir/newer.json" 2 4
+newer_hash="$(hash_of "$tmpdir/newer.json")"
+export SCP_HOOK="$tmpdir/newer.json"
+run_sync
+unset SCP_HOOK
+assert_eq "write during transfer exits 0" "$run_rc" "0"
+assert "write during transfer is pushed again" output_has "$run_out" "pushing again"
+assert_eq "replica ends with the newer store" "$(hash_of "$DST/store.json")" "$newer_hash"
+
+# Remote text reaches the terminal without control characters.
+export SSH_NOISE="Host key verification failed."
+run_sync
+unset SSH_NOISE
+assert "unknown host key fails" bash -c "[ $run_rc -ne 0 ]"
+assert "unknown host key says how to add it" output_has "$run_out" "ssh-keygen -lf"
+assert_eq "escape bytes are removed" "${run_out//$'\033'/}" "$run_out"
+
 # --- three-device path: primary + two replicas ---
 DST_B="$tmpdir/dst-b"
 DST_C="$tmpdir/dst-c"
@@ -592,20 +696,20 @@ assert doc.get("format") == 2
 assert isinstance(doc["items"], list) and len(doc["items"]) == 2
 PY
 
-# 12. Empty format-2 store warns and continues (exit 2 path → warning)
+# 12. Empty format-2 store is refused
 printf '{"format":2,"items":[]}\n' > "$SRC/store.json"
 chmod 600 "$SRC/store.json"
 export OMASEAL_REPLICA_HOSTS="replica-host"
 export OMASEAL_REPLICA_PATH="$DST/store.json"
 printf '{"items":{"keep/me":{"ct":"YQ==","created":0,"updated":0}}}\n' > "$DST/store.json"
+keep_hash="$(hash_of "$DST/store.json")"
 set +e
 empty_out="$("$SYNC" 2>&1)"
 empty_rc=$?
 set -e
-assert_eq "empty format-2 sync exits 0" "$empty_rc" "0"
-assert "empty format-2 warns undetectable" \
-  output_has "$empty_out" "multi-recipient cannot be detected"
-assert_eq "empty format-2 still installs" "$(hash_of "$DST/store.json")" "$(hash_of "$SRC/store.json")"
+assert_eq "empty format-2 sync exits 1" "$empty_rc" "1"
+assert "empty format-2 says why" output_has "$empty_out" "refusing to replace"
+assert_eq "empty format-2 is not installed" "$(hash_of "$DST/store.json")" "$keep_hash"
 
 # 13. One host path-resolve failure: other host still updated; overall exit 1
 make_store "$SRC/store.json" 3 1 2
