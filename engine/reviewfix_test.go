@@ -751,3 +751,36 @@ func TestBackupRestoreDoesNotReplaceDifferentFile(t *testing.T) {
 		t.Fatalf("forced restore: %d %s", r.code, r.stderr)
 	}
 }
+
+// Every spelling of the omaseal entry counts, inline or in a block list.
+func TestHermesOmaSealEntryInAnyQuoting(t *testing.T) {
+	for _, entry := range []string{"omaseal", `"omaseal"`, "'omaseal'"} {
+		for _, list := range []string{"[" + entry + "]", "\n    - " + entry} {
+			env := newHermesTestEnv(t)
+			env.writeConfig(t, "plugins:\n  enabled: "+list+"\n", 0o600)
+			if code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "A=s/a", "--yes"); code != 0 {
+				t.Fatalf("enable %q: %s", list, stderr)
+			}
+			raw, err := os.ReadFile(env.configPath)
+			if err != nil || strings.Count(string(raw), entry) < 1 || strings.Contains(string(raw), entry+", omaseal") {
+				t.Fatalf("enable %q duplicated the entry:\n%s", list, raw)
+			}
+			_, stdout, _ := runFeatureCLI("status", "hermes", "--json")
+			if got := decodeFeatureStatus(t, stdout); got.State != "enabled" {
+				t.Fatalf("status %q: %+v", list, got)
+			}
+			if code, _, stderr := runFeatureCLI("disable", "hermes"); code != 0 {
+				t.Fatalf("disable %q: %s", list, stderr)
+			}
+			raw, err = os.ReadFile(env.configPath)
+			if err != nil || strings.Contains(string(raw), "omaseal") {
+				t.Fatalf("disable %q left the entry:\n%s", list, raw)
+			}
+
+			view, err := parseHermesSecretView([]byte("plugins:\n  enabled: [omaseal]\n  disabled: " + list + "\n"))
+			if err != nil || !view.PluginDisabled {
+				t.Fatalf("disabled %q not seen: %+v %v", list, view, err)
+			}
+		}
+	}
+}

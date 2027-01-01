@@ -51,8 +51,9 @@ new host key check: the key was accepted under whatever settings opened it.
 
 Setup and sync never accept an unknown key, whatever `ssh_config` says, and
 never forward an agent, X11 or ports. `omaseal` must be on the `PATH` of a
-non-interactive SSH session on each replica, which also needs `flock` or
-`python3` so a push can lock the store.
+non-interactive SSH session on each replica. So a push can lock the store, each
+replica also needs `flock` with `-w` (util-linux) or a working `python3`: on a
+Mac run `xcode-select --install`; BusyBox's `flock` may lack `-w`.
 
 On the Linux primary (writable native store; `ssh`, `scp`, `python3`,
 `systemctl`, and bash 4 on `PATH`):
@@ -104,7 +105,12 @@ receiving pushes.
 - The replica must report replica mode for the store being replaced, checked
   while holding that store's `store.lock` through the backup and replace. Local
   writes and `features disable` take the same lock. A push gives up after 30s if
-  the lock stays held.
+  the lock stays held. The limit covers the wait only, not the work done under
+  the lock.
+- Stopping or restarting the sync does not cancel an install already sent to a
+  replica. If it is waiting for the lock, it still installs when the lock frees,
+  which can be after a newer push; the newer store is then in `store.json.prev`,
+  and the next changed push replaces both.
 - The store it had is kept beside it as `store.json.prev` (0600). Only one
   generation is kept, and it changes only when a push changes the store. It is
   also the way back from an older, non-empty primary store (a restored backup,

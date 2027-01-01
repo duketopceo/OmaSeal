@@ -501,8 +501,9 @@ push_one() {
 
   # One remote command holding the replica's store.lock, which local writes
   # and `features disable` take too, so neither lands between the mode check
-  # and the replace. flock(1) where present, else python3 (macOS). The wait
-  # is bounded, and omaseal does not inherit the lock. A store that changed is first kept as store.json.prev; an
+  # and the replace. flock(1) if it takes -w (BusyBox's may not), else a
+  # python3 that runs (on a bare Mac it is a stub that does not). The wait is
+  # bounded, and omaseal does not inherit the lock. A store that changed is first kept as store.json.prev; an
   # unchanged one is left alone so the previous copy is not overwritten by
   # a duplicate. Identity files are not touched.
   local q_prev q_new q_lock state_env="" install rc=0
@@ -515,9 +516,9 @@ push_one() {
   q_prev="$(quote_remote "$remote_path.prev")"
   q_new="$(quote_remote "$remote_path.prev.new")"
   install="(umask 077 && : >> $q_lock) && exec 9>> $q_lock || exit 1
-if command -v flock >/dev/null 2>&1; then
+if command -v flock >/dev/null 2>&1 && flock -w 1 /dev/null true >/dev/null 2>&1; then
   flock -w $REMOTE_LOCK_WAIT 9 || exit 8
-elif command -v python3 >/dev/null 2>&1; then
+elif python3 -c 'import fcntl' >/dev/null 2>&1; then
   python3 -c 'import fcntl, sys, time
 end = time.time() + $REMOTE_LOCK_WAIT
 while True:
@@ -527,10 +528,13 @@ while True:
     except OSError:
         if time.time() > end:
             sys.exit(8)
-        time.sleep(0.2)' || exit 8
+        time.sleep(0.2)' || exit
 else
   exit 7
 fi
+# The primary removes the file when it gives up, such as on a dropped
+# connection; going on would overwrite the previous copy.
+[ -f $q_tmp ] || exit 1
 if ! ${state_env}omaseal recipients list --json 9>&- 2>/dev/null | grep -q '\"replica\":true'; then exit 9; fi
 if [ -f $q_dest ]; then
   if cmp -s $q_tmp $q_dest; then rm -f $q_tmp; chmod 600 $q_dest; exit; fi
@@ -546,7 +550,7 @@ mv -f $q_tmp $q_dest && chmod 600 $q_dest && test -f $q_dest"
     if [ "$rc" -eq 8 ]; then
       echo "omaseal-sync: $host kept its store locked for ${REMOTE_LOCK_WAIT}s, so $remote_path was left unchanged" >&2
     elif [ "$rc" -eq 7 ]; then
-      echo "omaseal-sync: $host has neither flock nor python3, so $remote_path cannot be replaced safely and was left unchanged" >&2
+      echo "omaseal-sync: $host cannot lock the store, so $remote_path was left unchanged. It needs flock with -w (util-linux) or a working python3: on a Mac run 'xcode-select --install' there; on a BusyBox system install util-linux flock or python3." >&2
     elif [ "$rc" -eq 9 ]; then
       echo "omaseal-sync: $host does not report replica mode, so $remote_path was left unchanged." >&2
       echo "omaseal-sync: if replica mode was turned off there, remove $host from the sync here (re-run 'omaseal features enable tailscale-sync --role primary --hosts <the others>' or edit OMASEAL_REPLICA_HOSTS) and then 'omaseal recipients rm <name>'. Otherwise check that omaseal is on the PATH of a non-interactive SSH session." >&2

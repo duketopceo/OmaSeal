@@ -602,6 +602,10 @@ func hermesListHasOmaseal(lines []string, start, end, base int, key string) (boo
 	if err != nil {
 		return false, err
 	}
+	// Inline items come back as written, quotes included.
+	for i := range items {
+		items[i] = stripYAMLScalar(items[i])
+	}
 	if !isInline && inline == "" {
 		for i := idx + 1; i < last; i++ {
 			if t := strings.TrimSpace(lines[i]); strings.HasPrefix(t, "-") {

@@ -101,6 +101,18 @@ if [ -n "${SSH_KILL_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
   kill -TERM "$PPID"
   exit 0
 fi
+# The primary gave up and removed its temporary file before the install ran.
+if [ -n "${DROP_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
+  rm -f "$(dirname -- "$OMASEAL_REPLICA_PATH")"/store.json.omaseal-sync.*.tmp
+fi
+# A Mac without developer tools: python3 is a stub that only says so.
+if [ -n "${NO_PYTHON:-}" ]; then
+  python3() { echo "xcode-select: note: No developer tools were found" >&2; return 1; }
+fi
+# BusyBox flock without -w.
+if [ -n "${BUSYBOX_FLOCK:-}" ]; then
+  flock() { [ "$1" != "-w" ] && command flock "$@"; }
+fi
 # A remote without flock(1), such as macOS.
 if [ -n "${NO_FLOCK:-}" ]; then
   command() { [ "$*" != "-v flock" ] && builtin command "$@"; }
@@ -159,6 +171,9 @@ SH
 cat > "$BIN/omaseal" <<'SH'
 #!/usr/bin/env bash
 [ "$*" = "recipients list --json" ] || exit 2
+if [ -n "${FD_LOG:-}" ]; then
+  if { : >&9; } 2>/dev/null; then echo open >> "$FD_LOG"; else echo closed >> "$FD_LOG"; fi
+fi
 [ -z "${STATE_LOG:-}" ] || printf '%s\n' "${XDG_STATE_HOME-unset}" >> "$STATE_LOG"
 replica="${FAKE_REPLICA:-true}"
 [ -z "${FAKE_REPLICA_FILE:-}" ] || replica="$(cat "$FAKE_REPLICA_FILE")"
@@ -608,6 +623,36 @@ for no_flock in "" 1; do
   assert "held lock: no temp file (${no_flock:-flock})" no_temp_leftover "$DST"
   wait "$holder"
 done
+
+# The connection dropped while the replica waited: the previous copy stays.
+make_store "$SRC/store.json" 2 3
+make_store "$DST/store.json" 2 1
+make_store "$DST/store.json.prev" 2 5
+keep_hash="$(hash_of "$DST/store.json")"
+prev_hash="$(hash_of "$DST/store.json.prev")"
+export DROP_INSTALL=1
+run_sync
+unset DROP_INSTALL
+assert_eq "dropped push exits 1" "$run_rc" "1"
+assert_eq "dropped push keeps the store" "$(hash_of "$DST/store.json")" "$keep_hash"
+assert_eq "dropped push keeps the previous copy" "$(hash_of "$DST/store.json.prev")" "$prev_hash"
+
+# Nothing usable to lock with: say what is missing and change nothing.
+for tools in "NO_FLOCK" "BUSYBOX_FLOCK"; do
+  export "$tools=1" NO_PYTHON=1
+  run_sync
+  unset "$tools" NO_PYTHON
+  assert_eq "no lock tool exits 1 ($tools)" "$run_rc" "1"
+  assert "no lock tool names what to install ($tools)" output_has "$run_out" "xcode-select --install"
+  assert_eq "no lock tool does not claim a held lock ($tools)" "$(grep -c 'store locked' <<<"$run_out")" "0"
+  assert_eq "no lock tool keeps the store ($tools)" "$(hash_of "$DST/store.json")" "$keep_hash"
+  assert_eq "no lock tool keeps the previous copy ($tools)" "$(hash_of "$DST/store.json.prev")" "$prev_hash"
+done
+export BUSYBOX_FLOCK=1 FD_LOG="$tmpdir/fd.log"
+run_sync
+unset BUSYBOX_FLOCK FD_LOG
+assert_eq "BusyBox flock with python3 installs" "$run_rc" "0"
+assert_eq "omaseal does not inherit the store lock" "$(cat "$tmpdir/fd.log")" "closed"
 
 # The mode check asks about the store being replaced.
 custom="$tmpdir/custom-state"
