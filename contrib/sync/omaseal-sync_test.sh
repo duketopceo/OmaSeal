@@ -120,6 +120,14 @@ printf 'scp %s\n' "$*" >> "${SSH_LOG:-/dev/null}"
 if [ -n "${SCP_HOOK:-}" ] && [ -f "$SCP_HOOK" ]; then
   mv -- "$SCP_HOOK" "$OMASEAL_STORE"
 fi
+# Stop the sync (the parent) in the middle of a transfer.
+if [ -n "${SCP_KILL:-}" ]; then
+  dest="${!#}"
+  src="${*: -2:1}"
+  cp -- "$src" "${dest#*:}"
+  kill -TERM "$PPID"
+  exit 0
+fi
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --) shift; break ;;
@@ -509,6 +517,25 @@ run_sync --allow-empty
 assert_eq "allowed empty store exits 0" "$run_rc" "0"
 assert_eq "allowed empty store is installed" "$(hash_of "$DST/store.json")" "$(hash_of "$SRC/store.json")"
 assert_eq "allowed empty store keeps the previous copy" "$(hash_of "$DST/store.json.prev")" "$keep_hash"
+
+# Stopped mid-transfer: neither end keeps the temporary copy.
+make_store "$SRC/store.json" 2 2
+keep_hash="$(hash_of "$DST/store.json")"
+snapdir="$tmpdir/snapshots"
+mkdir -p "$snapdir"
+old_runtime="${XDG_RUNTIME_DIR-}"
+export XDG_RUNTIME_DIR="$snapdir"
+export SCP_KILL=1
+run_sync
+unset SCP_KILL
+assert_eq "TERM exits 143" "$run_rc" "143"
+assert "TERM leaves no remote temp file" no_temp_leftover "$DST"
+assert_eq "TERM leaves dest unchanged" "$(hash_of "$DST/store.json")" "$keep_hash"
+assert_eq "TERM removes the local snapshot" "$(find "$snapdir" -name 'omaseal-sync.*' -type d)" ""
+run_sync
+assert_eq "normal run exits 0" "$run_rc" "0"
+assert_eq "normal run removes the local snapshot" "$(find "$snapdir" -name 'omaseal-sync.*' -type d)" ""
+export XDG_RUNTIME_DIR="$old_runtime"
 
 # A write during the transfer: what was checked is what is sent, then the
 # newer store follows.

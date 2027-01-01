@@ -625,6 +625,42 @@ func hermesOwnedPaths(st featureOwnedState, home string) []string {
 	return out
 }
 
+// adoptHermesSpelling returns this home's plugin files after moving records
+// made under another spelling of the home to the one in use now, which the
+// symlink check accepts. It also drops that spelling's config record, so the
+// home is not reported as configured elsewhere.
+func adoptHermesSpelling(st *featureOwnedState, home string) []string {
+	home = filepath.Clean(home)
+	dir := hermesPluginPathAt(home)
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range hermesOwnedPaths(*st, home) {
+		current := filepath.Join(dir, filepath.Base(p))
+		if current != p {
+			// Keep the hash that describes the file, if either record does.
+			data, err := os.ReadFile(current)
+			if _, ok := st.Files[current]; !ok || (err == nil && bytesSHA256(data) == st.Files[p]) {
+				st.Files[current] = st.Files[p]
+				st.Dirs[current] = st.Dirs[p]
+			}
+			delete(st.Files, p)
+			delete(st.Dirs, p)
+		}
+		if !seen[current] {
+			seen[current] = true
+			out = append(out, current)
+		}
+	}
+	if realHome, err := resolveDir(home); err == nil {
+		for p, d := range st.Dirs {
+			if filepath.Base(p) == "config.yaml" && d == realHome {
+				delete(st.Dirs, p)
+			}
+		}
+	}
+	return out
+}
+
 func otherHermesConfigs(st featureOwnedState) []string {
 	var out []string
 	for p := range st.Dirs {
@@ -818,7 +854,7 @@ func disableHermesFeature(args []string, progress io.Writer) (retErr error) {
 		return statErr
 	}
 	// One state file covers every Hermes home; only this one is cleaned up.
-	mine := hermesOwnedPaths(st, home)
+	mine := adoptHermesSpelling(&st, home)
 	managedBefore := len(mine)
 	left, errs := removeManagedFiles(&st, mine)
 	for _, p := range left {

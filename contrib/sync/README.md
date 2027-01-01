@@ -26,7 +26,8 @@ This turns on read-only replica mode, creates the local identity when needed,
 and prints the `age1...` public key. Non-interactive runs require an identity
 that already exists. It never configures sync triggers or accepts primary hosts.
 
-If this machine is not yet a replica and its `store.json` holds items, setup
+If this machine is not yet a replica in its config (`OMASEAL_REPLICA` alone does
+not count) and its `store.json` holds items, setup
 refuses and changes nothing, because the primary's first push would replace
 them. Move them to the primary first, or add `--replace-existing-store`: the
 store is copied to `store.json.before-replica-<time>` (mode 0600, checked

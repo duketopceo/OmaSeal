@@ -304,7 +304,15 @@ fi
 # hashed and sent are the same even if the store is written meanwhile.
 WORK="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/omaseal-sync.XXXXXX")" \
   || die "cannot create a temporary directory"
-trap 'rm -rf -- "$WORK"' EXIT
+# A temporary file being written on a replica, removed if the run is stopped.
+PENDING_HOST=""
+PENDING_TMP=""
+drop_pending() {
+  [ -n "$PENDING_HOST" ] || return 0
+  ssh_base -- "$PENDING_HOST" "rm -f $PENDING_TMP" >/dev/null 2>&1 || true
+  PENDING_HOST=""
+}
+trap 'drop_pending; rm -rf -- "$WORK"' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -464,9 +472,11 @@ push_one() {
   ssh_base -- "$host" "mkdir -p $q_dir && test -d $q_dir" >/dev/null \
     || { echo "omaseal-sync: failed to ensure remote directory $remote_dir on $host" >&2; return 1; }
 
+  PENDING_HOST="$host"
+  PENDING_TMP="$q_tmp"
   # scp the store only. Identity files in the same directory are not arguments.
   if ! scp_base -- "$SNAPSHOT" "$host:$REMOTE_TMP" >/dev/null; then
-    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    drop_pending
     echo "omaseal-sync: scp to $host:$REMOTE_TMP failed" >&2
     return 1
   fi
@@ -475,13 +485,13 @@ push_one() {
     ssh_base -- "$host" "f=$q_tmp; if command -v sha256sum >/dev/null 2>&1; then sha256sum -- \"\$f\"; else shasum -a 256 -- \"\$f\"; fi" \
       | awk '{print $1}'
   )" || {
-    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    drop_pending
     echo "omaseal-sync: failed to hash remote temp file on $host" >&2
     return 1
   }
 
   if [ "$remote_hash" != "$local_hash" ]; then
-    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    drop_pending
     echo "omaseal-sync: checksum mismatch on $host: local $local_hash vs remote temp $(printf '%s' "$remote_hash" | printable) (left $remote_path unchanged)" >&2
     return 1
   fi
@@ -499,6 +509,9 @@ if [ -f $q_dest ]; then
   rm -f $q_new && (umask 077 && cp $q_dest $q_new) && chmod 600 $q_new && mv -f $q_new $q_prev || exit 1
 fi
 mv -f $q_tmp $q_dest && chmod 600 $q_dest && test -f $q_dest"
+  # From here the remote command owns the file and finishes on its own;
+  # removing it underneath would let the previous copy be overwritten.
+  PENDING_HOST=""
   ssh_base -- "$host" "$install" >/dev/null || rc=$?
   if [ "$rc" -ne 0 ]; then
     ssh_base -- "$host" "rm -f $q_tmp $q_new" >/dev/null 2>&1 || true

@@ -304,7 +304,9 @@ func enableTailscaleReplica(rt *tailscaleRuntime, replaceStore bool, progress io
 	ns.ids = fileIdentityHolder{dir: ns.dir}
 	// Once this machine is a replica, the primary's pushes replace store.json.
 	// Refuse before anything changes, including creating an identity.
-	alreadyReplica := replicaEnabled(cfg) || (cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "replica")
+	// OMASEAL_REPLICA alone does not count: the store may never have been a
+	// replica, and it would otherwise be replaced with no check or backup.
+	alreadyReplica := cfg.Replica || (cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "replica")
 	if !alreadyReplica && !replaceStore {
 		if err := refuseStoreWithItems(ns); err != nil {
 			return err

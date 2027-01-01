@@ -100,6 +100,81 @@ func TestReplicaEnableBacksUpStoreWhenToldTo(t *testing.T) {
 	}
 }
 
+func TestReplicaEnvAloneIsNotAlreadyReplica(t *testing.T) {
+	e, rt, before := replicaWithItems(t)
+	t.Setenv("OMASEAL_REPLICA", "1")
+	var buf bytes.Buffer
+	err := enableTailscaleSyncWithRuntime(rt, []string{"--role", "replica"}, &buf)
+	if err == nil || !strings.Contains(err.Error(), "--replace-existing-store") {
+		t.Fatalf("error = %v, want a refusal", err)
+	}
+	if got, _ := os.ReadFile(e.paths.storePath); !bytes.Equal(got, before) {
+		t.Fatal("store changed")
+	}
+	if err := enableTailscaleSyncWithRuntime(rt, []string{"--role", "replica", "--replace-existing-store"}, &buf); err != nil {
+		t.Fatalf("enable: %v\n%s", err, buf.String())
+	}
+	if backups := storeBackups(t, e); len(backups) != 1 {
+		t.Fatalf("backups = %v", backups)
+	}
+}
+
+// Items written after the first check are caught by the one under store.lock.
+func TestReplicaEnableRechecksItemsUnderLock(t *testing.T) {
+	e, rt, before := replicaWithItems(t)
+	if err := os.WriteFile(e.paths.storePath, []byte(`{"format":2,"items":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrote := false
+	rt.IsTTY = func() bool {
+		if !wrote {
+			wrote = true
+			if err := os.WriteFile(e.paths.storePath, before, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true
+	}
+	var buf bytes.Buffer
+	err := enableTailscaleSyncWithRuntime(rt, []string{"--role", "replica"}, &buf)
+	if !wrote || err == nil || !strings.Contains(err.Error(), "--replace-existing-store") {
+		t.Fatalf("wrote = %v, error = %v, want a refusal", wrote, err)
+	}
+	if cfg, err := loadConfig(); err != nil || cfg.Replica {
+		t.Fatalf("config changed: %+v %v", cfg, err)
+	}
+}
+
+func TestHermesDisableAcceptsAnotherSpellingOfTheHome(t *testing.T) {
+	for _, enableViaLink := range []bool{true, false} {
+		env := newHermesTestEnv(t)
+		link := filepath.Join(env.home, "hermes-link")
+		if err := os.Symlink(env.hermesHome, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		first, second := link, env.hermesHome
+		if !enableViaLink {
+			first, second = second, first
+		}
+		env.writeConfig(t, "model: m\n", 0o600)
+		t.Setenv("HERMES_HOME", first)
+		if code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "A=s/a", "--yes"); code != 0 {
+			t.Fatal(stderr)
+		}
+		t.Setenv("HERMES_HOME", second)
+		code, _, stderr := runFeatureCLI("disable", "hermes")
+		if code != 0 || strings.Contains(stderr, "left ") || strings.Contains(stderr, "elsewhere") {
+			t.Fatalf("via link %v: %d %s", enableViaLink, code, stderr)
+		}
+		if _, err := os.Stat(env.pluginDir()); !os.IsNotExist(err) {
+			t.Fatalf("via link %v: plugin left behind: %v", enableViaLink, err)
+		}
+		if _, err := os.Stat(featureStatePath("hermes")); !os.IsNotExist(err) {
+			t.Fatalf("via link %v: state left behind: %v", enableViaLink, err)
+		}
+	}
+}
+
 func TestTailscalePeersNamedByMagicDNS(t *testing.T) {
 	peers, err := onlineTailscalePeers([]byte(`{"Peer":{
 		"1":{"HostName":"nas","DNSName":"nas.tail.ts.net.","Online":true},
