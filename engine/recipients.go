@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -202,13 +203,35 @@ func handleRecipientsRemove(args []string) {
 		os.Exit(1)
 	}
 	ui.Done("ok", fmt.Sprintf("removed recipient %s", removed.Name))
+	warnRemovedSyncHost(os.Stderr, removed.Name)
+}
+
+// warnRemovedSyncHost says when a removed recipient is still a sync target:
+// every push then fails the recipient count, for all hosts.
+func warnRemovedSyncHost(w io.Writer, name string) {
+	cfg, err := loadConfig()
+	if err != nil || cfg.TailscaleSync == nil || cfg.TailscaleSync.Role != "primary" {
+		return
+	}
+	for _, h := range cfg.TailscaleSync.Hosts {
+		if hostRecipientName(h) == name {
+			fmt.Fprintf(w, "warning: %s is still a sync target, so sync will fail for every host; re-run `omaseal features enable tailscale-sync --role primary --hosts <the others>` or `omaseal features disable tailscale-sync`\n", h)
+			return
+		}
+	}
 }
 
 // addStoreRecipient is the gated add path: presence, rotate, persist
 // config, audit. Tests call this directly so they don't have to go
 // through os.Exit.
 func addStoreRecipient(ctx context.Context, name, pubkey string) error {
-	reason := "add a native-store recipient (" + name + ")"
+	// Validated first, so the prompt only ever shows a real key, in full.
+	parsed, err := validateRecipientPubkey(pubkey)
+	if err != nil {
+		return err
+	}
+	pubkey = parsed.String()
+	reason := "add a native-store recipient (" + name + ", key " + pubkey + ")"
 	hint := "adding a recipient lets another key decrypt every secret; this change is presence-gated"
 	if err := requirePresenceStrict(ctx, reason, hint); err != nil {
 		WriteLog("op=recipients-add name=%s result=denied: %s", sanitizeField(name), sanitizeField(err.Error()))

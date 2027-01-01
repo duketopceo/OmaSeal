@@ -429,13 +429,13 @@ func TestTailscaleFlagAndHostParsing(t *testing.T) {
 		}
 	}
 
-	role, hostValues, yes, err := parseTailscaleEnableFlags([]string{"--role", "primary", "--hosts", "a,b", "--hosts=c", "--yes"})
-	if err != nil || role != "primary" || strings.Join(hostValues, "|") != "a,b|c" || !yes {
-		t.Fatalf("parse flags = role:%q hosts:%v yes:%v err:%v", role, hostValues, yes, err)
+	opt, err := parseTailscaleEnableFlags([]string{"--role", "primary", "--hosts", "a,b", "--hosts=c", "--yes"})
+	if err != nil || opt.role != "primary" || strings.Join(opt.hostValues, "|") != "a,b|c" || !opt.yes || opt.replaceStore {
+		t.Fatalf("parse flags = %+v err:%v", opt, err)
 	}
-	role, _, yes, err = parseTailscaleEnableFlags([]string{"--role=replica", "-y"})
-	if err != nil || role != "replica" || !yes {
-		t.Fatalf("parse equals flags = role:%q yes:%v err:%v", role, yes, err)
+	opt, err = parseTailscaleEnableFlags([]string{"--role=replica", "-y"})
+	if err != nil || opt.role != "replica" || !opt.yes {
+		t.Fatalf("parse equals flags = %+v err:%v", opt, err)
 	}
 	for _, args := range [][]string{
 		{"--role"},
@@ -445,7 +445,7 @@ func TestTailscaleFlagAndHostParsing(t *testing.T) {
 		{"--role", "bogus"},
 		{"--bogus"},
 	} {
-		if _, _, _, err := parseTailscaleEnableFlags(args); err == nil {
+		if _, err := parseTailscaleEnableFlags(args); err == nil {
 			t.Errorf("parseTailscaleEnableFlags(%v) should fail", args)
 		}
 	}
@@ -644,7 +644,7 @@ func TestTailscalePreflightReplicaHosts(t *testing.T) {
 		if pairs[1] != (replicaHostPair{Host: "user@host2", Name: "host2", Pubkey: pub2}) {
 			t.Fatalf("pair 1 = %+v", pairs[1])
 		}
-		wantCall := "ssh -o BatchMode=yes -o ConnectTimeout=10 host1 omaseal recipients list --json"
+		wantCall := "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=10 host1 omaseal recipients list --json"
 		if len(h.calls) == 0 || h.calls[0] != wantCall {
 			t.Fatalf("ssh call = %v, want first %q", h.calls, wantCall)
 		}
@@ -854,7 +854,7 @@ func TestTailscalePrimaryEnableStatusDisable(t *testing.T) {
 	if len(h.adds) != 1 || h.adds[0].Name != "replica-b" || h.adds[0].Pubkey != replicaPub {
 		t.Fatalf("adds = %+v", h.adds)
 	}
-	wantSSH := "ssh -o BatchMode=yes -o ConnectTimeout=10 replica-b omaseal recipients list --json"
+	wantSSH := "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=10 replica-b omaseal recipients list --json"
 	if len(h.calls) == 0 || h.calls[0] != wantSSH {
 		t.Fatalf("first call = %v, want %q", h.calls, wantSSH)
 	}
@@ -904,7 +904,7 @@ func TestTailscalePrimaryEnableStatusDisable(t *testing.T) {
 		"systemctl --user daemon-reload",
 		"systemctl --user enable --now omaseal-sync.path",
 		"systemctl --user enable --now omaseal-sync.timer",
-		"systemctl --user start omaseal-sync.service",
+		"systemctl --user restart omaseal-sync.service",
 	}
 	var systemctlCalls []string
 	for _, c := range h.calls {
@@ -2104,7 +2104,7 @@ func TestTailscalePrimaryReportsInitialSyncFailure(t *testing.T) {
 	h := newPrimaryHarness(t)
 	h.sshDocs["replica-b"] = remoteDocJSON(t, testRecipientPub(t), true, nil)
 	h.systemctlErrFor = func(args []string) error {
-		if args[1] == "start" {
+		if args[1] == "restart" {
 			return errors.New("exit status 1")
 		}
 		return nil

@@ -103,6 +103,9 @@ _CHILD_ENV_ALLOWLIST = (
     "XDG_RUNTIME_DIR",
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
+    # Not a secret. Without it a replica configured by environment alone
+    # reads the wrong backend.
+    "OMASEAL_REPLICA",
     "DBUS_SESSION_BUS_ADDRESS",
 )
 

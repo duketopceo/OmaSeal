@@ -229,14 +229,12 @@ func hermesStatus(detailed bool) featureStatus {
 		return out
 	}
 	add("hermes-yaml", true, "plugins.enabled and secrets.omaseal parsed")
-	binaryPresent := true
-	if _, err := exec.LookPath("omaseal"); err != nil {
-		binaryPresent = false
-		add("omaseal-binary", false, "omaseal not found on PATH")
-	} else {
-		add("omaseal-binary", true, "omaseal found on PATH")
-	}
+	binaryPresent, binaryDetail := hermesBinary(view.BinaryPath)
+	add("omaseal-binary", binaryPresent, binaryDetail)
 	add("plugin-enabled", view.PluginEnabled, enabledDetail(view.PluginEnabled, "omaseal is in plugins.enabled", "omaseal is not in plugins.enabled"))
+	if view.PluginDisabled {
+		add("plugin-not-disabled", false, "omaseal is also in plugins.disabled; remove it there")
+	}
 	secretOK := view.SecretPresent && view.SecretEnabled
 	secretDetail := "secrets.omaseal is enabled"
 	if !view.SecretPresent {
@@ -245,8 +243,22 @@ func hermesStatus(detailed bool) featureStatus {
 		secretDetail = "secrets.omaseal.enabled is not true"
 	}
 	add("secrets-config", secretOK, secretDetail)
-	envOK := len(view.Env) > 0 && !view.EnvUnsupported
-	envDetail := fmt.Sprintf("%d env mapping(s)", len(view.Env))
+	// Count what the plugin will accept; it skips the rest with a warning.
+	usable := 0
+	var invalid []string
+	for name, raw := range view.Env {
+		if _, err := normalizeHermesRef(raw); err != nil || !hermesEnvNameRE.MatchString(name) {
+			invalid = append(invalid, name)
+		} else {
+			usable++
+		}
+	}
+	sort.Strings(invalid)
+	envOK := usable > 0 && !view.EnvUnsupported
+	envDetail := fmt.Sprintf("%d env mapping(s)", usable)
+	if len(invalid) > 0 {
+		envDetail += "; skipped as invalid: " + printableOnly(strings.Join(invalid, ", "))
+	}
 	if view.EnvUnsupported {
 		envDetail = "secrets.omaseal.env uses an unsupported shape"
 	} else if len(view.Env) == 0 {
@@ -261,16 +273,19 @@ func hermesStatus(detailed bool) featureStatus {
 		out.Summary = "not configured (run `omaseal features enable hermes`)"
 		return out
 	}
-	if view.PluginEnabled && secretOK && envOK && pluginOK && binaryPresent {
+	if view.PluginEnabled && !view.PluginDisabled && secretOK && envOK && pluginOK && binaryPresent {
 		out.Enabled = true
 		out.State = "enabled"
-		out.Summary = fmt.Sprintf("enabled with %d env mapping(s)", len(view.Env))
+		out.Summary = fmt.Sprintf("enabled with %d env mapping(s)", usable)
 		return out
 	}
 	out.State = "degraded"
 	reasons := []string{}
 	if !view.PluginEnabled {
 		reasons = append(reasons, "plugin not enabled")
+	}
+	if view.PluginDisabled {
+		reasons = append(reasons, "omaseal is in plugins.disabled")
 	}
 	if !secretOK {
 		reasons = append(reasons, "secrets.omaseal not enabled")
@@ -282,10 +297,39 @@ func hermesStatus(detailed bool) featureStatus {
 		reasons = append(reasons, "plugin files need attention")
 	}
 	if !binaryPresent {
-		reasons = append(reasons, "omaseal binary not on PATH")
+		if view.BinaryPath == "" {
+			reasons = append(reasons, "omaseal binary not on PATH")
+		} else {
+			reasons = append(reasons, "omaseal binary_path is not executable")
+		}
 	}
 	out.Summary = "degraded: " + strings.Join(reasons, ", ")
 	return out
+}
+
+// hermesBinary finds omaseal the way the plugin does: an executable
+// binary_path wins, and a configured one that is not executable is not
+// replaced by a search of PATH.
+func hermesBinary(configured string) (bool, string) {
+	if configured == "" {
+		if _, err := exec.LookPath("omaseal"); err != nil {
+			return false, "omaseal not found on PATH"
+		}
+		return true, "omaseal found on PATH"
+	}
+	path := configured
+	if rest, ok := strings.CutPrefix(path, "~/"); ok {
+		if home, err := os.UserHomeDir(); err == nil {
+			path = filepath.Join(home, rest)
+		}
+	}
+	if !strings.ContainsRune(path, os.PathSeparator) {
+		path = "." + string(os.PathSeparator) + path
+	}
+	if _, err := exec.LookPath(path); err != nil {
+		return false, "secrets.omaseal.binary_path is not an executable file: " + printableOnly(configured)
+	}
+	return true, "using secrets.omaseal.binary_path"
 }
 
 func enabledDetail(ok bool, yes, no string) string {
@@ -343,7 +387,14 @@ func promptLine(question string) (string, error) {
 
 func mergeHermesMappings(existing map[string]string, explicit []hermesEnvMapping) (map[string]string, error) {
 	merged := map[string]string{}
+	replaced := map[string]bool{}
+	for _, m := range explicit {
+		replaced[m.Name] = true
+	}
 	for name, raw := range existing {
+		if replaced[name] {
+			continue
+		}
 		if !hermesEnvNameRE.MatchString(name) {
 			return nil, fmt.Errorf("existing secrets.omaseal.env variable %q is invalid; fix it before enabling", name)
 		}
@@ -514,6 +565,9 @@ func enableHermesFeature(args []string, progress io.Writer) (retErr error) {
 	if !verify.PluginEnabled || !verify.SecretEnabled || verify.EnvUnsupported {
 		return errors.New("verify Hermes config: omaseal did not remain enabled")
 	}
+	if verify.PluginDisabled {
+		fmt.Fprintf(progress, "  warning: omaseal is also in plugins.disabled in %s, so Hermes may not load it; remove it there\n", configPath)
+	}
 	for _, m := range mappings {
 		if verify.Env[m.Name] != m.Ref {
 			return fmt.Errorf("verify Hermes config: mapping %s did not persist", m.Name)
@@ -529,12 +583,45 @@ func enableHermesFeature(args []string, progress io.Writer) (retErr error) {
 	return nil
 }
 
+// hermesOwnedPaths returns the recorded plugin files of one Hermes home,
+// matched by spelling or, for a home reached by another spelling, by where
+// its directory resolved at install. Only the home is resolved: following a
+// symlinked plugin directory would claim another home's files.
+func hermesOwnedPaths(st featureOwnedState, home string) []string {
+	dir := hermesPluginPathAt(filepath.Clean(home))
+	realHome, err := resolveDir(filepath.Clean(home))
+	resolved := hermesPluginPathAt(realHome)
+	var out []string
+	for _, p := range ownedPaths(st) {
+		if filepath.Dir(p) == dir || (err == nil && st.Dirs[p] == resolved) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func otherHermesConfigs(st featureOwnedState) []string {
+	var out []string
+	for p := range st.Dirs {
+		if filepath.Base(p) == "config.yaml" {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // installHermesPlugin installs or upgrades the embedded plugin while refusing
 // to overwrite a non-managed or user-edited copy. It returns a rollback that
 // restores files if persisting ownership state fails after the writes.
 func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer) (external bool, rollback func() error, err error) {
-	// Before any write: a swapped home must not receive files either.
-	if err := st.checkNotRelocated(); err != nil {
+	// Before any write: a swapped home must not receive files either. Another
+	// home that moved is not this command's concern.
+	mine := featureOwnedState{Files: map[string]string{}, Dirs: st.Dirs}
+	for _, p := range hermesOwnedPaths(*st, home) {
+		mine.Files[p] = st.Files[p]
+	}
+	if err := mine.checkNotRelocated(); err != nil {
 		return false, nil, fmt.Errorf("%w; refusing to write to it", err)
 	}
 	dir := hermesPluginPathAt(home)
@@ -687,6 +774,12 @@ func disableHermesFeature(args []string, progress io.Writer) (retErr error) {
 			return err
 		}
 		if string(updated) != string(data) {
+			// This removes the whole block, including anything added by hand.
+			backup, err := writeBackupCopy(configPath, "omaseal-bak", data, mode)
+			if err != nil {
+				return fmt.Errorf("%w; nothing was changed", err)
+			}
+			fmt.Fprintf(progress, "  saved the previous config to %s\n", backup)
 			if err := writeFileMode(configPath, updated, mode); err != nil {
 				return err
 			}
@@ -699,8 +792,10 @@ func disableHermesFeature(args []string, progress io.Writer) (retErr error) {
 	} else {
 		return statErr
 	}
-	managedBefore := len(st.Files)
-	left, errs := removeManagedFiles(&st, ownedPaths(st))
+	// One state file covers every Hermes home; only this one is cleaned up.
+	mine := hermesOwnedPaths(st, home)
+	managedBefore := len(mine)
+	left, errs := removeManagedFiles(&st, mine)
 	for _, p := range left {
 		fmt.Fprintf(progress, "  left %s in place (modified after install)\n", p)
 	}
@@ -724,7 +819,22 @@ func disableHermesFeature(args []string, progress io.Writer) (retErr error) {
 	} else if err == nil && info.Mode()&os.ModeSymlink != 0 {
 		fmt.Fprintf(progress, "  left external plugin symlink %s in place\n", dir)
 	}
-	if err := removeFeatureState("hermes"); err != nil {
+	// Files left in place stay the user's; forget them, and keep the records
+	// that belong to other homes.
+	for _, p := range mine {
+		delete(st.Files, p)
+		delete(st.Dirs, p)
+	}
+	delete(st.Dirs, configPath)
+	if len(st.Files) == 0 && len(st.Dirs) == 0 {
+		err = removeFeatureState("hermes")
+	} else {
+		err = saveFeatureState("hermes", st)
+		for _, other := range otherHermesConfigs(st) {
+			fmt.Fprintf(progress, "  still configured elsewhere: %s (run disable with that HERMES_HOME)\n", other)
+		}
+	}
+	if err != nil {
 		return err
 	}
 	if len(left) == 0 && managedBefore > 0 {

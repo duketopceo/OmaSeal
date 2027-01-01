@@ -278,7 +278,7 @@ var cliSpecs = []cmdSpec{
 	{path: "features status", use: "[name]", short: "Show feature status and checks", flags: []string{"json|machine-readable output"},
 		legacy: []string{"features", "status"}},
 	{path: "features enable", use: "<name> [flags]", short: "Enable or configure a feature",
-		flags:  []string{"env=|hermes: NAME=service/account mapping (repeatable)", "role=|tailscale-sync: primary or replica", "hosts=|tailscale-sync primary: replica SSH hosts (repeatable)", "yes|never prompt"},
+		flags:  []string{"env=|hermes: NAME=service/account mapping (repeatable)", "role=|tailscale-sync: primary or replica", "hosts=|tailscale-sync primary: replica SSH hosts (repeatable)", "replace-existing-store|tailscale-sync replica: back up a store that holds items, then proceed", "yes|never prompt"},
 		legacy: []string{"features", "enable"}},
 	{path: "features disable", use: "<name>", short: "Disable a feature and remove managed files",
 		legacy: []string{"features", "disable"}},

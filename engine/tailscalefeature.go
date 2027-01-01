@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 //go:embed assets/sync/omaseal-sync
@@ -45,7 +46,7 @@ func defaultTailscaleRuntime() *tailscaleRuntime {
 		GOOS: runtime.GOOS,
 		Run: func(name string, args ...string) ([]byte, []byte, error) {
 			timeout := 30 * time.Second
-			if name == "systemctl" && len(args) > 1 && args[1] == "start" {
+			if name == "systemctl" && len(args) > 1 && (args[1] == "start" || args[1] == "restart") {
 				// Waits for a oneshot sync; systemd's own deadline is shorter.
 				timeout = time.Hour
 			}
@@ -87,6 +88,7 @@ func tailscaleSyncFeatureDef() featureDef {
   --role primary|replica  primary (Linux writer) or read-only replica
   --hosts HOST[,HOST]     replica SSH hosts for a primary (repeatable)
   --yes                   Never prompt; requires --role (and --hosts for primary)
+  --replace-existing-store  replica: back up a store that holds items, then proceed
 Replica enable prints this machine's age public key for the primary.
 ` + "Usage: omaseal features disable tailscale-sync",
 		Status:  tailscaleSyncStatus,
@@ -167,47 +169,61 @@ func parseHostList(values []string) ([]string, error) {
 	return out, nil
 }
 
-func parseTailscaleEnableFlags(args []string) (role string, hostValues []string, yes bool, err error) {
+type tailscaleEnableOptions struct {
+	role       string
+	hostValues []string
+	yes        bool
+	// replaceStore lets replica setup proceed on a store that holds items,
+	// after backing it up.
+	replaceStore bool
+}
+
+func parseTailscaleEnableFlags(args []string) (opt tailscaleEnableOptions, err error) {
+	var role string
+	var hostValues []string
+	var yes, replaceStore bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "--yes" || a == "-y":
 			yes = true
+		case a == "--replace-existing-store":
+			replaceStore = true
 		case a == "--role":
 			if i+1 >= len(args) {
-				return "", nil, false, errors.New("--role requires primary or replica")
+				return opt, errors.New("--role requires primary or replica")
 			}
 			i++
 			if role != "" {
-				return "", nil, false, errors.New("--role may only be given once")
+				return opt, errors.New("--role may only be given once")
 			}
 			role = args[i]
 		case strings.HasPrefix(a, "--role="):
 			if role != "" {
-				return "", nil, false, errors.New("--role may only be given once")
+				return opt, errors.New("--role may only be given once")
 			}
 			role = strings.TrimPrefix(a, "--role=")
 		case a == "--hosts":
 			if i+1 >= len(args) {
-				return "", nil, false, errors.New("--hosts requires a host or comma-separated hosts")
+				return opt, errors.New("--hosts requires a host or comma-separated hosts")
 			}
 			i++
 			hostValues = append(hostValues, args[i])
 		case strings.HasPrefix(a, "--hosts="):
 			hostValues = append(hostValues, strings.TrimPrefix(a, "--hosts="))
 		case a == "-h" || a == "--help":
-			return "", nil, false, errors.New("usage: omaseal features enable tailscale-sync --role primary|replica [--hosts HOST[,HOST]] [--yes]")
+			return opt, errors.New("usage: omaseal features enable tailscale-sync --role primary|replica [--hosts HOST[,HOST]] [--yes] [--replace-existing-store]")
 		default:
-			return "", nil, false, fmt.Errorf("unknown flag %q", a)
+			return opt, fmt.Errorf("unknown flag %q", a)
 		}
 	}
 	if role != "" {
 		role, err = parseTailscaleRole(role)
 		if err != nil {
-			return "", nil, false, err
+			return opt, err
 		}
 	}
-	return role, hostValues, yes, nil
+	return tailscaleEnableOptions{role: role, hostValues: hostValues, yes: yes, replaceStore: replaceStore}, nil
 }
 
 func enableTailscaleSyncFeature(args []string, progress io.Writer) error {
@@ -215,10 +231,11 @@ func enableTailscaleSyncFeature(args []string, progress io.Writer) error {
 }
 
 func enableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progress io.Writer) error {
-	role, hostValues, yes, err := parseTailscaleEnableFlags(args)
+	opt, err := parseTailscaleEnableFlags(args)
 	if err != nil {
 		return err
 	}
+	role, hostValues, yes := opt.role, opt.hostValues, opt.yes
 	hosts, err := parseHostList(hostValues)
 	if err != nil {
 		return err
@@ -247,8 +264,11 @@ func enableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progres
 		if len(hosts) > 0 {
 			return errors.New("a replica does not accept --hosts; pass this replica's public key to the primary")
 		}
-		return enableTailscaleReplica(rt, progress)
+		return enableTailscaleReplica(rt, opt.replaceStore, progress)
 	case "primary":
+		if opt.replaceStore {
+			return errors.New("--replace-existing-store applies to --role replica only")
+		}
 		if rt.GOOS != "linux" {
 			return fmt.Errorf("tailscale-sync primary is supported on Linux only (got %s); the sync script needs bash 4; use --role replica on macOS", rt.GOOS)
 		}
@@ -258,7 +278,7 @@ func enableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progres
 	}
 }
 
-func enableTailscaleReplica(rt *tailscaleRuntime, progress io.Writer) (retErr error) {
+func enableTailscaleReplica(rt *tailscaleRuntime, replaceStore bool, progress io.Writer) (retErr error) {
 	lock, err := acquireFeatureOperationLock("tailscale-sync")
 	if err != nil {
 		return err
@@ -282,6 +302,14 @@ func enableTailscaleReplica(rt *tailscaleRuntime, progress io.Writer) (retErr er
 	ns.replica = true
 	// A replica always keeps its identity in identity.age, never the OS keyring.
 	ns.ids = fileIdentityHolder{dir: ns.dir}
+	// Once this machine is a replica, the primary's pushes replace store.json.
+	// Refuse before anything changes, including creating an identity.
+	alreadyReplica := replicaEnabled(cfg) || (cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "replica")
+	if !alreadyReplica && !replaceStore {
+		if err := refuseStoreWithItems(ns); err != nil {
+			return err
+		}
+	}
 	var pub string
 	if rt.IsTTY() {
 		if err := ns.ensureInit(); err != nil {
@@ -306,6 +334,29 @@ func enableTailscaleReplica(rt *tailscaleRuntime, progress io.Writer) (retErr er
 		}
 		pub = parsed.String()
 	}
+	// Held until replica mode is saved, so no write lands between the backup
+	// and the switch.
+	if err := os.MkdirAll(ns.dir, 0o700); err != nil {
+		return err
+	}
+	storeLock, err := os.OpenFile(filepath.Join(ns.dir, nativeLockFile), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer storeLock.Close()
+	if err := lockFile(storeLock, lockExclusive); err != nil {
+		return err
+	}
+	defer unlockFile(storeLock)
+	if !alreadyReplica {
+		if !replaceStore {
+			if err := refuseStoreWithItems(ns); err != nil {
+				return err
+			}
+		} else if err := backupStoreBeforeReplica(ns, progress); err != nil {
+			return err
+		}
+	}
 	if st.ReplicaBefore == nil {
 		prior := cfg.Replica
 		st.ReplicaBefore = &prior
@@ -325,6 +376,42 @@ func enableTailscaleReplica(rt *tailscaleRuntime, progress io.Writer) (retErr er
 	fmt.Fprintf(progress, "  public recipient key: %s\n", pub)
 	fmt.Fprintln(progress, "  add it on the primary: omaseal recipients add <key> --name <this-host>")
 	fmt.Fprintln(progress, "  or run primary setup with this host in --hosts")
+	return nil
+}
+
+// refuseStoreWithItems fails when store.json holds items, or cannot be read
+// well enough to tell.
+func refuseStoreWithItems(ns *nativeStore) error {
+	const retry = "re-run with --replace-existing-store to save a private backup and continue"
+	path := filepath.Join(ns.dir, nativeStoreFile)
+	d, err := ns.read()
+	if err != nil {
+		return fmt.Errorf("cannot read %s, which the primary's first push would replace: %w; %s", path, err, retry)
+	}
+	if len(d.Items) > 0 {
+		return fmt.Errorf("%s holds %d item(s) and the primary's first push would replace it; nothing was changed. Move them to the primary first, or %s", path, len(d.Items), retry)
+	}
+	return nil
+}
+
+func backupStoreBeforeReplica(ns *nativeStore, progress io.Writer) error {
+	path := filepath.Join(ns.dir, nativeStoreFile)
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	backup, err := writeBackupCopy(path, "before-replica", raw, 0o600)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(progress, "  backed up the existing store to %s\n", backup)
+	fmt.Fprintln(progress, "  keep this machine's identity: the backup is encrypted to it")
 	return nil
 }
 
@@ -458,6 +545,12 @@ func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, prog
 	if err != nil {
 		return err
 	}
+	// These are written into unit files, where a newline starts a new line.
+	for _, path := range []string{paths.script, paths.storePath, paths.systemdDir} {
+		if strings.IndexFunc(path, unicode.IsControl) >= 0 {
+			return fmt.Errorf("path %q contains a control character; fix HOME, XDG_STATE_HOME or XDG_CONFIG_HOME", path)
+		}
+	}
 	// Validate every local target before registering recipients, so a
 	// pre-existing unmanaged unit or script cannot leave half-paired state.
 	st, err := loadFeatureState("tailscale-sync")
@@ -498,9 +591,10 @@ func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, prog
 			}
 		}
 		if skip {
-			fmt.Fprintf(progress, "  %s already registered as %s\n", p.Host, p.Name)
+			fmt.Fprintf(progress, "  %s already registered as %s, key %s\n", p.Host, p.Name, p.Pubkey)
 		} else {
-			fmt.Fprintf(progress, "  preflight ok: %s (%s, read-only replica)\n", p.Host, p.Name)
+			fmt.Fprintf(progress, "  preflight ok: %s (%s, read-only replica), key %s\n", p.Host, p.Name, p.Pubkey)
+			fmt.Fprintf(progress, "    compare it with `omaseal recipients local` on %s\n", p.Host)
 		}
 	}
 	var added, failures []string
@@ -558,6 +652,10 @@ func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, prog
 		}
 		return saveErr
 	}
+	var previousHosts []string
+	if cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "primary" {
+		previousHosts = cfg.TailscaleSync.Hosts
+	}
 	cfg.TailscaleSync = &tailscaleSyncConfig{Role: "primary", Hosts: append([]string{}, hosts...)}
 	if err := saveConfig(cfg); err != nil {
 		return fmt.Errorf("save config: %w", err)
@@ -572,14 +670,38 @@ func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, prog
 		}
 	}
 	// Registering recipients changed the store before the watcher existed, so
-	// push once now instead of waiting for the next change or timer.
-	if _, _, err := rt.Run("systemctl", "--user", "start", "omaseal-sync.service"); err != nil {
+	// push once now instead of waiting for the next change or timer. restart,
+	// not start: a run already in progress still has the old host list, and
+	// start would only join it.
+	if _, _, err := rt.Run("systemctl", "--user", "restart", "omaseal-sync.service"); err != nil {
 		return fmt.Errorf("initial sync failed: %w; units are installed and the timer will retry. Check `journalctl --user -u omaseal-sync.service`, then run `systemctl --user start omaseal-sync.service`", err)
 	}
 	fmt.Fprintf(progress, "  installed sync script at %s\n", paths.script)
 	fmt.Fprintf(progress, "  installed and enabled systemd user units in %s\n", paths.systemdDir)
 	fmt.Fprintf(progress, "  primary sync configured for %s\n", strings.Join(hosts, ", "))
+	reportDroppedHosts(progress, previousHosts, hosts, cfg.Recipients)
 	return nil
+}
+
+// reportDroppedHosts names recipients that are no longer synced but can
+// still decrypt every secret.
+func reportDroppedHosts(progress io.Writer, previous, current []string, recipients []namedRecipient) {
+	kept := map[string]bool{}
+	for _, h := range current {
+		kept[hostRecipientName(h)] = true
+	}
+	for _, h := range previous {
+		name := hostRecipientName(h)
+		if kept[name] {
+			continue
+		}
+		for _, r := range recipients {
+			if r.Name == name {
+				fmt.Fprintf(progress, "  %s is no longer synced but can still decrypt; remove it with: omaseal recipients rm %s\n", h, name)
+				break
+			}
+		}
+	}
 }
 
 type tailscalePeer struct {
@@ -603,15 +725,17 @@ type tailscalePeerChoice struct {
 	Name string
 }
 
+// tailscalePeerHost names a peer by the MagicDNS name Tailscale assigned,
+// which is unique. HostName is whatever the peer reports about itself.
 func tailscalePeerHost(p tailscalePeer) string {
-	if h := strings.TrimSpace(p.HostName); h != "" {
-		return h
-	}
 	dns := strings.TrimSuffix(strings.TrimSpace(p.DNSName), ".")
 	if i := strings.IndexByte(dns, '.'); i > 0 {
-		return dns[:i]
+		dns = dns[:i]
 	}
-	return dns
+	if dns != "" {
+		return dns
+	}
+	return strings.TrimSpace(p.HostName)
 }
 
 func onlineTailscalePeers(data []byte) ([]tailscalePeerChoice, error) {
@@ -714,6 +838,29 @@ func choosePrimaryHosts(rt *tailscaleRuntime, progress io.Writer) ([]string, err
 	return hosts, nil
 }
 
+// tailscaleSSHOptions pins the settings a user's ssh_config must not loosen:
+// no prompts, no unknown host keys, and nothing forwarded to the replica.
+// Keep in step with assets/sync/omaseal-sync.
+func tailscaleSSHOptions() []string {
+	return []string{
+		"-o", "BatchMode=yes",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "ForwardAgent=no",
+		"-o", "ForwardX11=no",
+		"-o", "ClearAllForwardings=yes",
+	}
+}
+
+func sshHostKeyHint(host, stderr string) string {
+	switch {
+	case strings.Contains(stderr, "REMOTE HOST IDENTIFICATION HAS CHANGED"):
+		return "the host key for " + host + " changed. Find out why before removing the old key with `ssh-keygen -R`."
+	case strings.Contains(stderr, "Host key verification failed"):
+		return "the host key for " + host + " is not in known_hosts. Run `ssh " + host + "` once in a terminal and accept it only if the fingerprint matches the one `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on that machine."
+	}
+	return ""
+}
+
 type replicaHostPair struct {
 	Host   string
 	Name   string
@@ -739,11 +886,15 @@ func preflightReplicaHosts(rt *tailscaleRuntime, hosts []string, localPub string
 	names := map[string]string{}
 	keys := map[string]string{}
 	for _, host := range hosts {
-		stdout, stderr, err := rt.Run("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, "omaseal", "recipients", "list", "--json")
+		args := append(tailscaleSSHOptions(), "-o", "ConnectTimeout=10", host, "omaseal", "recipients", "list", "--json")
+		stdout, stderr, err := rt.Run("ssh", args...)
 		if err != nil {
-			msg := strings.TrimSpace(string(stderr))
+			msg := strings.TrimSpace(printableOnly(string(stderr)))
 			if msg == "" {
 				msg = err.Error()
+			}
+			if hint := sshHostKeyHint(host, msg); hint != "" {
+				msg += "\n  " + hint
 			}
 			return nil, fmt.Errorf("preflight %s: ssh failed: %s", host, msg)
 		}
@@ -756,7 +907,7 @@ func preflightReplicaHosts(rt *tailscaleRuntime, hosts []string, localPub string
 		}
 		parsed, err := validateRecipientPubkey(doc.Local)
 		if err != nil {
-			return nil, fmt.Errorf("preflight %s: invalid replica public key: %w", host, err)
+			return nil, fmt.Errorf("preflight %s: invalid replica public key: %s", host, printableOnly(err.Error()))
 		}
 		pub := parsed.String()
 		if localPub != "" && pub == localPub {
@@ -1232,5 +1383,14 @@ func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progre
 		}
 	}
 	fmt.Fprintln(progress, "  tailscale-sync disabled; prior replica flag restored")
+	if role == "replica" {
+		if replicaEnabled(cfg) {
+			fmt.Fprintln(progress, "  replica mode is still on here, so the primary can still push to this machine")
+		} else {
+			fmt.Fprintln(progress, "  this store is writable again; the primary's pushes are now refused and its sync reports an error")
+		}
+		fmt.Fprintln(progress, "  on the primary: re-run `omaseal features enable tailscale-sync --role primary --hosts <the others>`")
+		fmt.Fprintln(progress, "  (or `omaseal features disable tailscale-sync` if there are none), then `omaseal recipients rm <this-host>`")
+	}
 	return nil
 }

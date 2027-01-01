@@ -403,6 +403,22 @@ class OmasealSourceTest(unittest.TestCase):
         # OmaSeal's native store lives under XDG_STATE_HOME when set.
         self.assertIn("XDG_STATE_HOME", keys)
 
+    def test_child_env_keeps_replica_mode(self) -> None:
+        binary, _, env_dump = write_fake(
+            self.tmp, table={"svc/acct": {"value": SECRET}}
+        )
+        old = os.environ.get("OMASEAL_REPLICA")
+        os.environ["OMASEAL_REPLICA"] = "1"
+        try:
+            result = self.source.fetch(self.cfg(binary_path=str(binary)), self.tmp)
+        finally:
+            if old is None:
+                os.environ.pop("OMASEAL_REPLICA", None)
+            else:
+                os.environ["OMASEAL_REPLICA"] = old
+        self.assertTrue(result.ok, result.error)
+        self.assertIn("OMASEAL_REPLICA", json.loads(env_dump.read_text())["keys"])
+
     # -- fail closed on OmaSeal policy errors ------------------------------
 
     def test_agent_locked_fails_closed(self) -> None:

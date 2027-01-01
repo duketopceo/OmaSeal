@@ -11,7 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
+	"time"
+	"unicode"
 )
 
 // featureOwnedState records which files OmaSeal wrote for an optional feature.
@@ -151,7 +152,7 @@ func acquireFeatureOperationLock(name string) (*featureOperationLock, error) {
 		_ = f.Close()
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(f, lockExclusive); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("locking %s: %w", path, err)
 	}
@@ -162,7 +163,7 @@ func (l *featureOperationLock) Close() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
-	unlockErr := syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
+	unlockErr := unlockFile(l.file)
 	closeErr := l.file.Close()
 	l.file = nil
 	return errors.Join(unlockErr, closeErr)
@@ -497,6 +498,55 @@ func restoreManagedFileSnapshots(snaps []managedFileSnapshot) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// writeBackupCopy saves data beside path under a new timestamped name with
+// the given mode, never replacing an existing file, and reads it back before
+// returning the backup's path.
+func writeBackupCopy(path, label string, data []byte, mode os.FileMode) (string, error) {
+	base := path + "." + label + "-" + time.Now().UTC().Format("20060102T150405Z")
+	name := base
+	var f *os.File
+	for i := 2; ; i++ {
+		var err error
+		f, err = os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) || i > 100 {
+			return "", fmt.Errorf("create backup: %w", err)
+		}
+		name = fmt.Sprintf("%s-%d", base, i)
+	}
+	_, err := f.Write(data)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err == nil {
+		var got []byte
+		if got, err = os.ReadFile(name); err == nil && !bytes.Equal(got, data) {
+			err = errors.New("backup does not match the original")
+		}
+	}
+	if err != nil {
+		_ = os.Remove(name)
+		return "", fmt.Errorf("write backup %s: %w", name, err)
+	}
+	return name, nil
+}
+
+// printableOnly drops control characters, so text from another machine
+// cannot drive this terminal.
+func printableOnly(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' || unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, s)
 }
 
 func ownedPaths(st featureOwnedState) []string {

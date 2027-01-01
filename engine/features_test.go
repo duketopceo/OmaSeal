@@ -1253,12 +1253,17 @@ func TestHermesFeatureStateSaveFailureRollsBackAndRetries(t *testing.T) {
 		if err := os.MkdirAll(featuresDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		// The operation lock must already exist, or enable fails opening it,
+		// before any plugin file is written.
+		if err := os.WriteFile(filepath.Join(featuresDir, "hermes.lock"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Chmod(featuresDir, 0o555); err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.Chmod(featuresDir, 0o700) })
 		code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "API_KEY=svc/acct", "--yes")
-		if code != 1 || !strings.Contains(stderr, "permission denied") {
+		if code != 1 || !strings.Contains(stderr, "permission denied") || !strings.Contains(stderr, "hermes.json") {
 			t.Fatalf("enable with unwritable state dir: code=%d stderr=%s", code, stderr)
 		}
 		names, err := hermesEmbeddedNames()

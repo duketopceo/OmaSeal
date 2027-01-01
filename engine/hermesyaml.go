@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -25,6 +26,8 @@ type hermesSecretView struct {
 	Env             map[string]string
 	EnvUnsupported  bool
 	OverrideEnabled bool
+	PluginDisabled  bool
+	BinaryPath      string
 }
 
 func yamlIndent(raw string) (int, error) {
@@ -349,7 +352,10 @@ func parseInlineYAMLList(s string) ([]string, bool, error) {
 		}
 		cur.WriteRune(r)
 	}
-	items = append(items, stripYAMLScalar(cur.String()))
+	// A trailing comma ends the list; it is not an empty last entry.
+	if strings.TrimSpace(cur.String()) != "" {
+		items = append(items, stripYAMLScalar(cur.String()))
+	}
 	return items, true, nil
 }
 
@@ -393,6 +399,94 @@ func ensureTrailingNewline(s string) string {
 	return s + "\n"
 }
 
+// checkHermesKeys refuses duplicated keys among the ones this editor manages:
+// YAML loaders use the last one and the editor would change the first. With
+// refuseMerge it also refuses "<<" beside them, because writing a key there
+// would override the inherited value instead of adding to it.
+func checkHermesKeys(lines []string, refuseMerge bool) error {
+	type span struct{ start, end int }
+	check := func(s span, indent int, where string, keys ...string) error {
+		seen := map[string]int{}
+		for i := s.start; i < s.end; i++ {
+			if isYAMLBlankOrComment(lines[i]) {
+				continue
+			}
+			ind, err := yamlIndent(lines[i])
+			if err != nil {
+				return err
+			}
+			if ind != indent {
+				continue
+			}
+			key, _, ok := yamlLineKey(lines[i])
+			if !ok {
+				continue
+			}
+			if key == "<<" && refuseMerge {
+				return fmt.Errorf("%s uses a YAML merge key (<<); write its settings out before enabling Hermes", where)
+			}
+			seen[key]++
+		}
+		for _, k := range keys {
+			if seen[k] > 1 {
+				return fmt.Errorf("%s has more than one %q key; merge them before changing the Hermes config", where, k)
+			}
+		}
+		return nil
+	}
+	// block returns the children of a key and their indentation.
+	block := func(s span, indent int, key string) (span, int, bool, error) {
+		idx, end, _, _, found, err := childKeyRange(lines, s.start, s.end, indent, key)
+		if err != nil || !found {
+			return span{}, 0, false, err
+		}
+		child, err := firstChildIndent(lines, idx+1, end, nil)
+		if err != nil || child <= indent {
+			// An indentless list, or no children: no mapping to check.
+			return span{}, 0, false, err
+		}
+		return span{idx + 1, end}, child, true, nil
+	}
+	root := span{0, len(lines)}
+	if err := check(root, 0, "the config root", "plugins", "secrets"); err != nil {
+		return err
+	}
+	plugins, ind, ok, err := block(root, 0, "plugins")
+	if err != nil {
+		return err
+	}
+	if ok {
+		if err := check(plugins, ind, "plugins", "enabled", "disabled"); err != nil {
+			return err
+		}
+	}
+	secrets, ind, ok, err := block(root, 0, "secrets")
+	if err != nil || !ok {
+		return err
+	}
+	if err := check(secrets, ind, "secrets", "omaseal"); err != nil {
+		return err
+	}
+	omaseal, ind, ok, err := block(secrets, ind, "omaseal")
+	if err != nil || !ok {
+		return err
+	}
+	if err := check(omaseal, ind, "secrets.omaseal", "enabled", "env", "binary_path", "override_existing"); err != nil {
+		return err
+	}
+	env, ind, ok, err := block(omaseal, ind, "env")
+	if err != nil || !ok {
+		return err
+	}
+	var names []string
+	for i := env.start; i < env.end; i++ {
+		if key, _, ok := yamlLineKey(lines[i]); ok {
+			names = append(names, key)
+		}
+	}
+	return check(env, ind, "secrets.omaseal.env", names...)
+}
+
 // parseHermesSecretView reads only the keys the feature owns. It never needs
 // values from the OmaSeal store; refs are names, not secrets.
 func parseHermesSecretView(data []byte) (hermesSecretView, error) {
@@ -400,6 +494,9 @@ func parseHermesSecretView(data []byte) (hermesSecretView, error) {
 	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 	if strings.TrimSpace(string(data)) == "" {
 		return view, nil
+	}
+	if err := checkHermesKeys(lines, false); err != nil {
+		return view, err
 	}
 	pIdx, pEnd, pInline, _, pFound, err := topKeyRange(lines, "plugins")
 	if err != nil {
@@ -412,29 +509,12 @@ func parseHermesSecretView(data []byte) (hermesSecretView, error) {
 		}
 		if strings.TrimSpace(pInline) != "" && !isYAMLNull(pInline) {
 			// Inline plugins map: no enabled list we can safely edit.
-		} else if eIdx, eEnd, eInline, _, eFound, err := childKeyRange(lines, pIdx+1, pEnd, base, "enabled"); err != nil {
-			return view, err
-		} else if eFound {
-			items, ok, err := parseInlineYAMLList(eInline)
-			if err != nil {
+		} else {
+			if view.PluginEnabled, err = hermesListHasOmaseal(lines, pIdx+1, pEnd, base, "enabled"); err != nil {
 				return view, err
 			}
-			if ok {
-				for _, item := range items {
-					if item == "omaseal" {
-						view.PluginEnabled = true
-					}
-				}
-			} else if eInline == "" && eEnd > eIdx+1 {
-				for i := eIdx + 1; i < eEnd; i++ {
-					t := strings.TrimSpace(lines[i])
-					if strings.HasPrefix(t, "-") {
-						rest, _ := splitYAMLComment(t[1:])
-						if stripYAMLScalar(rest) == "omaseal" {
-							view.PluginEnabled = true
-						}
-					}
-				}
+			if view.PluginDisabled, err = hermesListHasOmaseal(lines, pIdx+1, pEnd, base, "disabled"); err != nil {
+				return view, err
 			}
 		}
 	}
@@ -485,6 +565,11 @@ func parseHermesSecretView(data []byte) (hermesSecretView, error) {
 		view.OverrideEnabled = strings.EqualFold(stripYAMLScalar(ovInline), "true")
 		_ = ovIdx
 	}
+	if _, _, binInline, _, binFound, err := childKeyRange(lines, oIdx+1, oEnd, oBase, "binary_path"); err != nil {
+		return view, err
+	} else if binFound && !isYAMLNull(binInline) {
+		view.BinaryPath = strings.TrimSpace(stripYAMLScalar(binInline))
+	}
 	envIdx, envEnd, envInline, _, envFound, err := childKeyRange(lines, oIdx+1, oEnd, oBase, "env")
 	if err != nil {
 		return view, err
@@ -524,6 +609,27 @@ func parseHermesSecretView(data []byte) (hermesSecretView, error) {
 		view.Env[k] = stripYAMLScalar(val)
 	}
 	return view, nil
+}
+
+// hermesListHasOmaseal reports whether the list under key names omaseal.
+func hermesListHasOmaseal(lines []string, start, end, base int, key string) (bool, error) {
+	idx, last, inline, _, found, err := childKeyRange(lines, start, end, base, key)
+	if err != nil || !found {
+		return false, err
+	}
+	items, isInline, err := parseInlineYAMLList(inline)
+	if err != nil {
+		return false, err
+	}
+	if !isInline && inline == "" {
+		for i := idx + 1; i < last; i++ {
+			if t := strings.TrimSpace(lines[i]); strings.HasPrefix(t, "-") {
+				rest, _ := splitYAMLComment(t[1:])
+				items = append(items, stripYAMLScalar(rest))
+			}
+		}
+	}
+	return slices.Contains(items, "omaseal"), nil
 }
 
 // normalizeHermesRef validates the plugin's service/account reference grammar.
@@ -588,6 +694,9 @@ func enableHermesYAML(data []byte, mappings []hermesEnvMapping) ([]byte, error) 
 		lines = strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 	}
 	if err := checkHermesYAMLShape(lines); err != nil {
+		return nil, err
+	}
+	if err := checkHermesKeys(lines, true); err != nil {
 		return nil, err
 	}
 	var err error
@@ -902,6 +1011,9 @@ func disableHermesYAML(data []byte) ([]byte, error) {
 		return data, nil
 	}
 	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if err := checkHermesKeys(lines, false); err != nil {
+		return nil, err
+	}
 	var err error
 	lines, err = removeHermesEnabledPlugin(lines)
 	if err != nil {
