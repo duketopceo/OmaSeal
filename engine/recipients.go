@@ -206,8 +206,7 @@ func handleRecipientsRemove(args []string) {
 	warnRemovedSyncHost(os.Stderr, removed.Name)
 }
 
-// warnRemovedSyncHost says when a removed recipient is still a sync target:
-// every push then fails the recipient count, for all hosts.
+// warnRemovedSyncHost says when a removed recipient is still a sync target.
 func warnRemovedSyncHost(w io.Writer, name string) {
 	cfg, err := loadConfig()
 	if err != nil || cfg.TailscaleSync == nil || cfg.TailscaleSync.Role != "primary" {
@@ -215,7 +214,7 @@ func warnRemovedSyncHost(w io.Writer, name string) {
 	}
 	for _, h := range cfg.TailscaleSync.Hosts {
 		if hostRecipientName(h) == name {
-			fmt.Fprintf(w, "warning: %s is still a sync target, so sync will fail for every host; re-run `omaseal features enable tailscale-sync --role primary --hosts <the others>` or `omaseal features disable tailscale-sync`\n", h)
+			fmt.Fprintf(w, "warning: %s is still a sync target. If too few recipients remain, sync fails for every host; otherwise it carries on and replaces the store on that host with one it cannot read. Re-run `omaseal features enable tailscale-sync --role primary --hosts <the others>` or `omaseal features disable tailscale-sync`\n", h)
 			return
 		}
 	}

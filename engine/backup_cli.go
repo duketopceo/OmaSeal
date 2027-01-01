@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -256,6 +258,20 @@ func handleBackupRestore(args []string) {
 		defer os.RemoveAll(base)
 	}
 	_ = dryRun
+	if !force {
+		for _, n := range names {
+			dest := filepath.Join(base, filepath.FromSlash(n))
+			have, err := os.ReadFile(dest)
+			if errors.Is(err, os.ErrNotExist) || (err == nil && bytes.Equal(have, files[n])) {
+				continue
+			}
+			if err == nil {
+				err = fmt.Errorf("%s exists and differs (it may be a live identity or store); nothing was written, pass --force to replace it", dest)
+			}
+			printError("restoring: ", err)
+			os.Exit(1)
+		}
+	}
 	for _, n := range names {
 		dest := filepath.Join(base, filepath.FromSlash(n))
 		if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {

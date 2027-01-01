@@ -360,6 +360,9 @@ printable() {
   LC_ALL=C tr -cd '\11\12\40-\176'
 }
 
+# How long a push waits for the store lock on a replica.
+REMOTE_LOCK_WAIT=30
+
 # BatchMode: unattended systemd must not hang on a password prompt. The rest
 # keeps a loose ssh_config from trusting an unknown host or forwarding to one.
 # Keep in step with tailscaleSSHOptions in engine/tailscalefeature.go.
@@ -380,7 +383,7 @@ run_remote() {
   if grep -q "REMOTE HOST IDENTIFICATION HAS CHANGED" "$WORK/remote.err"; then
     echo "omaseal-sync: a replica's host key changed. Find out why before removing the old key with 'ssh-keygen -R <host>'." >&2
   elif grep -q "Host key verification failed" "$WORK/remote.err"; then
-    echo "omaseal-sync: unknown host key. Run 'ssh <host>' once in a terminal and accept it only if the fingerprint matches the one 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' prints on that machine." >&2
+    echo "omaseal-sync: unknown host key. Run 'ssh <host>' once in a terminal and accept it only if the fingerprint is right: for OpenSSH, the one 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' prints on that machine; for Tailscale SSH, one of the keys under sshHostKeys for that machine in 'tailscale status --json' here." >&2
   fi
   return "$rc"
 }
@@ -496,14 +499,39 @@ push_one() {
     return 1
   fi
 
-  # One remote command, so nothing comes between the replica check and the
-  # replace. A store that changed is first kept as store.json.prev; an
+  # One remote command holding the replica's store.lock, which local writes
+  # and `features disable` take too, so neither lands between the mode check
+  # and the replace. flock(1) where present, else python3 (macOS). The wait
+  # is bounded, and omaseal does not inherit the lock. A store that changed is first kept as store.json.prev; an
   # unchanged one is left alone so the previous copy is not overwritten by
   # a duplicate. Identity files are not touched.
-  local q_prev q_new install rc=0
+  local q_prev q_new q_lock state_env="" install rc=0
+  q_lock="$(quote_remote "$remote_dir/store.lock")"
+  # Ask about the store being replaced, not the remote default one.
+  case "$remote_path" in
+    */omaseal/native/store.json)
+      state_env="XDG_STATE_HOME=$(quote_remote "${remote_path%/omaseal/native/store.json}") " ;;
+  esac
   q_prev="$(quote_remote "$remote_path.prev")"
   q_new="$(quote_remote "$remote_path.prev.new")"
-  install="if ! omaseal recipients list --json 2>/dev/null | grep -q '\"replica\":true'; then exit 9; fi
+  install="(umask 077 && : >> $q_lock) && exec 9>> $q_lock || exit 1
+if command -v flock >/dev/null 2>&1; then
+  flock -w $REMOTE_LOCK_WAIT 9 || exit 8
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c 'import fcntl, sys, time
+end = time.time() + $REMOTE_LOCK_WAIT
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError:
+        if time.time() > end:
+            sys.exit(8)
+        time.sleep(0.2)' || exit 8
+else
+  exit 7
+fi
+if ! ${state_env}omaseal recipients list --json 9>&- 2>/dev/null | grep -q '\"replica\":true'; then exit 9; fi
 if [ -f $q_dest ]; then
   if cmp -s $q_tmp $q_dest; then rm -f $q_tmp; chmod 600 $q_dest; exit; fi
   rm -f $q_new && (umask 077 && cp $q_dest $q_new) && chmod 600 $q_new && mv -f $q_new $q_prev || exit 1
@@ -515,7 +543,11 @@ mv -f $q_tmp $q_dest && chmod 600 $q_dest && test -f $q_dest"
   ssh_base -- "$host" "$install" >/dev/null || rc=$?
   if [ "$rc" -ne 0 ]; then
     ssh_base -- "$host" "rm -f $q_tmp $q_new" >/dev/null 2>&1 || true
-    if [ "$rc" -eq 9 ]; then
+    if [ "$rc" -eq 8 ]; then
+      echo "omaseal-sync: $host kept its store locked for ${REMOTE_LOCK_WAIT}s, so $remote_path was left unchanged" >&2
+    elif [ "$rc" -eq 7 ]; then
+      echo "omaseal-sync: $host has neither flock nor python3, so $remote_path cannot be replaced safely and was left unchanged" >&2
+    elif [ "$rc" -eq 9 ]; then
       echo "omaseal-sync: $host does not report replica mode, so $remote_path was left unchanged." >&2
       echo "omaseal-sync: if replica mode was turned off there, remove $host from the sync here (re-run 'omaseal features enable tailscale-sync --role primary --hosts <the others>' or edit OMASEAL_REPLICA_HOSTS) and then 'omaseal recipients rm <name>'. Otherwise check that omaseal is on the PATH of a non-interactive SSH session." >&2
     else

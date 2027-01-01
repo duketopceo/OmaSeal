@@ -872,6 +872,16 @@ func (s *nativeStore) initFresh() error {
 	if !errors.Is(err, os.ErrNotExist) {
 		return keyringError(err)
 	}
+	// A public key without its identity means the identity is kept somewhere
+	// else (the login Keychain) or was lost. A new one would replace the key
+	// that the existing items are encrypted to.
+	if _, err := os.Lstat(filepath.Join(s.dir, nativePubFile)); err == nil {
+		return newError("store_uninitialized",
+			"restore the identity, or move the native store directory aside",
+			fmt.Errorf("%s exists but there is no identity at %s; not creating a new one over it", nativePubFile, s.identityHint()))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return keyringError(err)
+	}
 
 	pass, err := s.prompt("New OmaSeal passphrase (creates the native store)")
 	if codeFromError(err) == "unlock_timeout" {
@@ -944,6 +954,11 @@ func (s *nativeStore) updateErr(fn func(*nativeDoc) error) error {
 	}
 	defer unlockFile(lf)
 
+	// s.replica was read when this instance was made; replica setup may have
+	// run since, in another process.
+	if err := refuseCommittedReplica(); err != nil {
+		return err
+	}
 	d, err := s.read()
 	if err != nil {
 		return err

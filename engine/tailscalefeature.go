@@ -302,6 +302,12 @@ func enableTailscaleReplica(rt *tailscaleRuntime, replaceStore bool, progress io
 	ns.replica = true
 	// A replica always keeps its identity in identity.age, never the OS keyring.
 	ns.ids = fileIdentityHolder{dir: ns.dir}
+	// A replica reads identity.age only. With the identity elsewhere (the
+	// login Keychain), setup would make a new one and the old store and its
+	// backup could not be opened with it.
+	if err := refuseIdentityOutsideFile(ns, cfg); err != nil {
+		return err
+	}
 	// Once this machine is a replica, the primary's pushes replace store.json.
 	// Refuse before anything changes, including creating an identity.
 	// OMASEAL_REPLICA alone does not count: the store may never have been a
@@ -379,6 +385,43 @@ func enableTailscaleReplica(rt *tailscaleRuntime, replaceStore bool, progress io
 	fmt.Fprintln(progress, "  add it on the primary: omaseal recipients add <key> --name <this-host>")
 	fmt.Fprintln(progress, "  or run primary setup with this host in --hosts")
 	return nil
+}
+
+func refuseIdentityOutsideFile(ns *nativeStore, cfg omasealConfig) error {
+	exists := func(name string) (bool, error) {
+		_, err := os.Lstat(filepath.Join(ns.dir, name))
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	if ok, err := exists(nativeIdentityFile); ok || err != nil {
+		return err
+	}
+	used, err := exists(nativePubFile)
+	if err == nil && !used && cfg.Backend == "keychain" {
+		used, err = exists(nativeStoreFile)
+	}
+	if err != nil || !used {
+		return err
+	}
+	return fmt.Errorf("%s holds a store whose identity is not in %s (the keychain backend keeps it in the login Keychain); a replica needs %s, and making a new one would leave the store unreadable. Nothing was changed. Save what you need, move %s aside and run setup again", ns.dir, nativeIdentityFile, nativeIdentityFile, ns.dir)
+}
+
+func saveConfigUnderStoreLock(storeDir string, cfg omasealConfig) error {
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(storeDir, nativeLockFile), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := lockFile(lock, lockExclusive); err != nil {
+		return err
+	}
+	defer unlockFile(lock)
+	return saveConfig(cfg)
 }
 
 // refuseStoreWithItems fails when store.json holds items, or cannot be read
@@ -858,7 +901,7 @@ func sshHostKeyHint(host, stderr string) string {
 	case strings.Contains(stderr, "REMOTE HOST IDENTIFICATION HAS CHANGED"):
 		return "the host key for " + host + " changed. Find out why before removing the old key with `ssh-keygen -R`."
 	case strings.Contains(stderr, "Host key verification failed"):
-		return "the host key for " + host + " is not in known_hosts. Run `ssh " + host + "` once in a terminal and accept it only if the fingerprint matches the one `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on that machine."
+		return "the host key for " + host + " is not in known_hosts. Run `ssh " + host + "` once in a terminal and accept it only if the fingerprint is right: for OpenSSH, the one `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on that machine; for Tailscale SSH, one of the keys under `sshHostKeys` for that machine in `tailscale status --json` here."
 	}
 	return ""
 }
@@ -1358,7 +1401,8 @@ func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progre
 		cfg.Replica = *st.ReplicaBefore
 	}
 	if cfg.TailscaleSync != original.TailscaleSync || cfg.Replica != original.Replica {
-		if err := saveConfig(cfg); err != nil {
+		// Waits for a push that is replacing the store on this machine.
+		if err := saveConfigUnderStoreLock(paths.storeDir, cfg); err != nil {
 			return err
 		}
 	}

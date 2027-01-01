@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"filippo.io/age"
@@ -49,6 +50,19 @@ func replicaError() error {
 
 func (s *nativeStore) refuseReplicaWrite() error {
 	if s.replica {
+		return replicaError()
+	}
+	return nil
+}
+
+// refuseCommittedReplica re-reads the saved mode. Call it while holding
+// store.lock, which replica setup and disable hold while they change it.
+func refuseCommittedReplica() error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return fmt.Errorf("check replica mode: %w", err)
+	}
+	if replicaEnabled(cfg) {
 		return replicaError()
 	}
 	return nil
@@ -308,6 +322,13 @@ func (s *nativeStore) rotateTo(next []namedRecipient) error {
 	}
 	prev := s.extra
 	err := s.updateErr(func(d *nativeDoc) error {
+		// next was built from prev before the lock was taken.
+		if err := s.loadExtra(); err != nil {
+			return err
+		}
+		if !slices.Equal(s.extra, prev) {
+			return errors.New("the recipient list changed while this command ran; nothing was changed, run it again")
+		}
 		type decoded struct {
 			key  string
 			svc  string

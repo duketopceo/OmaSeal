@@ -345,7 +345,7 @@ func parseInlineYAMLList(s string) ([]string, bool, error) {
 			}
 		case ',':
 			if !inSingle && !inDouble {
-				items = append(items, stripYAMLScalar(cur.String()))
+				items = append(items, strings.TrimSpace(cur.String()))
 				cur.Reset()
 				continue
 			}
@@ -354,35 +354,16 @@ func parseInlineYAMLList(s string) ([]string, bool, error) {
 	}
 	// A trailing comma ends the list; it is not an empty last entry.
 	if strings.TrimSpace(cur.String()) != "" {
-		items = append(items, stripYAMLScalar(cur.String()))
+		items = append(items, strings.TrimSpace(cur.String()))
 	}
 	return items, true, nil
 }
 
+// formatInlineYAMLList joins tokens as parseInlineYAMLList returned them, so
+// editing one member keeps the type and style of the others ("123" stays a
+// string).
 func formatInlineYAMLList(items []string) string {
-	quoted := make([]string, len(items))
-	for i, item := range items {
-		quoted[i] = formatInlineYAMLToken(item)
-	}
-	return "[" + strings.Join(quoted, ", ") + "]"
-}
-
-// formatInlineYAMLToken leaves simple plugin names bare so editing one list
-// member does not restyle the user's existing entries.
-func formatInlineYAMLToken(s string) string {
-	if s == "" {
-		return strconv.Quote(s)
-	}
-	for _, r := range s {
-		if !(r >= 'a' && r <= 'z') && !(r >= 'A' && r <= 'Z') && !(r >= '0' && r <= '9') && r != '_' && r != '-' && r != '.' {
-			return strconv.Quote(s)
-		}
-	}
-	switch strings.ToLower(s) {
-	case "true", "false", "null", "yes", "no", "on", "off", "~":
-		return strconv.Quote(s)
-	}
-	return s
+	return "[" + strings.Join(items, ", ") + "]"
 }
 
 func appendYAMLComment(line, comment string) string {
@@ -793,7 +774,7 @@ func enableHermesPlugin(lines []string) ([]string, error) {
 	}
 	if isInline {
 		for _, item := range items {
-			if item == "omaseal" {
+			if stripYAMLScalar(item) == "omaseal" {
 				return lines, nil
 			}
 		}
@@ -1055,7 +1036,7 @@ func removeHermesEnabledPlugin(lines []string) ([]string, error) {
 	if isInline {
 		kept := items[:0]
 		for _, item := range items {
-			if item != "omaseal" {
+			if stripYAMLScalar(item) != "omaseal" {
 				kept = append(kept, item)
 			}
 		}

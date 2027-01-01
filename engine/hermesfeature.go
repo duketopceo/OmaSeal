@@ -104,6 +104,7 @@ func hermesExternalPluginMissing(target string) ([]string, error) {
 }
 
 func hermesPluginCheck(home string, st featureOwnedState) (ok bool, detail string) {
+	adoptHermesSpelling(&st, home)
 	dir := hermesPluginPathAt(home)
 	link, linkErr := managedPathSymlink(dir)
 	if linkErr != nil {
@@ -678,8 +679,11 @@ func otherHermesConfigs(st featureOwnedState) []string {
 func installHermesPlugin(home string, st *featureOwnedState, progress io.Writer) (external bool, rollback func() error, err error) {
 	// Before any write: a swapped home must not receive files either. Another
 	// home that moved is not this command's concern.
+	// Records made under another spelling of the home move to this one, so the
+	// per-file lookups below find them.
+	spelled := adoptHermesSpelling(st, home)
 	mine := featureOwnedState{Files: map[string]string{}, Dirs: st.Dirs}
-	for _, p := range hermesOwnedPaths(*st, home) {
+	for _, p := range spelled {
 		mine.Files[p] = st.Files[p]
 	}
 	if err := mine.checkNotRelocated(); err != nil {

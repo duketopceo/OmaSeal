@@ -35,11 +35,24 @@ against the original) and the path is printed. That copy is encrypted to this
 machine's identity, so keep `identity.age`.
 
 Before setting up the primary, connect to each replica once with `ssh <host>`
-and accept its host key only if the fingerprint matches the one
-`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the replica.
+and accept its host key only after checking it against a trusted source:
+
+- OpenSSH: the fingerprint `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
+  prints on the replica.
+- [Tailscale SSH](https://tailscale.com/docs/features/tailscale-ssh): it serves
+  a host key pair that Tailscale generates, not the `/etc/ssh` one. Tailscale
+  distributes the public keys, and `tailscale status --json` on the primary
+  lists them for the replica under `sshHostKeys`. Compare the fingerprint `ssh`
+  shows with `ssh-keygen -lf <file holding that key line>`. (The field is in
+  Tailscale's source; its documentation gives no verification command.)
+
+An existing multiplexed SSH connection (`ControlMaster`) is reused without a
+new host key check: the key was accepted under whatever settings opened it.
+
 Setup and sync never accept an unknown key, whatever `ssh_config` says, and
 never forward an agent, X11 or ports. `omaseal` must be on the `PATH` of a
-non-interactive SSH session on each replica.
+non-interactive SSH session on each replica, which also needs `flock` or
+`python3` so a push can lock the store.
 
 On the Linux primary (writable native store; `ssh`, `scp`, `python3`,
 `systemctl`, and bash 4 on `PATH`):
@@ -76,8 +89,10 @@ separate presence-gated re-encryption; disable prints their names and removal
 commands.
 
 To drop one replica, re-run primary setup with the remaining hosts, then run
-`omaseal recipients rm <name>`. A recipient removed while its host is still
-listed makes sync fail for every host.
+`omaseal recipients rm <name>`. Do it in that order. If a recipient is removed
+while its host is still listed and too few recipients remain, sync fails for
+every host; otherwise sync carries on and replaces that host's store with one it
+cannot read.
 
 Disabling on a replica makes its store writable again, and the primary's
 pushes to it are then refused. Drop it on the primary as above. If the machine
@@ -86,7 +101,10 @@ receiving pushes.
 
 ## What a push replaces
 
-- The replica must report replica mode immediately before the replace.
+- The replica must report replica mode for the store being replaced, checked
+  while holding that store's `store.lock` through the backup and replace. Local
+  writes and `features disable` take the same lock. A push gives up after 30s if
+  the lock stays held.
 - The store it had is kept beside it as `store.json.prev` (0600). Only one
   generation is kept, and it changes only when a push changes the store. It is
   also the way back from an older, non-empty primary store (a restored backup,

@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"filippo.io/age"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // replicaWithItems is a writable native store holding one item, about to be
@@ -244,7 +246,7 @@ func TestDroppedSyncHostsAreNamed(t *testing.T) {
 	}
 	var warn bytes.Buffer
 	warnRemovedSyncHost(&warn, "replica-c")
-	if !strings.Contains(warn.String(), "sync will fail") {
+	if !strings.Contains(warn.String(), "still a sync target") {
 		t.Fatalf("no warning for a listed host: %q", warn.String())
 	}
 	progress, err := h.enable("--role", "primary", "--hosts", "replica-b", "--yes")
@@ -491,5 +493,261 @@ func TestHermesStatusMatchesWhatThePluginLoads(t *testing.T) {
 	}
 	if err := enableHermesFeature([]string{"--env", "B=s/b", "--yes"}, io.Discard); err != nil {
 		t.Fatalf("enable after repair: %v", err)
+	}
+}
+
+// A store instance made before replica setup must not write after it.
+func TestStaleWriterHonoursCommittedReplicaMode(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("OMASEAL_REPLICA", "")
+	s, dir := nativeTestStore(t)
+	initNative(t, s, "pass")
+	before := fileDigest(t, filepath.Join(dir, nativeStoreFile))
+	if err := saveConfig(omasealConfig{Replica: true}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, write := range map[string]func() error{
+		"set":    func() error { return s.Set("svc", "new", "v") },
+		"delete": func() error { return s.Delete("svc", "acct") },
+		"purge":  func() error { return s.Purge("svc", "acct") },
+		"rotate": func() error { return s.addRecipient("r", other.Recipient().String()) },
+	} {
+		if err := write(); !errors.Is(err, errReplicaReadOnly) {
+			t.Errorf("%s = %v, want read-only", name, err)
+		}
+	}
+	if fileDigest(t, filepath.Join(dir, nativeStoreFile)) != before {
+		t.Fatal("store changed")
+	}
+}
+
+func TestRotationRefusesStaleRecipientList(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	s, dir := nativeTestStore(t)
+	initNative(t, s, "pass")
+	keys := make([]string, 2)
+	for i := range keys {
+		id, err := age.GenerateX25519Identity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[i] = id.Recipient().String()
+	}
+	other := newNativeStoreAt(dir, s.runtimeDir)
+	other.prompt = s.prompt
+	if err := other.addRecipient("first", keys[0]); err != nil {
+		t.Fatal(err)
+	}
+	// s still holds the empty list it loaded before "first" was added.
+	if err := s.rotateTo([]namedRecipient{{Name: "second", Pubkey: keys[1]}}); err == nil {
+		t.Fatal("rotation from a stale list must be refused")
+	}
+	if err := s.loadExtra(); err != nil || len(s.extra) != 1 || s.extra[0].Name != "first" {
+		t.Fatalf("recipients = %v %v", s.extra, err)
+	}
+}
+
+func TestNoNewIdentityBesidePublicKey(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	s, dir := nativeTestStore(t)
+	initNative(t, s, "pass")
+	if err := os.Remove(filepath.Join(dir, nativeIdentityFile)); err != nil {
+		t.Fatal(err)
+	}
+	before := fileDigest(t, filepath.Join(dir, nativePubFile))
+	fresh := newNativeStoreAt(dir, t.TempDir())
+	fresh.prompt = s.prompt
+	if err := fresh.Set("svc", "x", "v"); err == nil {
+		t.Fatal("a new identity was created over the existing public key")
+	}
+	if _, err := os.Stat(filepath.Join(dir, nativeIdentityFile)); !os.IsNotExist(err) {
+		t.Fatalf("identity written: %v", err)
+	}
+	if fileDigest(t, filepath.Join(dir, nativePubFile)) != before {
+		t.Fatal("public key replaced")
+	}
+}
+
+func TestReplicaEnableRefusesKeychainOnlyIdentity(t *testing.T) {
+	for _, pubPresent := range []bool{true, false} {
+		e := newTailscaleTestEnv(t)
+		oldTTY := stdinIsTTY
+		stdinIsTTY = func() bool { return true }
+		t.Cleanup(func() { stdinIsTTY = oldTTY })
+		// As on macOS with backend=keychain: no identity.age on disk.
+		kc := newNativeStoreAt(e.paths.storeDir, e.runtimeDir)
+		kc.ids = newKeychainHolder(newMemKeyring(), e.paths.storeDir)
+		initNative(t, kc, "kc-pass")
+		pubPath := filepath.Join(e.paths.storeDir, nativePubFile)
+		if !pubPresent {
+			if err := os.Remove(pubPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := saveConfig(omasealConfig{Backend: "keychain"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pub, _ := os.ReadFile(pubPath)
+		before := fileDigest(t, e.paths.storePath)
+		ns := newNativeStoreAt(e.paths.storeDir, e.runtimeDir)
+		ns.prompt = kc.prompt
+		var buf bytes.Buffer
+		err := enableTailscaleSyncWithRuntime(newReplicaRuntime(e, ns, true, nil), []string{"--role", "replica", "--replace-existing-store"}, &buf)
+		if err == nil || !strings.Contains(err.Error(), "Nothing was changed") {
+			t.Fatalf("pub %v: error = %v", pubPresent, err)
+		}
+		if got, _ := os.ReadFile(pubPath); !bytes.Equal(got, pub) || fileDigest(t, e.paths.storePath) != before {
+			t.Fatalf("pub %v: key or store changed", pubPresent)
+		}
+		if _, err := os.Stat(filepath.Join(e.paths.storeDir, nativeIdentityFile)); !os.IsNotExist(err) {
+			t.Fatalf("pub %v: identity created", pubPresent)
+		}
+	}
+}
+
+// disable waits for whoever holds store.lock, such as a push.
+func TestReplicaDisableWaitsForStoreLock(t *testing.T) {
+	e, rt, _ := replicaWithItems(t)
+	var buf bytes.Buffer
+	if err := enableTailscaleSyncWithRuntime(rt, []string{"--role", "replica", "--replace-existing-store"}, &buf); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(e.paths.storeDir, nativeLockFile), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := lockFile(lock, lockExclusive); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- disableTailscaleSyncWithRuntime(rt, nil, io.Discard) }()
+	select {
+	case err := <-done:
+		t.Fatalf("disable did not wait for the lock: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := unlockFile(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHermesUpgradeAcceptsAnotherSpellingOfTheHome(t *testing.T) {
+	env := newHermesTestEnv(t)
+	link := filepath.Join(env.home, "hermes-link")
+	if err := os.Symlink(env.hermesHome, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	env.writeConfig(t, "model: m\n", 0o600)
+	t.Setenv("HERMES_HOME", link)
+	if code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "A=s/a", "--yes"); code != 0 {
+		t.Fatal(stderr)
+	}
+	// An older managed file, recorded under the link spelling.
+	path := filepath.Join(hermesPluginPathAt(link), "__init__.py")
+	old := []byte("# old managed plugin\n")
+	if err := os.WriteFile(path, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := mustFeatureState("hermes")
+	st.Files[path] = bytesSHA256(old)
+	if err := saveFeatureState("hermes", st); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HERMES_HOME", env.hermesHome)
+	_, stdout, _ := runFeatureCLI("status", "hermes", "--json")
+	if !strings.Contains(stdout, "outdated managed plugin files") {
+		t.Fatalf("status: %s", stdout)
+	}
+	if code, _, stderr := runFeatureCLI("enable", "hermes", "--env", "A=s/a", "--yes"); code != 0 {
+		t.Fatal(stderr)
+	}
+	want, err := hermesEmbeddedFile("__init__.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); !bytes.Equal(got, want) {
+		t.Fatal("plugin not upgraded")
+	}
+}
+
+func TestHermesYAMLKeepsQuotedPluginNames(t *testing.T) {
+	const body = "plugins:\n  enabled: [\"123\", 'true', other, 7]\n"
+	on, err := enableHermesYAML([]byte(body), []hermesEnvMapping{{Name: "A", Ref: "s/a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "enabled: [\"123\", 'true', other, 7, omaseal]"; !strings.Contains(string(on), want) {
+		t.Fatalf("enable:\n%s", on)
+	}
+	off, err := disableHermesYAML(on)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "enabled: [\"123\", 'true', other, 7]"; !strings.Contains(string(off), want) {
+		t.Fatalf("disable:\n%s", off)
+	}
+}
+
+func TestRemovedSyncHostWarningAndHostKeyHint(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := saveConfig(omasealConfig{TailscaleSync: &tailscaleSyncConfig{Role: "primary", Hosts: []string{"b"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	warnRemovedSyncHost(&buf, "b")
+	if !strings.Contains(buf.String(), "cannot read") || strings.Contains(buf.String(), "so sync will fail") {
+		t.Fatalf("warning: %s", buf.String())
+	}
+	if hint := sshHostKeyHint("b", "Host key verification failed"); !strings.Contains(hint, "sshHostKeys") {
+		t.Fatalf("hint: %s", hint)
+	}
+}
+
+func TestBackupRestoreDoesNotReplaceDifferentFile(t *testing.T) {
+	home := t.TempDir()
+	src := filepath.Join(home, "identity.age")
+	if err := os.WriteFile(src, []byte("from backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := buildBackupTar(map[string]backupMember{"native/identity.age": {src: src, require: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := encryptBackup(plain, []string{id.Recipient().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(home, "b.omaseal-backup")
+	if err := os.WriteFile(backup, enc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(home, "to", "native", "identity.age")
+	if err := os.MkdirAll(filepath.Dir(live), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(live, []byte("live identity"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"backup", "restore", backup, "--identity", id.String(), "--to", filepath.Join(home, "to")}
+	if r := runBinaryHome(t, home, "", nil, args...); r.code == 0 || !strings.Contains(r.stderr, "--force") {
+		t.Fatalf("restore: %d %s", r.code, r.stderr)
+	}
+	if got, _ := os.ReadFile(live); string(got) != "live identity" {
+		t.Fatalf("identity replaced: %q", got)
+	}
+	if r := runBinaryHome(t, home, "", nil, append(args, "--force")...); r.code != 0 {
+		t.Fatalf("forced restore: %d %s", r.code, r.stderr)
 	}
 }

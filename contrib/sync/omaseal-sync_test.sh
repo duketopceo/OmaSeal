@@ -96,6 +96,15 @@ if [ "$#" -eq 0 ]; then
   echo "fake-ssh: missing command" >&2
   exit 2
 fi
+# Stop the sync once the install command is on its way to the remote.
+if [ -n "${SSH_KILL_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
+  kill -TERM "$PPID"
+  exit 0
+fi
+# A remote without flock(1), such as macOS.
+if [ -n "${NO_FLOCK:-}" ]; then
+  command() { [ "$*" != "-v flock" ] && builtin command "$@"; }
+fi
 # Remaining is the remote command. Run it locally.
 if [ -n "${SHA256_LIE:-}" ]; then
   # Wrap sha256sum/shasum so a verify step sees the wrong digest.
@@ -150,7 +159,10 @@ SH
 cat > "$BIN/omaseal" <<'SH'
 #!/usr/bin/env bash
 [ "$*" = "recipients list --json" ] || exit 2
-printf '{"local":"age1fake","replica":%s,"recipients":[]}\n' "${FAKE_REPLICA:-true}"
+[ -z "${STATE_LOG:-}" ] || printf '%s\n' "${XDG_STATE_HOME-unset}" >> "$STATE_LOG"
+replica="${FAKE_REPLICA:-true}"
+[ -z "${FAKE_REPLICA_FILE:-}" ] || replica="$(cat "$FAKE_REPLICA_FILE")"
+printf '{"local":"age1fake","replica":%s,"recipients":[]}\n' "$replica"
 SH
 chmod +x "$BIN/ssh" "$BIN/scp" "$BIN/omaseal"
 
@@ -274,8 +286,9 @@ assert "identity.pub on dest was not overwritten" \
   bash -c 'grep -q age1mini "'"$DST"'/identity.pub"'
 assert "recipients.json was not copied to dest" \
   bash -c '[ ! -f "'"$DST"'/recipients.json" ]'
+# The push creates the replica's lock file; the source one is not copied.
 assert "store.lock was not copied to dest" \
-  bash -c '[ ! -f "'"$DST"'/store.lock" ]'
+  bash -c '[ ! -s "'"$DST"'/store.lock" ]'
 # source identities still present (not consumed)
 assert "source identity.age still in place" \
   bash -c 'grep -q FAKE-IDENTITY "'"$SRC"'/identity.age"'
@@ -536,6 +549,80 @@ run_sync
 assert_eq "normal run exits 0" "$run_rc" "0"
 assert_eq "normal run removes the local snapshot" "$(find "$snapdir" -name 'omaseal-sync.*' -type d)" ""
 export XDG_RUNTIME_DIR="$old_runtime"
+
+# Once the install has started, a stop leaves its temporary file to it.
+make_store "$SRC/store.json" 2 2
+export SSH_KILL_INSTALL=1
+run_sync
+unset SSH_KILL_INSTALL
+assert_eq "TERM during install exits 143" "$run_rc" "143"
+assert_eq "install keeps its temporary file" \
+  "$(find "$DST" -maxdepth 1 -name 'store.json.omaseal-sync.*.tmp' | wc -l | tr -d ' ')" "1"
+rm -f "$DST"/store.json.omaseal-sync.*.tmp
+
+# Hold the destination store.lock, leave replica mode while a push waits, then
+# release: the push must see the new mode. Once per locking method.
+hold_lock() {
+  rm -f "$tmpdir/locked"
+  python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1], "a")
+fcntl.flock(f, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+time.sleep(float(sys.argv[3]))
+open(sys.argv[4], "w").write("false")' "$DST/store.lock" "$tmpdir/locked" "$1" "$tmpdir/replica" &
+  holder=$!
+  while [ ! -f "$tmpdir/locked" ]; do sleep 0.05; done
+}
+for no_flock in "" 1; do
+  make_store "$SRC/store.json" 2 3
+  make_store "$DST/store.json" 2 1
+  keep_hash="$(hash_of "$DST/store.json")"
+  echo true > "$tmpdir/replica"
+  hold_lock 2
+  export NO_FLOCK="$no_flock" FAKE_REPLICA_FILE="$tmpdir/replica"
+  run_sync
+  wait "$holder"
+  assert_eq "disable under lock: push refused (${no_flock:-flock})" "$run_rc" "1"
+  assert_eq "disable under lock: dest kept (${no_flock:-flock})" "$(hash_of "$DST/store.json")" "$keep_hash"
+  echo true > "$tmpdir/replica"
+  run_sync
+  unset NO_FLOCK FAKE_REPLICA_FILE
+  assert_eq "free lock: push installs (${no_flock:-flock})" "$run_rc" "0"
+done
+
+# The wait is bounded.
+sed 's/^REMOTE_LOCK_WAIT=30$/REMOTE_LOCK_WAIT=1/' "$SYNC" > "$tmpdir/omaseal-sync-short"
+chmod +x "$tmpdir/omaseal-sync-short"
+for no_flock in "" 1; do
+  make_store "$SRC/store.json" 2 2
+  make_store "$DST/store.json" 2 1
+  keep_hash="$(hash_of "$DST/store.json")"
+  hold_lock 4
+  set +e
+  run_out="$(NO_FLOCK="$no_flock" timeout 20 "$tmpdir/omaseal-sync-short" 2>&1)"
+  run_rc=$?
+  set -e
+  assert_eq "held lock: push gives up (${no_flock:-flock})" "$run_rc" "1"
+  assert "held lock: message (${no_flock:-flock})" output_has "$run_out" "store locked"
+  assert_eq "held lock: dest kept (${no_flock:-flock})" "$(hash_of "$DST/store.json")" "$keep_hash"
+  assert "held lock: no temp file (${no_flock:-flock})" no_temp_leftover "$DST"
+  wait "$holder"
+done
+
+# The mode check asks about the store being replaced.
+custom="$tmpdir/custom-state"
+mkdir -p "$custom/omaseal/native"
+make_store "$SRC/store.json" 2 2
+export STATE_LOG="$tmpdir/state.log"
+OMASEAL_REPLICA_PATH="$custom/omaseal/native/store.json" run_sync
+unset STATE_LOG
+assert_eq "custom replica path exits 0" "$run_rc" "0"
+assert_eq "mode check uses the selected state dir" "$(cat "$tmpdir/state.log")" "$custom"
+
+export SSH_NOISE="Host key verification failed"
+run_sync
+unset SSH_NOISE
+assert "host key hint covers Tailscale SSH" output_has "$run_out" "sshHostKeys"
 
 # A write during the transfer: what was checked is what is sent, then the
 # newer store follows.
