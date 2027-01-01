@@ -29,7 +29,12 @@ verifies the written config statically without starting Hermes or reading
 secrets. Restart Hermes after enabling.
 
 `omaseal features disable hermes` removes `omaseal` from `plugins.enabled` and
-removes the `secrets.omaseal` block. It deletes embedded plugin files only when
+removes the whole `secrets.omaseal` block, including settings you added by
+hand. Before editing, it saves `config.yaml` beside itself as
+`config.yaml.omaseal-bak-<time>`, with the same permissions, and prints the
+path. It acts only on the current `HERMES_HOME` and names any other home still
+configured. Enable refuses a config with duplicate managed keys or a YAML
+merge key (`<<`) where it would write. It deletes embedded plugin files only when
 OmaSeal installed them and they are unchanged. A user-edited copy or symlink is
 left in place.
 

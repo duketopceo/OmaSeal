@@ -357,7 +357,13 @@ Tailscale sync is one-way: a Linux primary pushes only the encrypted
 replica mode, creates the local identity when run in a terminal, and prints the
 public key. Primary setup validates every replica is read-only over Tailscale
 SSH before registering it, then installs the sync script and systemd user
-units. It never copies identities or recipient files. See
+units. It never copies identities or recipient files.
+
+Once a machine is a replica, the primary's pushes replace its `store.json`
+(the one before is kept as `store.json.prev`). Replica setup therefore refuses
+a store that holds items unless you pass `--replace-existing-store`, which
+saves a private backup first. SSH to a replica must already trust its host
+key. See
 [`contrib/sync/README.md`](contrib/sync/README.md) for requirements and the
 manual fallback.
 

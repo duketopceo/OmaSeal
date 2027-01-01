@@ -26,6 +26,20 @@ This turns on read-only replica mode, creates the local identity when needed,
 and prints the `age1...` public key. Non-interactive runs require an identity
 that already exists. It never configures sync triggers or accepts primary hosts.
 
+If this machine is not yet a replica and its `store.json` holds items, setup
+refuses and changes nothing, because the primary's first push would replace
+them. Move them to the primary first, or add `--replace-existing-store`: the
+store is copied to `store.json.before-replica-<time>` (mode 0600, checked
+against the original) and the path is printed. That copy is encrypted to this
+machine's identity, so keep `identity.age`.
+
+Before setting up the primary, connect to each replica once with `ssh <host>`
+and accept its host key only if the fingerprint matches the one
+`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` prints on the replica.
+Setup and sync never accept an unknown key, whatever `ssh_config` says, and
+never forward an agent, X11 or ports. `omaseal` must be on the `PATH` of a
+non-interactive SSH session on each replica.
+
 On the Linux primary (writable native store; `ssh`, `scp`, `python3`,
 `systemctl`, and bash 4 on `PATH`):
 
@@ -42,7 +56,9 @@ recipients, setup preflights every host over `ssh -o BatchMode=yes` and requires
 public key. All keys are validated before any presence-gated registration
 starts. Existing matching recipients are skipped; conflicting names or keys
 fail without replacement. Partial registration failures name the recipients
-already added.
+already added. The preflight prints each replica's full public key, and the
+presence prompt repeats it: compare it with `omaseal recipients local` on that
+machine.
 
 Primary setup installs the embedded `omaseal-sync` script and systemd user units
 (`omaseal-sync.service`, `.path`, `.timer`), passes the hosts and local
@@ -57,6 +73,27 @@ managed units and the script, clears feature config, and restores the prior
 replica flag. Registered recipients stay in place because removal requires a
 separate presence-gated re-encryption; disable prints their names and removal
 commands.
+
+To drop one replica, re-run primary setup with the remaining hosts, then run
+`omaseal recipients rm <name>`. A recipient removed while its host is still
+listed makes sync fail for every host.
+
+Disabling on a replica makes its store writable again, and the primary's
+pushes to it are then refused. Drop it on the primary as above. If the machine
+was already a replica before this feature was enabled, it stays one and keeps
+receiving pushes.
+
+## What a push replaces
+
+- The replica must report replica mode immediately before the replace.
+- The store it had is kept beside it as `store.json.prev` (0600). Only one
+  generation is kept, and it changes only when a push changes the store. It is
+  also the way back from an older, non-empty primary store (a restored backup,
+  say), which sync cannot tell from a newer one: copy it over `store.json`
+  before the next changed push.
+- A primary store with no items is refused. If you mean to empty the replicas,
+  run `omaseal-sync --allow-empty` (or set `OMASEAL_ALLOW_EMPTY_STORE=1`) with
+  the same environment as the service.
 
 ## Version compatibility
 
@@ -125,11 +162,12 @@ Prefer `OMASEAL_REPLICA_HOSTS` when syncing more than one.
 `omaseal-sync` refuses to copy a store whose items do not look
 multi-recipient for the host count. It base64-decodes each `ct` and
 counts age recipient stanzas (`-> …` lines in the header). Minimum
-stanzas = `1 + number of replica hosts`. It does not decrypt. An empty
-store has nothing to inspect; the script warns and continues. If any
-item has too few stanzas, the copy is aborted for that run (already
-updated hosts are left as-is; failed hosts keep their previous
-`store.json`).
+stanzas = `1 + number of replica hosts`. It does not decrypt. A store with
+no live items is refused (see above). If any item has too few stanzas, the
+copy is aborted for that run (already updated hosts are left as-is; failed
+hosts keep their previous `store.json`). The check, the hash and the transfer
+all use one private snapshot of the store; if the store changes during a run,
+it is pushed again.
 
 ## Laptop setup (push)
 
@@ -146,7 +184,8 @@ updated hosts are left as-is; failed hosts keep their previous
    ```
 
 2. SSH to each replica must already work in batch mode over Tailscale
-   (no password prompt). Set `OMASEAL_REPLICA_HOSTS` (or singular
+   (no password prompt, host key already in `known_hosts`, and `omaseal` on
+   the remote `PATH`). Set `OMASEAL_REPLICA_HOSTS` (or singular
    `OMASEAL_REPLICA_HOST`) — there is no default — in a systemd user
    drop-in, or in `~/.config/environment.d/`:
 
