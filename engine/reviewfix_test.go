@@ -752,6 +752,40 @@ func TestBackupRestoreDoesNotReplaceDifferentFile(t *testing.T) {
 	}
 }
 
+// countEnabledOmaSeal counts the entries of plugins.enabled, inline or block,
+// that decode to omaseal.
+func countEnabledOmaSeal(t *testing.T, data []byte) int {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	start, end, _, _, found, err := topKeyRange(lines, "plugins")
+	if err != nil || !found {
+		t.Fatalf("no plugins map (%v):\n%s", err, data)
+	}
+	idx, last, inline, _, found, err := childKeyRange(lines, start+1, end, 2, "enabled")
+	if err != nil || !found {
+		t.Fatalf("no plugins.enabled (%v):\n%s", err, data)
+	}
+	items, isInline, err := parseInlineYAMLList(inline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isInline {
+		for _, line := range lines[idx+1 : last] {
+			if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "-"); ok {
+				value, _ := splitYAMLComment(rest)
+				items = append(items, value)
+			}
+		}
+	}
+	n := 0
+	for _, item := range items {
+		if stripYAMLScalar(item) == "omaseal" {
+			n++
+		}
+	}
+	return n
+}
+
 // Every spelling of the omaseal entry counts, inline or in a block list.
 func TestHermesOmaSealEntryInAnyQuoting(t *testing.T) {
 	for _, entry := range []string{"omaseal", `"omaseal"`, "'omaseal'"} {
@@ -762,8 +796,8 @@ func TestHermesOmaSealEntryInAnyQuoting(t *testing.T) {
 				t.Fatalf("enable %q: %s", list, stderr)
 			}
 			raw, err := os.ReadFile(env.configPath)
-			if err != nil || strings.Count(string(raw), entry) < 1 || strings.Contains(string(raw), entry+", omaseal") {
-				t.Fatalf("enable %q duplicated the entry:\n%s", list, raw)
+			if err != nil || countEnabledOmaSeal(t, raw) != 1 {
+				t.Fatalf("enable %q: want one omaseal entry:\n%s", list, raw)
 			}
 			_, stdout, _ := runFeatureCLI("status", "hermes", "--json")
 			if got := decodeFeatureStatus(t, stdout); got.State != "enabled" {

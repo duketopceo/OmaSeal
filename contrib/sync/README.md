@@ -107,10 +107,12 @@ receiving pushes.
   writes and `features disable` take the same lock. A push gives up after 30s if
   the lock stays held. The limit covers the wait only, not the work done under
   the lock.
-- Stopping or restarting the sync does not cancel an install already sent to a
-  replica. If it is waiting for the lock, it still installs when the lock frees,
-  which can be after a newer push; the newer store is then in `store.json.prev`,
-  and the next changed push replaces both.
+- Stopping or restarting the sync, or losing the connection, does not cancel an
+  install already sent to a replica; it can still finish there. A newer push
+  that gets the lock first removes its temporary file, so it then does nothing.
+- A push that loses the connection can leave its temporary file
+  (`store.json.omaseal-sync.*.tmp`, 0600) beside the store. The next push that
+  reaches the replica's lock removes it.
 - The store it had is kept beside it as `store.json.prev` (0600). Only one
   generation is kept, and it changes only when a push changes the store. It is
   also the way back from an older, non-empty primary store (a restored backup,

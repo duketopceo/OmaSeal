@@ -532,22 +532,43 @@ while True:
 else
   exit 7
 fi
+# Temporary files left by earlier pushes are removed here, under the lock, so
+# they do not pile up, and a push still waiting for the lock cannot install an
+# older store after this one. Newer files belong to newer pushes.
+if [ -f $q_tmp ]; then
+  for f in $q_dir/store.json.omaseal-sync.*.tmp; do
+    [ \"\$f\" = $q_tmp ] || [ \"\$f\" -nt $q_tmp ] || rm -f -- \"\$f\"
+  done
+fi
 if ! ${state_env}omaseal recipients list --json 9>&- 2>/dev/null | grep -q '\"replica\":true'; then exit 9; fi
-# The primary removes the file when it gives up, such as on a dropped
-# connection; going on would overwrite the previous copy.
+# A newer push removes the file, and then there is nothing left to do here.
 [ -f $q_tmp ] || exit 1
+kept=
 if [ -f $q_dest ]; then
   if cmp -s $q_tmp $q_dest; then rm -f $q_tmp; chmod 600 $q_dest; exit; fi
-  rm -f $q_new && (umask 077 && cp $q_dest $q_new) && chmod 600 $q_new && mv -f $q_new $q_prev || exit 1
+  rm -f $q_new && (umask 077 && cp $q_dest $q_new) && chmod 600 $q_new || { rm -f $q_new; exit 1; }
+  kept=1
 fi
-mv -f $q_tmp $q_dest && chmod 600 $q_dest && test -f $q_dest"
+# The copy becomes .prev only once the new store is in place, so a failed
+# replace leaves the older .prev alone.
+mv -f $q_tmp $q_dest || { rm -f $q_new; exit 1; }
+[ -z \"\$kept\" ] || mv -f $q_new $q_prev || exit 6
+chmod 600 $q_dest && test -f $q_dest"
   # From here the remote command owns the file and finishes on its own;
   # removing it underneath would let the previous copy be overwritten.
   PENDING_HOST=""
   ssh_base -- "$host" "$install" >/dev/null || rc=$?
   if [ "$rc" -ne 0 ]; then
-    ssh_base -- "$host" "rm -f $q_tmp $q_new" >/dev/null 2>&1 || true
-    if [ "$rc" -eq 8 ]; then
+    # 128 and up (ssh itself fails with 255) does not show that the remote
+    # command ended. Leave its file to it, or to the next push's cleanup.
+    if [ "$rc" -lt 128 ]; then
+      ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    fi
+    if [ "$rc" -ge 128 ]; then
+      echo "omaseal-sync: lost the install on $host (status $rc); it may still finish there. The next push that reaches $host removes anything left over." >&2
+    elif [ "$rc" -eq 6 ]; then
+      echo "omaseal-sync: $host has the new $remote_path, but the store it had could not be saved as store.json.prev; it is in $remote_path.prev.new until the next changed push." >&2
+    elif [ "$rc" -eq 8 ]; then
       echo "omaseal-sync: $host kept its store locked for ${REMOTE_LOCK_WAIT}s, so $remote_path was left unchanged" >&2
     elif [ "$rc" -eq 7 ]; then
       echo "omaseal-sync: $host cannot lock the store, so $remote_path was left unchanged. It needs flock with -w (util-linux) or a working python3: on a Mac run 'xcode-select --install' there; on a BusyBox system install util-linux flock or python3." >&2

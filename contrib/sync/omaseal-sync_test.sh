@@ -105,6 +105,39 @@ fi
 if [ -n "${DROP_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
   rm -f "$(dirname -- "$OMASEAL_REPLICA_PATH")"/store.json.omaseal-sync.*.tmp
 fi
+# The connection drops mid-install, before the temporary file is moved, and the
+# remote command keeps running until "release" appears.
+if [ -n "${DROP_MID_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
+  {
+    (
+      mv() {
+        case "$2" in
+          *.tmp)
+            touch "$DROP_MID_INSTALL/paused"
+            while [ ! -f "$DROP_MID_INSTALL/release" ]; do sleep 0.05; done ;;
+        esac
+        command mv "$@"
+      }
+      eval "$@"
+    ) && status=0 || status=$?
+    echo "$status" > "$DROP_MID_INSTALL/done"
+  } >/dev/null 2>&1 &
+  until [ -f "$DROP_MID_INSTALL/paused" ]; do sleep 0.05; done
+  exit 255
+fi
+# The connection is lost before the install starts.
+if [ -n "${DROP_BEFORE_INSTALL:-}" ] && [[ "$*" == *"recipients list"* ]]; then
+  exit 255
+fi
+# A rename that fails: of the new store into place, or of the saved copy.
+if [ -n "${FAIL_MV:-}" ]; then
+  mv() {
+    case "$3" in
+      *"$FAIL_MV") return 1 ;;
+    esac
+    command mv "$@"
+  }
+fi
 # A Mac without developer tools: python3 is a stub that only says so.
 if [ -n "${NO_PYTHON:-}" ]; then
   python3() { echo "xcode-select: note: No developer tools were found" >&2; return 1; }
@@ -647,7 +680,72 @@ assert_eq "drop during the query exits 1" "$run_rc" "1"
 assert_eq "drop during the query keeps the store" "$(hash_of "$DST/store.json")" "$keep_hash"
 assert_eq "drop during the query keeps the previous copy" "$(hash_of "$DST/store.json.prev")" "$prev_hash"
 
+# The connection drops mid-install: the install finishes and nothing is lost.
+make_store "$SRC/store.json" 2 3
+make_store "$DST/store.json" 2 1
+make_store "$DST/store.json.prev" 2 5
+keep_hash="$(hash_of "$DST/store.json")"
+older_hash="$(hash_of "$DST/store.json.prev")"
+mkdir -p "$tmpdir/mid"
+export DROP_MID_INSTALL="$tmpdir/mid"
+run_sync
+unset DROP_MID_INSTALL
+touch "$tmpdir/mid/release"
+for _ in $(seq 200); do [ -f "$tmpdir/mid/done" ] && break; sleep 0.05; done
+if [ "$(hash_of "$DST/store.json")" = "$keep_hash" ]; then
+  assert_eq "lost connection: a failed install keeps the older copy" "$(hash_of "$DST/store.json.prev")" "$older_hash"
+fi
+assert_eq "lost connection exits 1" "$run_rc" "1"
+assert "lost connection says it may finish" output_has "$run_out" "may still finish"
+assert_eq "lost connection: the install succeeds" "$(cat "$tmpdir/mid/done")" "0"
+assert_eq "lost connection: new store installed" "$(hash_of "$DST/store.json")" "$(hash_of "$SRC/store.json")"
+assert_eq "lost connection: replaced store kept" "$(hash_of "$DST/store.json.prev")" "$keep_hash"
+assert "lost connection: no temp file" no_temp_leftover "$DST"
+
+# Left-over temporary files are private and the next push removes them, but
+# not one newer than its own.
+make_store "$SRC/store.json" 2 4
+chmod 644 "$SRC/store.json"
+export DROP_BEFORE_INSTALL=1
+run_sync
+unset DROP_BEFORE_INSTALL
+leftover="$(find "$DST" -maxdepth 1 -name 'store.json.omaseal-sync.*.tmp')"
+assert "dropped connection leaves one temp file" test -f "$leftover"
+assert_eq "left-over temp file is 0600" "$(stat -c %a "$leftover" 2>/dev/null || stat -f %Lp "$leftover")" "600"
+touch -t 203701010000 "$DST/store.json.omaseal-sync.newer.tmp"
+run_sync
+assert_eq "push after a drop exits 0" "$run_rc" "0"
+assert "push removes the left-over file" test ! -e "$leftover"
+assert "push keeps a newer temp file" test -e "$DST/store.json.omaseal-sync.newer.tmp"
+rm -f "$DST/store.json.omaseal-sync.newer.tmp"
+
+# A failed replace keeps the older copy; a failed copy publish says where it is.
+make_store "$SRC/store.json" 2 3
+make_store "$DST/store.json" 2 1
+make_store "$DST/store.json.prev" 2 5
+keep_hash="$(hash_of "$DST/store.json")"
+prev_hash="$(hash_of "$DST/store.json.prev")"
+export FAIL_MV=/store.json
+run_sync
+unset FAIL_MV
+assert_eq "failed replace exits 1" "$run_rc" "1"
+assert_eq "failed replace keeps the store" "$(hash_of "$DST/store.json")" "$keep_hash"
+assert_eq "failed replace keeps the previous copy" "$(hash_of "$DST/store.json.prev")" "$prev_hash"
+assert "failed replace leaves no temp file" no_temp_leftover "$DST"
+assert "failed replace leaves no copy behind" test ! -e "$DST/store.json.prev.new"
+export FAIL_MV=/store.json.prev
+run_sync
+unset FAIL_MV
+assert_eq "failed copy publish exits 1" "$run_rc" "1"
+assert "failed copy publish says where it is" output_has "$run_out" "store.json.prev.new"
+assert_eq "failed copy publish installed the store" "$(hash_of "$DST/store.json")" "$(hash_of "$SRC/store.json")"
+assert_eq "failed copy publish keeps the replaced store" "$(hash_of "$DST/store.json.prev.new")" "$keep_hash"
+rm -f "$DST/store.json.prev.new"
+
 # Nothing usable to lock with: say what is missing and change nothing.
+make_store "$DST/store.json" 2 1
+keep_hash="$(hash_of "$DST/store.json")"
+prev_hash="$(hash_of "$DST/store.json.prev")"
 for tools in "NO_FLOCK" "BUSYBOX_FLOCK"; do
   export "$tools=1" NO_PYTHON=1
   run_sync
