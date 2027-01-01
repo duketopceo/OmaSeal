@@ -532,10 +532,10 @@ while True:
 else
   exit 7
 fi
+if ! ${state_env}omaseal recipients list --json 9>&- 2>/dev/null | grep -q '\"replica\":true'; then exit 9; fi
 # The primary removes the file when it gives up, such as on a dropped
 # connection; going on would overwrite the previous copy.
 [ -f $q_tmp ] || exit 1
-if ! ${state_env}omaseal recipients list --json 9>&- 2>/dev/null | grep -q '\"replica\":true'; then exit 9; fi
 if [ -f $q_dest ]; then
   if cmp -s $q_tmp $q_dest; then rm -f $q_tmp; chmod 600 $q_dest; exit; fi
   rm -f $q_new && (umask 077 && cp $q_dest $q_new) && chmod 600 $q_new && mv -f $q_new $q_prev || exit 1

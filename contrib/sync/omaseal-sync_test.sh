@@ -171,6 +171,10 @@ SH
 cat > "$BIN/omaseal" <<'SH'
 #!/usr/bin/env bash
 [ "$*" = "recipients list --json" ] || exit 2
+# The connection drops while the replica-mode query runs.
+if [ -n "${DROP_IN_QUERY:-}" ]; then
+  rm -f "$(dirname -- "$OMASEAL_REPLICA_PATH")"/store.json.omaseal-sync.*.tmp
+fi
 if [ -n "${FD_LOG:-}" ]; then
   if { : >&9; } 2>/dev/null; then echo open >> "$FD_LOG"; else echo closed >> "$FD_LOG"; fi
 fi
@@ -636,6 +640,12 @@ unset DROP_INSTALL
 assert_eq "dropped push exits 1" "$run_rc" "1"
 assert_eq "dropped push keeps the store" "$(hash_of "$DST/store.json")" "$keep_hash"
 assert_eq "dropped push keeps the previous copy" "$(hash_of "$DST/store.json.prev")" "$prev_hash"
+export DROP_IN_QUERY=1
+run_sync
+unset DROP_IN_QUERY
+assert_eq "drop during the query exits 1" "$run_rc" "1"
+assert_eq "drop during the query keeps the store" "$(hash_of "$DST/store.json")" "$keep_hash"
+assert_eq "drop during the query keeps the previous copy" "$(hash_of "$DST/store.json.prev")" "$prev_hash"
 
 # Nothing usable to lock with: say what is missing and change nothing.
 for tools in "NO_FLOCK" "BUSYBOX_FLOCK"; do
