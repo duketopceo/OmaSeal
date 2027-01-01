@@ -331,6 +331,42 @@ func TestHermesYAMLRefusesAmbiguousDocuments(t *testing.T) {
 	}
 }
 
+func TestExpandUserPathMatchesThePlugin(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	old := lookupUserHome
+	t.Cleanup(func() { lookupUserHome = old })
+	other := t.TempDir()
+	lookupUserHome = func(name string) (string, error) {
+		if name == "alice" {
+			return other, nil
+		}
+		return "", errors.New("no such user")
+	}
+	for in, want := range map[string]string{
+		"~":                   home,
+		"~/bin/omaseal":       filepath.Join(home, "bin", "omaseal"),
+		"~alice/bin/omaseal":  filepath.Join(other, "bin", "omaseal"),
+		"~nobody/bin/omaseal": "~nobody/bin/omaseal",
+		"/usr/bin/omaseal":    "/usr/bin/omaseal",
+	} {
+		if got := expandUserPath(in); got != want {
+			t.Errorf("expandUserPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// And status uses it.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(other, "omaseal"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if ok, detail := hermesBinary("~alice/omaseal"); !ok {
+		t.Fatalf("~alice binary_path: %s", detail)
+	}
+}
+
 func TestHermesStatusMatchesWhatThePluginLoads(t *testing.T) {
 	env := newHermesTestEnv(t)
 	env.writeConfig(t, "model: m\n", 0o600)

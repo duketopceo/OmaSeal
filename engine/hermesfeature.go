@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -307,6 +308,35 @@ func hermesStatus(detailed bool) featureStatus {
 	return out
 }
 
+var lookupUserHome = func(name string) (string, error) {
+	u, err := user.Lookup(name)
+	if err != nil {
+		return "", err
+	}
+	return u.HomeDir, nil
+}
+
+// expandUserPath expands "~" and "~name" as Python's expanduser does for the
+// plugin; a path it cannot expand is returned unchanged.
+func expandUserPath(path string) string {
+	rest, ok := strings.CutPrefix(path, "~")
+	if !ok {
+		return path
+	}
+	name, tail, _ := strings.Cut(rest, "/")
+	var home string
+	var err error
+	if name == "" {
+		home, err = os.UserHomeDir()
+	} else {
+		home, err = lookupUserHome(name)
+	}
+	if err != nil {
+		return path
+	}
+	return filepath.Join(home, tail)
+}
+
 // hermesBinary finds omaseal the way the plugin does: an executable
 // binary_path wins, and a configured one that is not executable is not
 // replaced by a search of PATH.
@@ -317,12 +347,7 @@ func hermesBinary(configured string) (bool, string) {
 		}
 		return true, "omaseal found on PATH"
 	}
-	path := configured
-	if rest, ok := strings.CutPrefix(path, "~/"); ok {
-		if home, err := os.UserHomeDir(); err == nil {
-			path = filepath.Join(home, rest)
-		}
-	}
+	path := expandUserPath(configured)
 	if !strings.ContainsRune(path, os.PathSeparator) {
 		path = "." + string(os.PathSeparator) + path
 	}
