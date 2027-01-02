@@ -1,0 +1,860 @@
+namespace omaseal.age
+
+// Pre-alpha, unaudited Blood implementation of the age v1 format.
+// Do not use for production secrets until the Blood crypto layer is audited.
+pub enum Error {
+    Msg(str),
+}
+
+const AGE_INTRO: str = "age-encryption.org/v1\n"
+const BE_VERIFY_ERROR: str = "age format error"
+// scrypt needs 128 * 8 * 2^log_n bytes: 512 MiB at 19, within the 1 GiB budget
+// below. A file asking for more is refused before anything is allocated.
+const MAX_SCRYPT_LOG_N: u8 = 19u8
+const WORK_FACTOR_TOO_HIGH: str = "scrypt work factor is above the supported maximum of 19"
+const DEFAULT_SCRYPT_LOG_N: u8 = 18u8
+
+@derive(Copy)
+pub struct Identity {
+    secret: [u8; 32],
+    public: [u8; 32],
+}
+
+@derive(Copy)
+pub struct Recipient {
+    public: [u8; 32],
+}
+
+// The text to show for a failed decryption: the work-factor limit is named, so
+// that it is not mistaken for a wrong passphrase. Everything else stays vague.
+pub fn failure_text(e: Error, fallback: str) -> str {
+    match e {
+        .Msg(m) => if m == WORK_FACTOR_TOO_HIGH { m.clone() } else { fallback.clone() },
+    }
+}
+
+pub fn err(s: str) -> Error {
+    Error.Msg(s.clone())
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+fn fixed32(v: Vec<u8>) -> [u8; 32] fails { Error } {
+    if v.len() != 32u64 {
+        fail .Msg("expected 32 bytes")
+    };
+    let out: [u8; 32] = [0u8; 32]
+    for i: u64 in 0u64..32u64 {
+        out[i] = v[i]
+    };
+    out
+}
+
+fn fixed16(v: Vec<u8>) -> [u8; 16] fails { Error } {
+    if v.len() != 16u64 {
+        fail .Msg("expected 16 bytes")
+    };
+    let out: [u8; 16] = [0u8; 16]
+    for i: u64 in 0u64..16u64 {
+        out[i] = v[i]
+    };
+    out
+}
+
+fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        _ => fail .Msg("random source failed"),
+    }
+}
+
+fn base64_raw(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.StandardNoPad)
+}
+
+fn base64_std(data: [u8]) -> str {
+    std.enc.base64_str(data, std.enc.Base64.Standard)
+}
+
+fn base64_raw_decode(s: [u8]) -> Vec<u8> fails { Error } {
+    try {
+        std.enc.base64_decode_vec_with(s, std.enc.Base64.StandardNoPad, std.enc.Base64Mode.Strict)?
+    } catch {
+        _ => fail .Msg("invalid age base64"),
+    }
+}
+
+fn base64_std_decode(s: str) -> Vec<u8> fails { Error } {
+    try {
+        std.enc.base64_decode_vec_with(bytes_of(s).view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+    } catch {
+        _ => fail .Msg("invalid envelope base64"),
+    }
+}
+
+pub fn base64_standard_encode(data: [u8]) -> str {
+    base64_std(data)
+}
+
+pub fn base64_standard_decode(s: str) -> Vec<u8> fails { Error } {
+    base64_std_decode(s)?
+}
+
+fn hkdf_extract(salt: [u8], ikm: [u8]) -> [u8; 32] {
+    std.crypto.hkdf_sha256_extract(salt, ikm)
+}
+
+fn hkdf_expand(prk: [u8], info: [u8], len: u64) -> Vec<u8> fails { Error } {
+    try {
+        std.crypto.hkdf_sha256_expand(prk, info, len)?
+    } catch {
+        _ => fail .Msg("hkdf expand failed"),
+    }
+}
+
+fn hkdf_32(ikm: [u8], salt: [u8], info: str) -> [u8; 32] fails { Error } {
+    let prk: [u8; 32] = hkdf_extract(salt, ikm)
+    let info_bytes: Vec<u8> = bytes_of(info)
+    let okm: Vec<u8> = hkdf_expand(prk, info_bytes.view_of(), 32u64)?
+    fixed32(okm)?
+}
+
+fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+    std.crypto.hmac_sha256(key, data)
+}
+
+fn aead_seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain.len() + 16u64)
+    try {
+        std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out)?
+    } catch {
+        _ => fail .Msg("aead seal failed"),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn aead_open(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+    if sealed.len() < 16u64 {
+        fail .Msg("aead ciphertext too short")
+    };
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sealed.len() - 16u64)
+    try {
+        std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out)?
+    } catch {
+        _ => fail .Msg("aead authentication failed"),
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn x25519_public(secret: [u8; 32]) -> [u8; 32] {
+    std.crypto.x25519_public(secret)
+}
+
+fn x25519_shared(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { Error } {
+    try {
+        std.crypto.x25519_shared(secret, peer)?
+    } catch {
+        _ => fail .Msg("x25519 shared secret failed"),
+    }
+}
+
+fn x25519_shared_checked(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { Error } {
+    let shared: [u8; 32] = x25519_shared(secret, peer)?
+    let all_zero: bool = loop (i: u64 = 0u64, z: bool = true) {
+        if i >= 32u64 { break z }
+        if shared[i] != 0u8 { continue(i + 1u64, false) }
+        continue(i + 1u64, z)
+    }
+    if all_zero {
+        fail .Msg("low-order x25519 public key")
+    };
+    shared
+}
+
+fn concat32(a: [u8; 32], b: [u8; 32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    for i: u64 in 0u64..32u64 {
+        out.push(a[i])
+    }
+    for i: u64 in 0u64..32u64 {
+        out.push(b[i])
+    }
+    out
+}
+
+fn zero_nonce() -> [u8; 12] {
+    let n: [u8; 12] = [0u8; 12]
+    n
+}
+
+// --- Bech32 (BIP-173, not bech32m) ---
+
+const BECH32_CHARS: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+const BECH32_GEN: [u32; 5] = [0x3b6a57b2u32, 0x26508e6du32, 0x1ea119fau32, 0x3d4233ddu32, 0x2a1462b3u32]
+
+fn bech32_polymod_step(chk: u32, v: u32) -> u32 {
+    let top: u32 = chk >> 25u32
+    let next: u32 = ((chk & 0x1ffffffu32) << 5u32) ^ v
+    if ((top >> 0u32) & 1u32) != 0u32 { next ^= BECH32_GEN[0] }
+    if ((top >> 1u32) & 1u32) != 0u32 { next ^= BECH32_GEN[1] }
+    if ((top >> 2u32) & 1u32) != 0u32 { next ^= BECH32_GEN[2] }
+    if ((top >> 3u32) & 1u32) != 0u32 { next ^= BECH32_GEN[3] }
+    if ((top >> 4u32) & 1u32) != 0u32 { next ^= BECH32_GEN[4] }
+    next
+}
+
+fn bech32_hrp_polymod(hrp: str, lowercase: bool) -> u32 fails { Error } {
+    let chk: u32 = 1u32
+    for i: u64 in 0u64..hrp.len() {
+        let c: u8 = hrp.byte(i)
+        if c < 33u8 || c > 126u8 {
+            fail .Msg("invalid bech32 hrp")
+        };
+        let lower: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if !lowercase && c >= 97u8 && c <= 122u8 {
+            fail .Msg("mixed-case bech32")
+        }
+        chk = bech32_polymod_step(chk, (lower >> 5u8).to_u32())
+    }
+    chk = bech32_polymod_step(chk, 0u32)
+    for i: u64 in 0u64..hrp.len() {
+        let c: u8 = hrp.byte(i)
+        let lower: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        chk = bech32_polymod_step(chk, (lower & 31u8).to_u32())
+    }
+    chk
+}
+
+fn bech32_charset_index(c: u8) -> Option<u8> {
+    let lower: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+    let idx: u8 = loop (i: u64 = 0u64, found: u8 = 255u8) {
+        if i >= BECH32_CHARS.len() { break found }
+        if BECH32_CHARS.byte(i) == lower { break i.to_u8() }
+        continue(i + 1u64, found)
+    }
+    if idx == 255u8 { .None } else { .Some(idx) }
+}
+
+fn convert_bits_8_to_5(data: [u8], pad: bool) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i: u64 in 0u64..data.len() {
+        acc = (acc << 8u32) | data[i].to_u32()
+        bits += 8u32
+        while bits >= 5u32 {
+            bits -= 5u32
+            let v: u8 = ((acc >> bits) & 31u32).to_u8()
+            out.push(v)
+        }
+    }
+    if pad && bits > 0u32 {
+        let v: u8 = ((acc << (5u32 - bits)) & 31u32).to_u8()
+        out.push(v)
+    } else if bits >= 5u32 || ((acc << (5u32 - bits)) & 31u32) != 0u32 {
+        fail .Msg("invalid bech32 padding")
+    };
+    out
+}
+
+fn convert_bits_5_to_8(data: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.new()
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    for i: u64 in 0u64..data.len() {
+        let v: u8 = data[i]
+        if v > 31u8 { fail .Msg("invalid bech32 data symbol") }
+        acc = (acc << 5u32) | v.to_u32()
+        bits += 5u32
+        while bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 255u32).to_u8())
+        }
+    }
+    if bits >= 5u32 || ((acc << (8u32 - bits)) & 255u32) != 0u32 {
+        fail .Msg("invalid bech32 data padding")
+    };
+    out
+}
+
+fn bech32_encode(hrp: str, data: [u8], uppercase: bool) -> str fails { Error } {
+    let chk_hrp: u32 = bech32_hrp_polymod(hrp, !uppercase)?
+    let chk: u32 = chk_hrp
+    for i: u64 in 0u64..data.len() {
+        if data[i] > 31u8 { fail .Msg("bech32 symbol out of range") }
+        chk = bech32_polymod_step(chk, data[i].to_u32())
+    }
+    for _: u64 in 0u64..6u64 {
+        chk = bech32_polymod_step(chk, 0u32)
+    }
+    chk ^= 1u32
+    let out: str = hrp.clone()
+    out.push("1")
+    for i: u64 in 0u64..data.len() {
+        let c: u8 = BECH32_CHARS.byte(data[i].to_u64())
+        out.push(str_of_byte(if uppercase { if c >= 97u8 { c - 32u8 } else { c } } else { c }))
+    }
+    let j: u64 = 0u64
+    while j < 6u64 {
+        let shift: u32 = (5u32 * (5u32 - j.to_u32())) + 0u32
+        let v: u8 = ((chk >> shift) & 31u32).to_u8()
+        let c: u8 = BECH32_CHARS.byte(v.to_u64())
+        out.push(str_of_byte(if uppercase { if c >= 97u8 { c - 32u8 } else { c } } else { c }))
+        j += 1u64
+    }
+    out
+}
+
+fn str_of_byte(b: u8) -> str {
+    let v: Vec<u8> = Vec.with_capacity(1u64)
+    v.push(b)
+    let s: str = try {
+        std.text.from_utf8_slice(v.view_of())?
+    } catch {
+        _ => "",
+    }
+    s
+}
+
+fn bech32_decode(s: str, expected_hrp: str) -> Vec<u8> fails { Error } {
+    if s.len() < 8u64 { fail .Msg("bech32 string too short") }
+    let has_lower: bool = false
+    let has_upper: bool = false
+    for i: u64 in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c < 33u8 || c > 126u8 { fail .Msg("invalid bech32 character") }
+        if c >= 97u8 && c <= 122u8 { has_lower = true }
+        if c >= 65u8 && c <= 90u8 { has_upper = true }
+    }
+    if has_lower && has_upper { fail .Msg("mixed-case bech32") }
+    let sep: u64 = loop (i: u64 = 0u64, at: u64 = 0u64) {
+        if i >= s.len() { break at }
+        if s.byte(i) == 49u8 { at = i }
+        continue(i + 1u64, at)
+    }
+    if sep == 0u64 || sep + 7u64 > s.len() { fail .Msg("invalid bech32 separator") }
+    let hrp: str = s[0u64..sep]
+    let lower_hrp: Vec<u8> = Vec.with_capacity(hrp.len())
+    for i: u64 in 0u64..hrp.len() {
+        let c: u8 = hrp.byte(i)
+        lower_hrp.push(if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c })
+    }
+    let lower_hrp_str: str = try {
+        std.text.from_utf8_slice(lower_hrp.view_of())?
+    } catch {
+        _ => fail .Msg("invalid bech32 hrp"),
+    }
+    if lower_hrp_str != expected_hrp { fail .Msg("unexpected bech32 hrp") }
+    let data_len: u64 = s.len() - sep - 1u64
+    let vals: Vec<u8> = Vec.with_capacity(data_len)
+    for i: u64 in 0u64..data_len {
+        let c: u8 = s.byte(sep + 1u64 + i)
+        let idx: u8 = match bech32_charset_index(c) {
+            .Some(v) => v,
+            .None => fail .Msg("invalid bech32 data character"),
+        }
+        vals.push(idx)
+    }
+    let chk: u32 = bech32_hrp_polymod(hrp, !has_upper)?
+    for i: u64 in 0u64..vals.len() {
+        chk = bech32_polymod_step(chk, vals[i].to_u32())
+    }
+    if chk != 1u32 { fail .Msg("invalid bech32 checksum") }
+    if vals.len() < 6u64 { fail .Msg("missing bech32 checksum") }
+    convert_bits_5_to_8(vals.view_of()[0u64..(vals.len() - 6u64)])?
+}
+
+pub fn identity_from_string(s: str) -> [u8; 32] fails { Error } {
+    let v: Vec<u8> = bech32_decode(s, "age-secret-key-")?
+    fixed32(v)?
+}
+
+pub fn recipient_from_string(s: str) -> [u8; 32] fails { Error } {
+    let v: Vec<u8> = bech32_decode(s, "age")?
+    fixed32(v)?
+}
+
+pub fn identity_string(secret: [u8; 32]) -> str fails { Error } {
+    let data: Vec<u8> = convert_bits_8_to_5(secret, true)?
+    bech32_encode("AGE-SECRET-KEY-", data.view_of(), true)?
+}
+
+pub fn recipient_string(public: [u8; 32]) -> str fails { Error } {
+    let data: Vec<u8> = convert_bits_8_to_5(public, true)?
+    bech32_encode("age", data.view_of(), false)?
+}
+
+pub fn generate_identity() -> Identity needs { std.sys.Random } fails { Error } {
+    let secret: [u8; 32] = fixed32(random_bytes(32u64)?)?
+    let public: [u8; 32] = x25519_public(secret)
+    Identity { secret: secret, public: public }
+}
+
+pub fn identity_public(secret: [u8; 32]) -> [u8; 32] {
+    x25519_public(secret)
+}
+
+// --- age X25519 stanza ---
+
+fn x25519_wrap_key(shared: [u8; 32], ephemeral: [u8; 32], recipient: [u8; 32]) -> [u8; 32] fails { Error } {
+    let salt: Vec<u8> = concat32(ephemeral, recipient)
+    hkdf_32(shared, salt.view_of(), "age-encryption.org/v1/X25519")?
+}
+
+fn x25519_wrap(file_key: [u8; 16], recipient: [u8; 32]) -> (str, Vec<u8>) needs { std.sys.Random } fails { Error } {
+    let eph_secret: [u8; 32] = fixed32(random_bytes(32u64)?)?
+    let eph_public: [u8; 32] = x25519_public(eph_secret)
+    let shared: [u8; 32] = x25519_shared_checked(eph_secret, recipient)?
+    let key: [u8; 32] = x25519_wrap_key(shared, eph_public, recipient)?
+    let sealed: Vec<u8> = aead_seal(key, zero_nonce(), zero_slice(), file_key)?
+    (base64_raw(eph_public), sealed)
+}
+
+fn zero_slice() -> [u8; 0] {
+    []
+}
+
+fn x25519_unwrap(identity_secret: [u8; 32], identity_public: [u8; 32], arg: str, body: [u8]) -> Option<[u8; 16]> {
+    let eph_bytes: Vec<u8> = try {
+        base64_raw_decode(bytes_of(arg).view_of())?
+    } catch {
+        _ => return .None,
+    }
+    let eph: [u8; 32] = try {
+        fixed32(eph_bytes)?
+    } catch {
+        _ => return .None,
+    }
+    let shared: [u8; 32] = try {
+        x25519_shared_checked(identity_secret, eph)?
+    } catch {
+        _ => return .None,
+    }
+    let key: [u8; 32] = try {
+        x25519_wrap_key(shared, eph, identity_public)?
+    } catch {
+        _ => return .None,
+    }
+    let plain: Vec<u8> = try {
+        aead_open(key, zero_nonce(), zero_slice(), body)?
+    } catch {
+        _ => return .None,
+    }
+    let fk: [u8; 16] = try {
+        fixed16(plain)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(fk)
+}
+
+// --- age scrypt stanza ---
+
+fn scrypt_derive(passphrase: [u8], salt16: [u8; 16], log_n: u8) -> [u8; 32] fails { Error } {
+    if log_n == 0u8 { fail .Msg("invalid scrypt work factor") }
+    if log_n > MAX_SCRYPT_LOG_N { fail .Msg(WORK_FACTOR_TOO_HIGH.clone()) }
+    let full_salt: Vec<u8> = Vec.with_capacity(33u64)
+    let prefix: Vec<u8> = bytes_of("age-encryption.org/v1/scrypt")
+    full_salt.push_bytes(prefix.view_of())
+    for i: u64 in 0u64..16u64 {
+        full_salt.push(salt16[i])
+    }
+    let params: std.crypto.ScryptParams = try {
+        std.crypto.ScryptParams.new(log_n, 8u32, 1u32, 1_073_741_824u64)?
+    } catch {
+        _ => fail .Msg("invalid scrypt parameters"),
+    }
+    let key: Vec<u8> = try {
+        std.crypto.scrypt(passphrase, full_salt.view_of(), params, 32u64)?
+    } catch {
+        _ => fail .Msg("scrypt derivation failed"),
+    }
+    fixed32(key)?
+}
+
+fn scrypt_wrap(file_key: [u8; 16], passphrase: str, log_n: u8) -> (str, Vec<u8>) needs { std.sys.Random } fails { Error } {
+    if passphrase.len() == 0u64 { fail .Msg("passphrase must not be empty") }
+    let salt16: [u8; 16] = fixed16(random_bytes(16u64)?)?
+    let key: [u8; 32] = scrypt_derive(bytes_of(passphrase).view_of(), salt16, log_n)?
+    let sealed: Vec<u8> = aead_seal(key, zero_nonce(), zero_slice(), file_key)?
+    (base64_raw(salt16), sealed)
+}
+
+fn scrypt_unwrap(passphrase: str, salt_arg: str, log_n_arg: str, body: [u8]) -> Vec<u8> fails { Error } {
+    if !valid_decimal(log_n_arg) { fail .Msg("invalid scrypt work factor") }
+    let log_n_u64: u64 = try {
+        std.num.parse_u64(log_n_arg)?
+    } catch {
+        _ => fail .Msg("invalid scrypt work factor"),
+    }
+    if log_n_u64 == 0u64 { fail .Msg("invalid scrypt work factor") }
+    if log_n_u64 > MAX_SCRYPT_LOG_N.to_u64() { fail .Msg(WORK_FACTOR_TOO_HIGH.clone()) }
+    let salt_bytes: Vec<u8> = base64_raw_decode(bytes_of(salt_arg).view_of())?
+    let salt16: [u8; 16] = fixed16(salt_bytes)?
+    let key: [u8; 32] = scrypt_derive(bytes_of(passphrase).view_of(), salt16, log_n_u64.to_u8())?
+    aead_open(key, zero_nonce(), zero_slice(), body)?
+}
+
+fn valid_decimal(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    if s.byte(0u64) == 48u8 && s.len() > 1u64 { return false }
+    for i: u64 in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+    }
+    true
+}
+
+// --- age header parsing and payload ---
+
+pub struct Stanza {
+    typ: str,
+    args: Vec<str>,
+    body: Vec<u8>,
+}
+
+fn find_newline(data: [u8], from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < data.len() {
+        if data[i] == 10u8 { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn slice_to_str(data: [u8], from: u64, to: u64) -> str fails { Error } {
+    try {
+        std.text.from_utf8_slice(data[from..to])?
+    } catch {
+        _ => fail .Msg("header is not UTF-8"),
+    }
+}
+
+fn is_footer_prefix(line: [u8]) -> bool {
+    line.len() >= 3u64 && line[0] == 45u8 && line[1] == 45u8 && line[2] == 45u8
+}
+
+struct ParsedHeader {
+    stanzas: Vec<Stanza>,
+    mac: [u8; 32],
+    mac_key_verified: bool,
+    header_without_mac: Vec<u8>,
+    payload_start: u64,
+}
+
+fn parse_header(data: [u8]) -> ParsedHeader fails { Error } {
+    let intro: Vec<u8> = bytes_of(AGE_INTRO)
+    if data.len() < intro.len() || !std.bytes.eq(data[0u64..intro.len()], intro.view_of()) {
+        fail .Msg("not an age v1 file")
+    }
+    let pos: u64 = intro.len()
+    let stanzas: Vec<Stanza> = Vec.new()
+    let mac_bytes: [u8; 32] = [0u8; 32]
+    let header_without_mac: Vec<u8> = Vec.new()
+    let mac_found: bool = false
+    while pos < data.len() {
+        let nl: u64 = match find_newline(data, pos) {
+            .Some(v) => v,
+            .None => fail .Msg("unterminated age header line"),
+        }
+        let line: [u8] = data[pos..nl]
+        if is_footer_prefix(line) {
+            if line.len() == 3u64 {
+                fail .Msg("age header is missing its MAC")
+            }
+            if line.len() != 3u64 + 1u64 + 43u64 {
+                fail .Msg("invalid age header MAC line")
+            }
+            if line[3] != 32u8 { fail .Msg("invalid age header MAC separator") }
+            let mac_decoded: Vec<u8> = base64_raw_decode(line[4u64..line.len()])?
+            mac_bytes = fixed32(mac_decoded)?
+            header_without_mac = Vec.with_capacity(pos + 3u64)
+            for i: u64 in 0u64..(pos + 3u64) {
+                header_without_mac.push(data[i])
+            }
+            pos = nl + 1u64
+            mac_found = true
+            break
+        }
+        if line.len() < 3u64 || line[0] != 45u8 || line[1] != 62u8 || line[2] != 32u8 {
+            fail .Msg("invalid age stanza header")
+        }
+        let header_text: str = slice_to_str(line, 3u64, line.len())?
+        let parts: Vec<str> = header_text.split(" ")
+        if parts.len() == 0u64 { fail .Msg("empty age stanza type") }
+        for i: u64 in 0u64..parts.len() {
+            if parts[i].len() == 0u64 { fail .Msg("empty age stanza argument") }
+        }
+        let typ: str = parts[0u64].clone()
+        let args: Vec<str> = Vec.new()
+        for i: u64 in 1u64..parts.len() {
+            args.push(parts[i].clone())
+        }
+        pos = nl + 1u64
+        let body: Vec<u8> = Vec.new()
+        let body_done: bool = false
+        while !body_done {
+            if pos >= data.len() { fail .Msg("unterminated age stanza body") }
+            let bnl: u64 = match find_newline(data, pos) {
+                .Some(v) => v,
+                .None => fail .Msg("unterminated age stanza body line"),
+            }
+            let bline: [u8] = data[pos..bnl]
+            if bline.len() > 64u64 { fail .Msg("age stanza body line too long") }
+            let chunk: Vec<u8> = base64_raw_decode(bline)?
+            body.push_bytes(chunk.view_of())
+            pos = bnl + 1u64
+            if chunk_len_is_short(bline.len()) {
+                body_done = true
+            }
+        }
+        stanzas.push(Stanza { typ: typ, args: args, body: body })
+    }
+    if !mac_found { fail .Msg("age header has no MAC") }
+    if stanzas.len() == 0u64 { fail .Msg("age header has no stanzas") }
+    let scrypt_count: u64 = 0u64
+    for i: u64 in 0u64..stanzas.len() {
+        let s: Stanza = stanzas[i]
+        if s.typ == "scrypt" {
+            scrypt_count += 1u64
+            if s.args.len() != 2u64 { fail .Msg("invalid scrypt stanza") }
+            if s.body.len() != 32u64 { fail .Msg("invalid scrypt stanza body") }
+            if !valid_decimal(s.args[1u64]) { fail .Msg("invalid scrypt work factor") }
+        } else if s.typ == "X25519" {
+            if s.args.len() != 1u64 { fail .Msg("invalid X25519 stanza") }
+            if s.body.len() != 32u64 { fail .Msg("invalid X25519 stanza body") }
+            let ep: Vec<u8> = base64_raw_decode(bytes_of(s.args[0u64]).view_of())?
+            if ep.len() != 32u64 { fail .Msg("invalid X25519 ephemeral key") }
+        }
+        // age requires unknown stanza types to be ignored; the header MAC
+        // still covers them.
+    }
+    if scrypt_count > 0u64 && (scrypt_count != 1u64 || stanzas.len() != 1u64) {
+        fail .Msg("scrypt stanza must be the only stanza")
+    }
+    ParsedHeader {
+        stanzas: stanzas,
+        mac: mac_bytes,
+        mac_key_verified: false,
+        header_without_mac: header_without_mac,
+        payload_start: pos,
+    }
+}
+
+fn chunk_len_is_short(line_len: u64) -> bool {
+    line_len < 64u64
+}
+
+fn header_mac_key(file_key: [u8; 16]) -> [u8; 32] fails { Error } {
+    hkdf_32(file_key, zero_slice(), "header")?
+}
+
+fn verify_header_mac(file_key: [u8; 16], hdr: ParsedHeader) -> bool fails { Error } {
+    let key: [u8; 32] = header_mac_key(file_key)?
+    std.crypto.hmac_sha256_verify(key, hdr.header_without_mac.view_of(), hdr.mac)
+}
+
+fn unwrap_file_key(hdr: ParsedHeader, identities: [Identity], passphrase: Option<str>) -> [u8; 16] fails { Error } {
+    if hdr.stanzas.len() == 0u64 { fail .Msg("age header has no stanzas") }
+    if hdr.stanzas[0u64].typ == "scrypt" {
+        let pass: str = match passphrase {
+            .Some(v) => v,
+            .None => fail .Msg("passphrase required for scrypt identity"),
+        }
+        let s: Stanza = hdr.stanzas[0u64]
+        let plain: Vec<u8> = scrypt_unwrap(pass, s.args[0u64], s.args[1u64], s.body.view_of())?
+        let fk: [u8; 16] = fixed16(plain)?
+        if !verify_header_mac(fk, hdr)? { fail .Msg("age header MAC mismatch") }
+        return fk
+    }
+    let found: bool = false
+    let fk_out: [u8; 16] = [0u8; 16]
+    for si: u64 in 0u64..hdr.stanzas.len() {
+        let s: Stanza = hdr.stanzas[si]
+        if s.typ != "X25519" { continue }
+        for ii: u64 in 0u64..identities.len() {
+            let id: Identity = identities[ii]
+            match x25519_unwrap(id.secret, id.public, s.args[0u64], s.body.view_of()) {
+                .Some(fk) => {
+                    if !found {
+                        fk_out = fk
+                        found = true
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    if !found { fail .Msg("no identity matched the age file") }
+    if !verify_header_mac(fk_out, hdr)? { fail .Msg("age header MAC mismatch") }
+    fk_out
+}
+
+// The header builder needs the file key but Blood has no tuples with hidden state;
+// use an explicit helper instead.
+fn build_header_with_key(stanzas: Vec<(str, Vec<str>, Vec<u8>)>, file_key: [u8; 16]) -> (str, [u8; 32]) fails { Error } {
+    let header: str = AGE_INTRO
+    for i: u64 in 0u64..stanzas.len() {
+        let (typ, args, body) = stanzas[i]
+        header.push("-> ")
+        header.push(typ)
+        for j: u64 in 0u64..args.len() {
+            header.push(" ")
+            header.push(args[j])
+        }
+        header.push("\n")
+        let enc: str = base64_raw(body.view_of())
+        let k: u64 = 0u64
+        while k < enc.len() {
+            let rem: u64 = enc.len() - k
+            let take: u64 = if rem > 64u64 { 64u64 } else { rem }
+            header.push(enc[k..(k + take)])
+            header.push("\n")
+            k += take
+        }
+        if enc.len() == 0u64 || enc.len() % 64u64 == 0u64 {
+            header.push("\n")
+        }
+    }
+    header.push("---")
+    let header_without_mac: Vec<u8> = bytes_of(header)
+    let key: [u8; 32] = header_mac_key(file_key)?
+    let mac: [u8; 32] = hmac_sha256(key, header_without_mac.view_of())
+    (header, mac)
+}
+
+fn stream_nonce(counter: u64, last: bool) -> [u8; 12] {
+    let nonce: [u8; 12] = [0u8; 12]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u64 = 56u64 - (8u64 * i)
+        nonce[3u64 + i] = ((counter >> shift) & 255u64).to_u8()
+        i += 1u64
+    }
+    nonce[11u64] = if last { 1u8 } else { 0u8 }
+    nonce
+}
+
+fn encrypt_payload(file_key: [u8; 16], plain: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let payload_nonce: Vec<u8> = random_bytes(16u64)?
+    let stream_key: [u8; 32] = hkdf_32(file_key, payload_nonce.view_of(), "payload")?
+    let out: Vec<u8> = Vec.with_capacity(plain.len() + 64u64)
+    out.push_bytes(payload_nonce.view_of())
+    if plain.len() == 0u64 {
+        let sealed: Vec<u8> = aead_seal(stream_key, stream_nonce(0u64, true), zero_slice(), zero_slice())?
+        out.push_bytes(sealed.view_of())
+        return out
+    }
+    let off: u64 = 0u64
+    let ctr: u64 = 0u64
+    while off < plain.len() {
+        let rem: u64 = plain.len() - off
+        let take: u64 = if rem > 65536u64 { 65536u64 } else { rem }
+        let last: bool = off + take == plain.len()
+        let sealed: Vec<u8> = aead_seal(stream_key, stream_nonce(ctr, last), zero_slice(), plain[off..(off + take)])?
+        out.push_bytes(sealed.view_of())
+        off += take
+        ctr += 1u64
+    }
+    out
+}
+
+fn decrypt_payload(file_key: [u8; 16], data: [u8], start: u64) -> Vec<u8> fails { Error } {
+    if data.len() < start + 16u64 { fail .Msg("age payload too short") }
+    let payload_nonce: [u8] = data[start..(start + 16u64)]
+    let stream_key: [u8; 32] = hkdf_32(file_key, payload_nonce, "payload")?
+    let pos: u64 = start + 16u64
+    let plain: Vec<u8> = Vec.with_capacity(data.len() - start)
+    let ctr: u64 = 0u64
+    let done: bool = false
+    while !done {
+        if pos >= data.len() { fail .Msg("age payload has no final chunk") }
+        let rem: u64 = data.len() - pos
+        if rem > 65552u64 {
+            let chunk: [u8] = data[pos..(pos + 65552u64)]
+            let opened: Vec<u8> = aead_open(stream_key, stream_nonce(ctr, false), zero_slice(), chunk)?
+            plain.push_bytes(opened.view_of())
+            pos += 65552u64
+            ctr += 1u64
+            continue
+        }
+        if rem >= 65552u64 {
+            let chunk: [u8] = data[pos..(pos + 65552u64)]
+            let opened: Vec<u8> = aead_open(stream_key, stream_nonce(ctr, true), zero_slice(), chunk)?
+            plain.push_bytes(opened.view_of())
+            pos += 65552u64
+            done = true
+        } else {
+            if rem < 16u64 { fail .Msg("age payload final chunk too short") }
+            // Only an entirely empty payload may end in an empty chunk (as Go).
+            if rem == 16u64 && ctr > 0u64 { fail .Msg("age payload final chunk is empty") }
+            let chunk: [u8] = data[pos..data.len()]
+            let opened: Vec<u8> = aead_open(stream_key, stream_nonce(ctr, true), zero_slice(), chunk)?
+            plain.push_bytes(opened.view_of())
+            pos = data.len()
+            done = true
+        }
+    }
+    if pos != data.len() { fail .Msg("trailing data after age payload") }
+    plain
+}
+
+pub fn encrypt_x25519(recipients: [Recipient], plain: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    if recipients.len() == 0u64 { fail .Msg("at least one recipient required") }
+    let file_key: [u8; 16] = fixed16(random_bytes(16u64)?)?
+    let stanza_tuples: Vec<(str, Vec<str>, Vec<u8>)> = Vec.new()
+    for i: u64 in 0u64..recipients.len() {
+        let (arg, body) = x25519_wrap(file_key, recipients[i].public)?
+        let args: Vec<str> = Vec.with_capacity(1u64)
+        args.push(arg)
+        stanza_tuples.push(("X25519", args, body))
+    }
+    let (header, mac) = build_header_with_key(stanza_tuples, file_key)?
+    let payload: Vec<u8> = encrypt_payload(file_key, plain)?
+    let out: Vec<u8> = Vec.with_capacity(header.len() + 128u64 + payload.len())
+    out.push_bytes(bytes_of(header).view_of())
+    out.push(32u8)
+    out.push_bytes(bytes_of(base64_raw(mac)).view_of())
+    out.push(10u8)
+    out.push_bytes(payload.view_of())
+    out
+}
+
+pub fn encrypt_scrypt(passphrase: str, plain: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    encrypt_scrypt_with_work(passphrase, plain, DEFAULT_SCRYPT_LOG_N)?
+}
+
+pub fn encrypt_scrypt_with_work(passphrase: str, plain: [u8], log_n: u8) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let file_key: [u8; 16] = fixed16(random_bytes(16u64)?)?
+    let (salt_arg, body) = scrypt_wrap(file_key, passphrase, log_n)?
+    let args: Vec<str> = Vec.with_capacity(2u64)
+    args.push(salt_arg)
+    args.push(std.text.show(log_n))
+    let stanzas: Vec<(str, Vec<str>, Vec<u8>)> = Vec.with_capacity(1u64)
+    stanzas.push(("scrypt", args, body))
+    let (header, mac) = build_header_with_key(stanzas, file_key)?
+    let payload: Vec<u8> = encrypt_payload(file_key, plain)?
+    let out: Vec<u8> = Vec.with_capacity(header.len() + 128u64 + payload.len())
+    out.push_bytes(bytes_of(header).view_of())
+    out.push(32u8)
+    out.push_bytes(bytes_of(base64_raw(mac)).view_of())
+    out.push(10u8)
+    out.push_bytes(payload.view_of())
+    out
+}
+
+pub fn decrypt_x25519(ciphertext: [u8], identities: [Identity]) -> Vec<u8> fails { Error } {
+    let hdr: ParsedHeader = parse_header(ciphertext)?
+    let file_key: [u8; 16] = unwrap_file_key(hdr, identities, .None)?
+    decrypt_payload(file_key, ciphertext, hdr.payload_start)?
+}
+
+pub fn decrypt_scrypt(passphrase: str, ciphertext: [u8]) -> Vec<u8> fails { Error } {
+    let hdr: ParsedHeader = parse_header(ciphertext)?
+    let ids: Vec<Identity> = Vec.new()
+    let file_key: [u8; 16] = unwrap_file_key(hdr, ids.view_of(), .Some(passphrase.clone()))?
+    decrypt_payload(file_key, ciphertext, hdr.payload_start)?
+}
