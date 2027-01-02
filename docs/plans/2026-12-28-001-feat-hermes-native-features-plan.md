@@ -136,7 +136,7 @@ PR #128 shipped the Hermes plugin, but installation still requires a shell scrip
 | Check | Command | Covers | Done signal |
 |---|---|---|---|
 | Focused Go tests | `go -C engine test . -run 'Test.*(Feature\|Hermes\|Tailscale\|SyncService)'` | U1, U2, U3 | Pass |
-| Hermes plugin tests | `python3 -m unittest discover -s integrations/hermes/tests -p 'test_*.py'` | Embedded source parity, plugin behavior | Pass |
+| Hermes plugin tests | `cd integrations/hermes && PYTHONPATH=tests/stub python3 -B -m unittest discover -s tests -v` | Embedded source parity, plugin behavior | Pass; the two real-runtime tests are skipped |
 | Full Go tests | `go -C engine test ./...` | Regression surface | Pass except documented pre-existing macOS DBus/keyring failures |
 | Static checks | `go -C engine vet ./...` and `(cd engine && staticcheck ./...)` | Go correctness | Clean; staticcheck unavailable is recorded |
 | CLI fixture | Build to temp, run with isolated `HOME`/XDG and fake Hermes config | R1-R10 | Enable/list/status/disable work, YAML preserves unrelated bytes, no real host config touched |
