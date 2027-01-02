@@ -268,6 +268,21 @@ var cliSpecs = []cmdSpec{
 	{path: "recipients local", short: "Print this machine's age public key (for the other machine to add)",
 		legacy: []string{"recipients", "local"}},
 
+	{path: "features", group: groupSetup, aliases: []string{"feature"}, serve: true, loose: true,
+		short:   "Enable optional capabilities (Hermes secrets, Tailscale sync)",
+		long:    "Manage optional capabilities without editing YAML or copying scripts: Hermes secret source and one-way Tailscale device sync. Status reads config and file metadata only and never reads secret values.",
+		example: "  omaseal features\n  omaseal features status hermes\n  omaseal features enable hermes --env OPENROUTER_API_KEY=openrouter/default\n  omaseal features enable tailscale-sync --role replica\n  omaseal features enable tailscale-sync --role primary --hosts replica-b,replica-c",
+		flags:   []string{"json|machine-readable output"}, legacy: []string{"features"}},
+	{path: "features list", short: "List optional features and their state", flags: []string{"json|machine-readable output"},
+		legacy: []string{"features", "list"}},
+	{path: "features status", use: "[name]", short: "Show feature status and checks", flags: []string{"json|machine-readable output"},
+		legacy: []string{"features", "status"}},
+	{path: "features enable", use: "<name> [flags]", short: "Enable or configure a feature",
+		flags:  []string{"env=|hermes: NAME=service/account mapping (repeatable)", "role=|tailscale-sync: primary or replica", "hosts=|tailscale-sync primary: replica SSH hosts (repeatable)", "replace-existing-store|tailscale-sync replica: back up a store that holds items, then proceed", "yes|never prompt"},
+		legacy: []string{"features", "enable"}},
+	{path: "features disable", use: "<name>", short: "Disable a feature and remove managed files",
+		legacy: []string{"features", "disable"}},
+
 	// ── Hidden: plumbing and the pre-revamp names, kept for one release ─────
 	{path: "ipc", use: "<method> <json-args>", hidden: true, short: "JSON IPC for other plugins", legacy: []string{"ipc"}},
 	{path: "jev", hidden: true, short: "Optional Jev decision layer", legacy: []string{"jev"}},

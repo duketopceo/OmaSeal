@@ -32,6 +32,8 @@ copy-pasting API keys into dotfiles. Store once. Use everywhere.
   keyring does not have a secret yet.
 - **macOS menu bar** — search, Touch ID reveal, and copy, with an optional
   read-only replica of the native store on a second Mac.
+- **Optional features** — `omaseal features` installs the Hermes secret source
+  and configures one-way Tailscale sync to read-only replicas.
 
 ## Why
 
@@ -238,7 +240,9 @@ Requirements and plan:
 [`docs/brainstorms/2026-11-12-macos-client-and-mini-replica-requirements.md`](docs/brainstorms/2026-11-12-macos-client-and-mini-replica-requirements.md)
 and
 [`docs/plans/2026-11-12-feat-macos-menubar-and-mini-replica-plan.md`](docs/plans/2026-11-12-feat-macos-menubar-and-mini-replica-plan.md).
-Sync setup is in [`contrib/sync/README.md`](contrib/sync/README.md).
+Configure sync with `omaseal features enable tailscale-sync --role replica` on
+the Mac and `--role primary --hosts <mac>` on the Linux writer; the manual
+steps remain in [`contrib/sync/README.md`](contrib/sync/README.md).
 Menu bar build notes are in [`macos/README.md`](macos/README.md).
 
 ### Engine
@@ -328,6 +332,41 @@ omaseal agent defaults claude devin       # assign default agents to auto-wire
 
 See [`docs/onboarding.md`](docs/onboarding.md) for wiring OmaSeal into agents and other Omarchy apps.
 
+## Optional features
+
+`omaseal setup` and `omaseal doctor` surface optional capabilities without
+requiring them. Configure or inspect them directly:
+
+```sh
+omaseal features                          # list the catalog
+omaseal features status hermes --json     # metadata only; never reads secrets
+omaseal features enable hermes --env OPENROUTER_API_KEY=openrouter/default
+omaseal features enable tailscale-sync --role replica
+omaseal features enable tailscale-sync --role primary --hosts replica-b,replica-c
+omaseal features disable tailscale-sync   # stops sync; recipients stay registered
+```
+
+Hermes setup requires an existing `$HERMES_HOME` or `~/.hermes` with a
+`config.yaml`. It installs the embedded plugin, enables it, and merges your
+`ENV_VAR -> OmaSeal ref` mappings while preserving unrelated YAML and comments.
+Re-running updates managed files and merges new mappings. Hermes setup works
+on Linux and macOS; run `omaseal features enable hermes --help` for flags.
+
+Tailscale sync is one-way: a Linux primary pushes only the encrypted
+`store.json` to read-only replicas on Linux or macOS. Replica setup turns on
+replica mode, creates the local identity when run in a terminal, and prints the
+public key. Primary setup validates every replica is read-only over Tailscale
+SSH before registering it, then installs the sync script and systemd user
+units. It never copies identities or recipient files.
+
+Once a machine is a replica, the primary's pushes replace its `store.json`
+(the one before is kept as `store.json.prev`). Replica setup therefore refuses
+a store that holds items unless you pass `--replace-existing-store`, which
+saves a private backup first. SSH to a replica must already trust its host
+key. See
+[`contrib/sync/README.md`](contrib/sync/README.md) for requirements and the
+manual fallback.
+
 ## CLI
 
 ![omaseal demo](docs/demo/omaseal.gif)
@@ -339,7 +378,7 @@ See [`docs/onboarding.md`](docs/onboarding.md) for wiring OmaSeal into agents an
 | Secrets | `set` (`--ask` for a popup), `get` (`--reveal` gated, `--resolve` via 1Password/Bitwarden), `ls`, `rm`, `run`, `sudo`, `flag`/`unflag` (rotation marks), `label`/`test` (API-key health checks) |
 | Agents | `agent mode\|unlock\|lock\|status\|keepalive\|primary\|defaults`, `mcp serve\|install\|status`, `policy show\|init\|check\|path\|audit\|apply` |
 | Health | `doctor` (`doctor setup\|selftest\|ping\|update`), `update` (`--check`, `--version`, `--force`), `tui`, `stats`, `logs` (`verify`, `seal`) |
-| Setup | `import 1password\|bitwarden\|secretservice`, `keyring status\|migrate`, `provider serve\|status\|enable\|disable` |
+| Setup | `features list\|status\|enable\|disable`, `import 1password\|bitwarden\|secretservice`, `keyring status\|migrate`, `provider serve\|status\|enable\|disable` |
 
 Every earlier name still works as a hidden alias for one release —
 `list`, `del`, `delete`, `reveal`, `resolve`, `ask-save`, `manifest`, `robots`,

@@ -80,6 +80,7 @@ func doctorChecks() []checkResult {
 		checkFilePerms,
 		checkBackup,
 		checkAPIKeyHealth,
+		checkFeatures,
 	}
 	results := make([]checkResult, len(checks))
 	var wg sync.WaitGroup
@@ -847,4 +848,22 @@ func checkAPIKeyHealth() checkResult {
 	}
 	msg += " — all current"
 	return checkResult{name: "api-key health", ok: true, optional: true, message: msg}
+}
+
+// checkFeatures is one optional aggregate probe over the optional-feature
+// catalog. A disabled feature is healthy; only a degraded configured feature
+// warns, and this check never changes the required doctor verdict.
+func checkFeatures() checkResult {
+	ok := true
+	var parts []string
+	for _, f := range featureDefs() {
+		s := f.Status(false)
+		part := s.Name + "=" + s.State
+		if s.State == "degraded" {
+			ok = false
+			part += " (" + s.Summary + ")"
+		}
+		parts = append(parts, part)
+	}
+	return checkResult{name: "features", ok: ok, optional: true, message: strings.Join(parts, "; ")}
 }

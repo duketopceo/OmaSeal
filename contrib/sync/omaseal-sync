@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # omaseal-sync — push the native store.json to one or more read-only replicas over SSH.
-# Laptop (primary) side only. Never copies identity files, the lock, or recipients.json.
+# Laptop (primary) side only. Never copies identity files, lock files, or recipients.json.
 set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: omaseal-sync [--dry-run] [--help]
+Usage: omaseal-sync [--dry-run] [--allow-empty] [--help]
 
 Copy this machine's OmaSeal native store.json to one or more replica hosts
 over SSH (Tailscale by default). The copy is atomic per host: scp to a temp
 name, verify sha256 on the remote, then mv. Identity files are never copied.
+
+Before the mv, the remote must still report replica mode (`omaseal recipients
+list --json`, so omaseal has to be on the PATH of a non-interactive SSH
+session), and the store it had is kept beside it as store.json.prev.
+
+SSH never prompts, never accepts an unknown host key and forwards nothing.
 
 Environment:
   OMASEAL_STORE              Override the local store.json path
@@ -22,21 +28,28 @@ Environment:
                              each remote resolves
                              $XDG_STATE_HOME/omaseal/native/store.json
                              the same way the engine does
+  OMASEAL_ALLOW_EMPTY_STORE  1 pushes a store with no items (same as
+                             --allow-empty); otherwise that is refused
   OMASEAL_SSH                ssh binary (default: ssh)
   OMASEAL_SCP                scp binary (default: scp)
 
 The store must look multi-recipient for the device count: every item's ct,
 after base64 decode, must be an age v1 header with at least (1 + number of
 replica hosts) recipient stanzas (primary identity + each sync target).
-That check does not decrypt. An empty store cannot be checked; the script
-warns and continues. See README.md.
+That check does not decrypt. A store with no items is refused. See
+README.md.
 USAGE
 }
 
 DRY_RUN=0
+ALLOW_EMPTY=0
+if [ "${OMASEAL_ALLOW_EMPTY_STORE:-}" = "1" ]; then
+  ALLOW_EMPTY=1
+fi
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
+    --allow-empty) ALLOW_EMPTY=1 ;;
     -h|--help)
       usage
       exit 0
@@ -167,6 +180,7 @@ def stanza_count(ct: str) -> int:
     return n
 
 checked = 0
+live = 0
 short_history = 0
 for key, item in items.items():
     if not isinstance(item, dict):
@@ -183,6 +197,8 @@ for key, item in items.items():
             print(f"item {key!r} is a tombstone with history but no active ct")
             sys.exit(1)
         continue
+    if item.get("tomb") is not True:
+        live += 1
     try:
         n = stanza_count(item.get("ct", ""))
     except ValueError as e:
@@ -208,8 +224,8 @@ for key, item in items.items():
         except ValueError:
             short_history += 1
 
-if checked == 0:
-    print("store has only purged items; multi-recipient cannot be detected")
+if live == 0:
+    print("store has only deleted or purged items")
     sys.exit(2)
 
 msg = f"{checked} item(s) each have at least {min_stanzas} age recipient stanza(s)"
@@ -271,40 +287,113 @@ if [ "$base" != "store.json" ]; then
   die "refusing to copy '$base'; only store.json may be synced"
 fi
 
-set +e
-check_msg="$(check_multi_recipient "$STORE" "$MIN_STANZAS")"
-check_rc=$?
-set -e
-case "$check_rc" in
-  0)
-    echo "omaseal-sync: $check_msg"
-    ;;
-  2)
-    echo "omaseal-sync: warning: $check_msg" >&2
-    ;;
-  *)
-    die "store is not multi-recipient for $HOST_COUNT replica host(s) (need ≥$MIN_STANZAS stanzas): $check_msg"
-    ;;
-esac
-
-local_hash="$(
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum -- "$STORE" | awk '{print $1}'
-  else
-    shasum -a 256 -- "$STORE" | awk '{print $1}'
-  fi
-)"
-if [ -z "$local_hash" ] || [ "${#local_hash}" -ne 64 ]; then
-  die "failed to hash local store"
+# Serialize overlapping manual and systemd-triggered syncs. Hold the lock
+# from store check and hash through remote installation so an older transfer
+# cannot overwrite a newer one. fd 9 stays open in this shell for its lifetime,
+# and the lock is intentionally separate from the engine's store.lock.
+SYNC_LOCK="${STORE}.sync.lock"
+if ! (umask 077; : >> "$SYNC_LOCK"); then
+  die "cannot open sync lock: $SYNC_LOCK"
+fi
+exec 9>>"$SYNC_LOCK"
+if ! python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' 2>/dev/null; then
+  die "failed to acquire sync lock: $SYNC_LOCK"
 fi
 
+# Everything below works on a private copy, so the bytes that are checked,
+# hashed and sent are the same even if the store is written meanwhile.
+WORK="$(mktemp -d "${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/omaseal-sync.XXXXXX")" \
+  || die "cannot create a temporary directory"
+# A temporary file being written on a replica, removed if the run is stopped.
+PENDING_HOST=""
+PENDING_TMP=""
+drop_pending() {
+  [ -n "$PENDING_HOST" ] || return 0
+  ssh_base -- "$PENDING_HOST" "rm -f $PENDING_TMP" >/dev/null 2>&1 || true
+  PENDING_HOST=""
+}
+trap 'drop_pending; rm -rf -- "$WORK"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+SNAPSHOT="$WORK/store.json"
+
+# Copy the store, check the copy and set local_hash from it.
+take_snapshot() {
+  rm -f -- "$SNAPSHOT"
+  (umask 077; cp -- "$STORE" "$SNAPSHOT") || die "cannot copy the local store"
+
+  local check_msg check_rc
+  set +e
+  check_msg="$(check_multi_recipient "$SNAPSHOT" "$MIN_STANZAS")"
+  check_rc=$?
+  set -e
+  case "$check_rc" in
+    0)
+      echo "omaseal-sync: $check_msg"
+      ;;
+    2)
+      if [ "$ALLOW_EMPTY" -ne 1 ]; then
+        die "refusing to replace the replicas' stores: $check_msg. If that is intended, run with --allow-empty (or OMASEAL_ALLOW_EMPTY_STORE=1)."
+      fi
+      echo "omaseal-sync: warning: $check_msg; continuing (empty store allowed)" >&2
+      ;;
+    *)
+      die "store is not multi-recipient for $HOST_COUNT replica host(s) (need ≥$MIN_STANZAS stanzas): $check_msg"
+      ;;
+  esac
+
+  local_hash="$(
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum -- "$SNAPSHOT" | awk '{print $1}'
+    else
+      shasum -a 256 -- "$SNAPSHOT" | awk '{print $1}'
+    fi
+  )"
+  if [ -z "$local_hash" ] || [ "${#local_hash}" -ne 64 ]; then
+    die "failed to hash local store"
+  fi
+}
+
+# Output from another machine must not drive this terminal.
+printable() {
+  LC_ALL=C tr -cd '\11\12\40-\176'
+}
+
+# How long a push waits for the store lock on a replica.
+REMOTE_LOCK_WAIT=30
+
+# BatchMode: unattended systemd must not hang on a password prompt. The rest
+# keeps a loose ssh_config from trusting an unknown host or forwarding to one.
+# Keep in step with tailscaleSSHOptions in engine/tailscalefeature.go.
+SSH_OPTS=(
+  -o BatchMode=yes
+  -o StrictHostKeyChecking=yes
+  -o ForwardAgent=no
+  -o ForwardX11=no
+  -o ClearAllForwardings=yes
+  -o ConnectTimeout=15
+)
+
+# Run ssh or scp, filter its stderr and explain host key failures.
+run_remote() {
+  local rc=0
+  "$@" 2>"$WORK/remote.err" || rc=$?
+  printable <"$WORK/remote.err" >&2
+  if grep -q "REMOTE HOST IDENTIFICATION HAS CHANGED" "$WORK/remote.err"; then
+    echo "omaseal-sync: a replica's host key changed. Find out why before removing the old key with 'ssh-keygen -R <host>'." >&2
+  elif grep -q "Host key verification failed" "$WORK/remote.err"; then
+    echo "omaseal-sync: unknown host key. Run 'ssh <host>' once in a terminal and accept it only if the fingerprint is right: for OpenSSH, the one 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub' prints on that machine; for Tailscale SSH, one of the keys under sshHostKeys for that machine in 'tailscale status --json' here." >&2
+  fi
+  return "$rc"
+}
+
 ssh_base() {
-  # BatchMode: unattended systemd must not hang on a password prompt.
-  "$SSH_BIN" -o BatchMode=yes -o ConnectTimeout=15 "$@"
+  run_remote "$SSH_BIN" "${SSH_OPTS[@]}" "$@"
 }
 
 scp_base() {
-  "$SCP_BIN" -o BatchMode=yes -o ConnectTimeout=15 "$@"
+  run_remote "$SCP_BIN" "${SSH_OPTS[@]}" "$@"
 }
 
 # Resolve remote store.json path for one host. Prints the path.
@@ -350,6 +439,10 @@ resolve_remote_path() {
       return 1
     fi
   fi
+  if [[ "$remote_path" == *[[:cntrl:]]* ]]; then
+    echo "omaseal-sync: remote store path on $host contains control characters" >&2
+    return 1
+  fi
   local remote_base
   remote_base="$(basename -- "$remote_path")"
   if [ "$remote_base" != "store.json" ]; then
@@ -370,21 +463,27 @@ push_one() {
     return 0
   fi
 
-  local remote_dir tmp_name REMOTE_TMP q_tmp q_dest q_dir remote_hash
+  local remote_dir rand tmp_name REMOTE_TMP q_tmp q_dest q_dir remote_hash
   remote_dir="$(dirname -- "$remote_path")"
-  tmp_name="store.json.omaseal-sync.$$.tmp"
+  # Never reuse a name: an install left over from a lost connection must not
+  # find a later copy, still being written, under the name it was given.
+  rand="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" || rand=""
+  [[ "$rand" =~ ^[0-9a-f]{32}$ ]] || die "cannot make a random temporary file name"
+  tmp_name="store.json.omaseal-sync.$rand.tmp"
   REMOTE_TMP="$remote_dir/$tmp_name"
   q_tmp="$(quote_remote "$REMOTE_TMP")"
   q_dest="$(quote_remote "$remote_path")"
   q_dir="$(quote_remote "$remote_dir")"
 
   # Make the destination directory if needed; never create identity files.
-  ssh_base -- "$host" "mkdir -p $q_dir && test -d $q_dir" \
+  ssh_base -- "$host" "mkdir -p $q_dir && test -d $q_dir" >/dev/null \
     || { echo "omaseal-sync: failed to ensure remote directory $remote_dir on $host" >&2; return 1; }
 
+  PENDING_HOST="$host"
+  PENDING_TMP="$q_tmp"
   # scp the store only. Identity files in the same directory are not arguments.
-  if ! scp_base -- "$STORE" "$host:$REMOTE_TMP"; then
-    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+  if ! scp_base -- "$SNAPSHOT" "$host:$REMOTE_TMP" >/dev/null; then
+    drop_pending
     echo "omaseal-sync: scp to $host:$REMOTE_TMP failed" >&2
     return 1
   fi
@@ -393,22 +492,98 @@ push_one() {
     ssh_base -- "$host" "f=$q_tmp; if command -v sha256sum >/dev/null 2>&1; then sha256sum -- \"\$f\"; else shasum -a 256 -- \"\$f\"; fi" \
       | awk '{print $1}'
   )" || {
-    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    drop_pending
     echo "omaseal-sync: failed to hash remote temp file on $host" >&2
     return 1
   }
 
   if [ "$remote_hash" != "$local_hash" ]; then
-    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
-    echo "omaseal-sync: checksum mismatch on $host: local $local_hash vs remote temp $remote_hash (left $remote_path unchanged)" >&2
+    drop_pending
+    echo "omaseal-sync: checksum mismatch on $host: local $local_hash vs remote temp $(printf '%s' "$remote_hash" | printable) (left $remote_path unchanged)" >&2
     return 1
   fi
 
-  # Atomic replace on the remote, then lock down mode. Identity files are
-  # not touched. A failed mv leaves the previous store.json in place.
-  if ! ssh_base -- "$host" "mv -f $q_tmp $q_dest && chmod 600 $q_dest && test -f $q_dest"; then
-    ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
-    echo "omaseal-sync: remote install of $remote_path on $host failed; previous file left in place if it existed" >&2
+  # One remote command holding the replica's store.lock, which local writes
+  # and `features disable` take too, so neither lands between the mode check
+  # and the replace. flock(1) if it takes -w (BusyBox's may not), else a
+  # python3 that runs (on a bare Mac it is a stub that does not). The wait is
+  # bounded, and omaseal does not inherit the lock. A store that changed is first kept as store.json.prev; an
+  # unchanged one is left alone so the previous copy is not overwritten by
+  # a duplicate. Identity files are not touched.
+  local q_prev q_new q_lock state_env="" install rc=0
+  q_lock="$(quote_remote "$remote_dir/store.lock")"
+  # Ask about the store being replaced, not the remote default one.
+  case "$remote_path" in
+    */omaseal/native/store.json)
+      state_env="XDG_STATE_HOME=$(quote_remote "${remote_path%/omaseal/native/store.json}") " ;;
+  esac
+  q_prev="$(quote_remote "$remote_path.prev")"
+  q_new="$(quote_remote "$remote_path.prev.new")"
+  install="(umask 077 && : >> $q_lock) && exec 9>> $q_lock || exit 1
+if command -v flock >/dev/null 2>&1 && flock -w 1 /dev/null true >/dev/null 2>&1; then
+  flock -w $REMOTE_LOCK_WAIT 9 || exit 8
+elif python3 -c 'import fcntl' >/dev/null 2>&1; then
+  python3 -c 'import fcntl, sys, time
+end = time.time() + $REMOTE_LOCK_WAIT
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError:
+        if time.time() > end:
+            sys.exit(8)
+        time.sleep(0.2)' || exit
+else
+  exit 7
+fi
+# Temporary files left by earlier pushes are removed here, under the lock, so
+# they do not pile up, and a push still waiting for the lock cannot install an
+# older store after this one. Newer files belong to newer pushes.
+if [ -f $q_tmp ]; then
+  for f in $q_dir/store.json.omaseal-sync.*.tmp; do
+    [ \"\$f\" = $q_tmp ] || [ \"\$f\" -nt $q_tmp ] || rm -f -- \"\$f\"
+  done
+fi
+if ! ${state_env}omaseal recipients list --json 9>&- 2>/dev/null | grep -q '\"replica\":true'; then exit 9; fi
+# A newer push removes the file, and then there is nothing left to do here.
+[ -f $q_tmp ] || exit 1
+# Still the bytes that were checked.
+case \"\$(if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi < $q_tmp)\" in $local_hash*) ;; *) exit 1 ;; esac
+kept=
+if [ -f $q_dest ]; then
+  if cmp -s $q_tmp $q_dest; then rm -f $q_tmp; chmod 600 $q_dest; exit; fi
+  rm -f $q_new && (umask 077 && cp $q_dest $q_new) && chmod 600 $q_new || { rm -f $q_new; exit 1; }
+  kept=1
+fi
+# The copy becomes .prev only once the new store is in place, so a failed
+# replace leaves the older .prev alone.
+mv -f $q_tmp $q_dest || { rm -f $q_new; exit 1; }
+[ -z \"\$kept\" ] || mv -f $q_new $q_prev || exit 6
+chmod 600 $q_dest && test -f $q_dest"
+  # From here the remote command owns the file and finishes on its own;
+  # removing it underneath would let the previous copy be overwritten.
+  PENDING_HOST=""
+  ssh_base -- "$host" "$install" >/dev/null || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    # 128 and up (ssh itself fails with 255) does not show that the remote
+    # command ended. Leave its file to it, or to the next push's cleanup.
+    if [ "$rc" -lt 128 ]; then
+      ssh_base -- "$host" "rm -f $q_tmp" >/dev/null 2>&1 || true
+    fi
+    if [ "$rc" -ge 128 ]; then
+      echo "omaseal-sync: lost the install on $host (status $rc); it may still finish there. The next push that reaches $host removes anything left over." >&2
+    elif [ "$rc" -eq 6 ]; then
+      echo "omaseal-sync: $host has the new $remote_path, but the store it had could not be saved as store.json.prev; it is in $remote_path.prev.new until the next changed push." >&2
+    elif [ "$rc" -eq 8 ]; then
+      echo "omaseal-sync: $host kept its store locked for ${REMOTE_LOCK_WAIT}s, so $remote_path was left unchanged" >&2
+    elif [ "$rc" -eq 7 ]; then
+      echo "omaseal-sync: $host cannot lock the store, so $remote_path was left unchanged. It needs flock with -w (util-linux) or a working python3: on a Mac run 'xcode-select --install' there; on a BusyBox system install util-linux flock or python3." >&2
+    elif [ "$rc" -eq 9 ]; then
+      echo "omaseal-sync: $host does not report replica mode, so $remote_path was left unchanged." >&2
+      echo "omaseal-sync: if replica mode was turned off there, remove $host from the sync here (re-run 'omaseal features enable tailscale-sync --role primary --hosts <the others>' or edit OMASEAL_REPLICA_HOSTS) and then 'omaseal recipients rm <name>'. Otherwise check that omaseal is on the PATH of a non-interactive SSH session." >&2
+    else
+      echo "omaseal-sync: remote install of $remote_path on $host failed; previous file left in place if it existed" >&2
+    fi
     return 1
   fi
 
@@ -417,20 +592,37 @@ push_one() {
 }
 
 echo "omaseal-sync: local  $STORE"
-echo "omaseal-sync: sha256 $local_hash"
 echo "omaseal-sync: hosts  $HOST_COUNT (min stanzas $MIN_STANZAS)"
 
-failed=0
-ok=0
-for host in "${HOSTS[@]}"; do
-  if ! path="$(resolve_remote_path "$host")"; then
-    failed=$((failed + 1))
-    continue
+# A write during a run does not retrigger the path unit, so push again when
+# the store moved on, a bounded number of times. A host that failed is not
+# waited on again in this run, and still counts as failed.
+failed_hosts=" "
+for round in 1 2 3; do
+  take_snapshot
+  echo "omaseal-sync: sha256 $local_hash"
+
+  failed=0
+  ok=0
+  for host in "${HOSTS[@]}"; do
+    case "$failed_hosts" in
+      *" $host "*) failed=$((failed + 1)); continue ;;
+    esac
+    if path="$(resolve_remote_path "$host")" && push_one "$host" "$path"; then
+      ok=$((ok + 1))
+    else
+      failed=$((failed + 1))
+      failed_hosts+="$host "
+    fi
+  done
+
+  if [ "$ok" -eq 0 ] || [ "$DRY_RUN" -eq 1 ] || cmp -s -- "$STORE" "$SNAPSHOT"; then
+    break
   fi
-  if push_one "$host" "$path"; then
-    ok=$((ok + 1))
+  if [ "$round" -lt 3 ]; then
+    echo "omaseal-sync: the store changed during the run; pushing again"
   else
-    failed=$((failed + 1))
+    echo "omaseal-sync: warning: the store is still changing; the next run will pick it up" >&2
   fi
 done
 

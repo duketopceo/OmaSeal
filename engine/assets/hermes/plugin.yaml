@@ -1,0 +1,5 @@
+name: omaseal
+version: 0.1.0
+description: Resolve Hermes secret env vars from the OmaSeal system keyring through `omaseal mcp serve` (agent mode and AI manifest enforced).
+author: duketopceo
+kind: standalone

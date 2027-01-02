@@ -11,6 +11,121 @@ Sync copies only `store.json`. It never copies `identity.age`,
 `identity.pub`, `store.lock`, `recipients.json`, or session files.
 Copying a laptop identity onto a replica would collapse the keys into one.
 
+## Native setup (recommended)
+
+The `omaseal features` wrapper installs the embedded script and units and does
+the pairing for you. The manual steps below remain as an advanced fallback.
+
+On each replica (Linux or macOS), in a terminal:
+
+```sh
+omaseal features enable tailscale-sync --role replica
+```
+
+This turns on read-only replica mode, creates the local identity when needed,
+and prints the `age1...` public key. Non-interactive runs require an identity
+that already exists. It never configures sync triggers or accepts primary hosts.
+
+If this machine is not yet a replica in its config (`OMASEAL_REPLICA` alone does
+not count) and its `store.json` holds items, setup
+refuses and changes nothing, because the primary's first push would replace
+them. Move them to the primary first, or add `--replace-existing-store`: the
+store is copied to `store.json.before-replica-<time>` (mode 0600, checked
+against the original) and the path is printed. That copy is encrypted to this
+machine's identity, so keep `identity.age`.
+
+Before setting up the primary, connect to each replica once with `ssh <host>`
+and accept its host key only after checking it against a trusted source:
+
+- OpenSSH: the fingerprint `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`
+  prints on the replica.
+- [Tailscale SSH](https://tailscale.com/docs/features/tailscale-ssh): it serves
+  a host key pair that Tailscale generates, not the `/etc/ssh` one. Tailscale
+  distributes the public keys, and `tailscale status --json` on the primary
+  lists them for the replica under `sshHostKeys`. Compare the fingerprint `ssh`
+  shows with `ssh-keygen -lf <file holding that key line>`. (The field is in
+  Tailscale's source; its documentation gives no verification command.)
+
+An existing multiplexed SSH connection (`ControlMaster`) is reused without a
+new host key check: the key was accepted under whatever settings opened it.
+
+Setup and sync never accept an unknown key, whatever `ssh_config` says, and
+never forward an agent, X11 or ports. `omaseal` must be on the `PATH` of a
+non-interactive SSH session on each replica. So a push can lock the store, each
+replica also needs `flock` with `-w` (util-linux) or a working `python3`: on a
+Mac run `xcode-select --install`; BusyBox's `flock` may lack `-w`.
+
+On the Linux primary (writable native store; `ssh`, `scp`, `python3`,
+`systemctl`, and bash 4 on `PATH`):
+
+```sh
+omaseal features enable tailscale-sync --role primary --hosts replica-b,replica-c
+omaseal features status tailscale-sync
+```
+
+`--hosts` is repeatable and accepts comma or space separated hosts. Without it,
+an interactive run can list online peers from `tailscale status --json` and ask
+you to select them. Discovery never enrolls a host by itself. Before changing
+recipients, setup preflights every host over `ssh -o BatchMode=yes` and requires
+`omaseal recipients list --json` to report a read-only replica with a distinct
+public key. All keys are validated before any presence-gated registration
+starts. Existing matching recipients are skipped; conflicting names or keys
+fail without replacement. Partial registration failures name the recipients
+already added. The preflight prints each replica's full public key, and the
+presence prompt repeats it: compare it with `omaseal recipients local` on that
+machine.
+
+Primary setup installs the embedded `omaseal-sync` script and systemd user units
+(`omaseal-sync.service`, `.path`, `.timer`), passes the hosts and local
+`store.json` path, and enables the path and timer. Only `store.json` is copied.
+It never copies identities, recipient snapshots, locks, or session files.
+macOS is replica-only because the sync script requires bash 4.
+
+`omaseal features status tailscale-sync` reports role, paired hosts, managed
+file state, service health where observable, and tool availability. It reads
+metadata only. `omaseal features disable tailscale-sync` stops and removes
+managed units and the script, clears feature config, and restores the prior
+replica flag. Registered recipients stay in place because removal requires a
+separate presence-gated re-encryption; disable prints their names and removal
+commands.
+
+To drop one replica, re-run primary setup with the remaining hosts, then run
+`omaseal recipients rm <name>`. Do it in that order. If a recipient is removed
+while its host is still listed and too few recipients remain, sync fails for
+every host; otherwise sync carries on and replaces that host's store with one it
+cannot read.
+
+Disabling on a replica makes its store writable again, and the primary's
+pushes to it are then refused. Drop it on the primary as above. If the machine
+was already a replica before this feature was enabled, it stays one and keeps
+receiving pushes.
+
+## What a push replaces
+
+- The replica must report replica mode for the store being replaced, checked
+  while holding that store's `store.lock` through the backup and replace. Local
+  writes and `features disable` take the same lock. A push gives up after 30s if
+  the lock stays held. The limit covers the wait only, not the work done under
+  the lock.
+- Stopping or restarting the sync, or losing the connection, does not cancel an
+  install already sent to a replica; it can still finish there. A newer push
+  that gets the lock first removes its temporary file, so it then does nothing.
+- A push that loses the connection can leave its temporary file
+  (`store.json.omaseal-sync.*.tmp`, 0600) beside the store. The next push that
+  reaches the replica's lock removes it.
+- If a replica's install is killed between putting the new store in place and
+  saving the old one, the old one is left as `store.json.prev.new`, and
+  `store.json.prev` is a generation older. Copy it elsewhere if you need it: the
+  next changed push overwrites it.
+- The store it had is kept beside it as `store.json.prev` (0600). Only one
+  generation is kept, and it changes only when a push changes the store. It is
+  also the way back from an older, non-empty primary store (a restored backup,
+  say), which sync cannot tell from a newer one: copy it over `store.json`
+  before the next changed push.
+- A primary store with no items is refused. If you mean to empty the replicas,
+  run `omaseal-sync --allow-empty` (or set `OMASEAL_ALLOW_EMPTY_STORE=1`) with
+  the same environment as the service.
+
 ## Version compatibility
 
 Since v0.5.0 the engine writes store format 2 (`{"format":2,"items":[...]}`,
@@ -78,11 +193,14 @@ Prefer `OMASEAL_REPLICA_HOSTS` when syncing more than one.
 `omaseal-sync` refuses to copy a store whose items do not look
 multi-recipient for the host count. It base64-decodes each `ct` and
 counts age recipient stanzas (`-> …` lines in the header). Minimum
-stanzas = `1 + number of replica hosts`. It does not decrypt. An empty
-store has nothing to inspect; the script warns and continues. If any
-item has too few stanzas, the copy is aborted for that run (already
-updated hosts are left as-is; failed hosts keep their previous
-`store.json`).
+stanzas = `1 + number of replica hosts`. It does not decrypt. A store with
+no live items is refused (see above). If any item has too few stanzas, the
+copy is aborted for that run (already updated hosts are left as-is; failed
+hosts keep their previous `store.json`). The check, the hash and the transfer
+all use one private snapshot of the store; if the store changes during a run,
+it is pushed again to the hosts that have not failed, for at most three
+rounds. A host that failed is not tried again until the next run, and the run
+exits nonzero.
 
 ## Laptop setup (push)
 
@@ -99,7 +217,8 @@ updated hosts are left as-is; failed hosts keep their previous
    ```
 
 2. SSH to each replica must already work in batch mode over Tailscale
-   (no password prompt). Set `OMASEAL_REPLICA_HOSTS` (or singular
+   (no password prompt, host key already in `known_hosts`, and `omaseal` on
+   the remote `PATH`). Set `OMASEAL_REPLICA_HOSTS` (or singular
    `OMASEAL_REPLICA_HOST`) — there is no default — in a systemd user
    drop-in, or in `~/.config/environment.d/`:
 

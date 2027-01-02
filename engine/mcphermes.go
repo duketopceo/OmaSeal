@@ -59,6 +59,9 @@ func mergeHermesYAML(configPath, bin string) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", configPath, err)
 	}
+	if err := checkYAMLEdit(data, []byte(out), func(root map[any]any) { dropYAMLChild(root, "mcp_servers", "omaseal") }); err != nil {
+		return fmt.Errorf("%s: %w", configPath, err)
+	}
 	return writeFileMode(configPath, []byte(out), mode)
 }
 

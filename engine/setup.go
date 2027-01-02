@@ -55,6 +55,8 @@ func runSetup() {
 		fmt.Fprintf(os.Stderr, "  defaults:      %s\n", strings.Join(p.Agents, ", "))
 	}
 
+	printSetupFeatures()
+
 	if isStdinTTY() || yes {
 		maybeInstallDetected(detected, yes)
 		maybeSetPrimary(rows, p, yes)
@@ -278,4 +280,30 @@ func maybeSetPrimary(rows []mcpAgentStatus, p AgentPolicy, yes bool) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "  primary agent: %s\n", firstDetected)
+}
+
+// printSetupFeatures surfaces optional capabilities without changing them.
+// Setup stays fast and unattended-safe: each status call reads local config
+// and file metadata only, and next commands are printed for the user to run.
+func printSetupFeatures() {
+	fmt.Fprintln(os.Stderr)
+	fmt.Fprintln(os.Stderr, "=== Features ===")
+	for _, f := range featureDefs() {
+		s := f.Status(false)
+		fmt.Fprintf(os.Stderr, "  %-15s %s — %s\n", s.Name, s.State, s.Summary)
+		switch s.Name {
+		case "hermes":
+			if !s.Enabled {
+				fmt.Fprintln(os.Stderr, "                  enable: omaseal features enable hermes --env ENV_VAR=service/account")
+			} else {
+				fmt.Fprintln(os.Stderr, "                  inspect: omaseal features status hermes")
+			}
+		case "tailscale-sync":
+			if !s.Enabled {
+				fmt.Fprintln(os.Stderr, "                  enable: omaseal features enable tailscale-sync --role primary|replica")
+			} else {
+				fmt.Fprintln(os.Stderr, "                  inspect: omaseal features status tailscale-sync")
+			}
+		}
+	}
 }

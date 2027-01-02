@@ -223,13 +223,14 @@ func TestPreRevampNamesAreHidden(t *testing.T) {
 	// API-key testing added two more (label, test).
 	// Verified in-place self-update added one (update).
 	// The interactive console added one (tui).
+	// The optional-feature catalog added one (features).
 	var top int
 	for _, c := range root.Commands() {
 		if !c.Hidden && c.GroupID != "" {
 			top++
 		}
 	}
-	if top > 24 {
+	if top > 25 {
 		t.Errorf("%d visible top-level commands; the revamp promised a smaller surface", top)
 	}
 }

@@ -121,6 +121,14 @@ func runLegacy(argv []string) {
 		return
 	}
 
+	// Feature status/list read config and file metadata only. Dispatch before
+	// backend selection so a corrupt or unavailable store cannot block help.
+	// Handlers that need the main store select it lazily on demand.
+	if len(os.Args) >= 2 && (os.Args[1] == "features" || os.Args[1] == "feature") {
+		handleFeatures()
+		return
+	}
+
 	if err := selectStore(); err != nil {
 		fmt.Fprintln(os.Stderr, "omaseal:", err)
 		os.Exit(1)

@@ -42,6 +42,14 @@ jobs:
           echo 'ci-password' | gnome-keyring-daemon --unlock
           make test
         shell: dbus-run-session -- bash --noprofile --norc -eo pipefail {0}
+      - name: Sync script tests
+        run: bash contrib/sync/omaseal-sync_test.sh
+      - name: Hermes plugin tests (stub runtime)
+        run: PYTHONPATH=tests/stub python3 -B -m unittest discover -s tests -v
+        working-directory: integrations/hermes
+      - name: Vet for Windows
+        run: GOOS=windows go vet ./...
+        working-directory: engine
       - name: Coverage report
         run: |
           echo 'ci-password' | gnome-keyring-daemon --unlock
