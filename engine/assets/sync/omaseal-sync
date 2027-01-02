@@ -595,7 +595,9 @@ echo "omaseal-sync: local  $STORE"
 echo "omaseal-sync: hosts  $HOST_COUNT (min stanzas $MIN_STANZAS)"
 
 # A write during a run does not retrigger the path unit, so push again when
-# the store moved on, a bounded number of times.
+# the store moved on, a bounded number of times. A host that failed is not
+# waited on again in this run, and still counts as failed.
+failed_hosts=" "
 for round in 1 2 3; do
   take_snapshot
   echo "omaseal-sync: sha256 $local_hash"
@@ -603,18 +605,18 @@ for round in 1 2 3; do
   failed=0
   ok=0
   for host in "${HOSTS[@]}"; do
-    if ! path="$(resolve_remote_path "$host")"; then
-      failed=$((failed + 1))
-      continue
-    fi
-    if push_one "$host" "$path"; then
+    case "$failed_hosts" in
+      *" $host "*) failed=$((failed + 1)); continue ;;
+    esac
+    if path="$(resolve_remote_path "$host")" && push_one "$host" "$path"; then
       ok=$((ok + 1))
     else
       failed=$((failed + 1))
+      failed_hosts+="$host "
     fi
   done
 
-  if [ "$failed" -ne 0 ] || [ "$DRY_RUN" -eq 1 ] || cmp -s -- "$STORE" "$SNAPSHOT"; then
+  if [ "$ok" -eq 0 ] || [ "$DRY_RUN" -eq 1 ] || cmp -s -- "$STORE" "$SNAPSHOT"; then
     break
   fi
   if [ "$round" -lt 3 ]; then

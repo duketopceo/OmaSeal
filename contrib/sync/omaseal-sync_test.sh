@@ -86,6 +86,10 @@ while [ "$#" -gt 0 ]; do
     *) break ;;
   esac
 done
+# A host that does not answer.
+if [ -n "${FAIL_HOST:-}" ] && [ "${1:-}" = "$FAIL_HOST" ]; then
+  exit 255
+fi
 # host
 if [ "$#" -lt 1 ]; then
   echo "fake-ssh: missing host" >&2
@@ -841,6 +845,30 @@ unset SCP_HOOK
 assert_eq "write during transfer exits 0" "$run_rc" "0"
 assert "write during transfer is pushed again" output_has "$run_out" "pushing again"
 assert_eq "replica ends with the newer store" "$(hash_of "$DST/store.json")" "$newer_hash"
+
+# An offline host does not keep the others on the older store, is not tried
+# again in the same run, and the run still fails.
+make_store "$SRC/store.json" 4 2
+make_store "$tmpdir/newer.json" 4 3
+newer_hash="$(hash_of "$tmpdir/newer.json")"
+export SCP_HOOK="$tmpdir/newer.json" FAIL_HOST=offline-host
+export OMASEAL_REPLICA_HOSTS=offline-host,replica-b
+export SSH_LOG="$tmpdir/offline-ssh.log"
+: > "$SSH_LOG"
+run_sync
+unset SCP_HOOK SSH_LOG
+assert_eq "offline host: run fails" "$run_rc" "1"
+assert_eq "offline host: healthy host gets the newer store" "$(hash_of "$DST/store.json")" "$newer_hash"
+assert_eq "offline host: tried once" "$(grep -c 'offline-host' "$tmpdir/offline-ssh.log")" "1"
+assert "offline host: counted as failed in the last round" output_has "$run_out" "1 ok, 1 failed"
+export OMASEAL_REPLICA_HOSTS=offline-host
+make_store "$tmpdir/newer.json" 4 4
+export SCP_HOOK="$tmpdir/newer.json"
+run_sync
+unset SCP_HOOK FAIL_HOST OMASEAL_REPLICA_HOSTS
+rm -f "$tmpdir/newer.json"
+assert_eq "only offline hosts: run fails" "$run_rc" "1"
+assert "only offline hosts: no further round" test "${run_out/pushing again/}" = "$run_out"
 
 # Remote text reaches the terminal without control characters.
 export SSH_NOISE="Host key verification failed."

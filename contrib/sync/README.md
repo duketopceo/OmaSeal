@@ -198,7 +198,9 @@ no live items is refused (see above). If any item has too few stanzas, the
 copy is aborted for that run (already updated hosts are left as-is; failed
 hosts keep their previous `store.json`). The check, the hash and the transfer
 all use one private snapshot of the store; if the store changes during a run,
-it is pushed again.
+it is pushed again to the hosts that have not failed, for at most three
+rounds. A host that failed is not tried again until the next run, and the run
+exits nonzero.
 
 ## Laptop setup (push)
 
