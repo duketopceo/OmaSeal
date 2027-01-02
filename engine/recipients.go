@@ -281,16 +281,22 @@ func removeStoreRecipient(ctx context.Context, id string) (namedRecipient, error
 }
 
 func syncRecipientsConfig(ns *nativeStore) error {
-	cfg, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	// Recipients only apply to the native store; don't leave a first-write
-	// defaulting to secretservice (loadConfig's zero) after a successful
-	// rotation.
-	cfg.Backend = "native"
-	cfg.Recipients = ns.committedRecipients()
-	return saveConfig(cfg)
+	return withStoreLock(ns.dir, func() error {
+		cfg, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		// Another process may have rotated since this one did.
+		if err := ns.loadExtra(); err != nil {
+			return err
+		}
+		// Recipients only apply to the native store; don't leave a first-write
+		// defaulting to secretservice (loadConfig's zero) after a successful
+		// rotation.
+		cfg.Backend = "native"
+		cfg.Recipients = ns.committedRecipients()
+		return saveConfig(cfg)
+	})
 }
 
 func recipientItemCount(ns *nativeStore) int {

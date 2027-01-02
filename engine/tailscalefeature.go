@@ -292,8 +292,8 @@ func enableTailscaleReplica(rt *tailscaleRuntime, replaceStore bool, progress io
 	if err != nil {
 		return err
 	}
-	if (cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "primary") || len(st.Files) > 0 {
-		return errors.New("tailscale-sync primary is still configured; run `omaseal features disable tailscale-sync` before switching to replica")
+	if err := refuseReplicaOverPrimary(cfg, st); err != nil {
+		return err
 	}
 	ns := rt.ReplicaNativeStore()
 	if ns == nil {
@@ -312,7 +312,7 @@ func enableTailscaleReplica(rt *tailscaleRuntime, replaceStore bool, progress io
 	// Refuse before anything changes, including creating an identity.
 	// OMASEAL_REPLICA alone does not count: the store may never have been a
 	// replica, and it would otherwise be replaced with no check or backup.
-	alreadyReplica := cfg.Replica || (cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "replica")
+	alreadyReplica := isConfiguredReplica(cfg)
 	if !alreadyReplica && !replaceStore {
 		if err := refuseStoreWithItems(ns); err != nil {
 			return err
@@ -356,6 +356,18 @@ func enableTailscaleReplica(rt *tailscaleRuntime, replaceStore bool, progress io
 		return err
 	}
 	defer unlockFile(storeLock)
+	// A prompt may have come between the first read and the lock. Read again,
+	// so a change made meanwhile is kept and the checks apply to it.
+	if cfg, err = loadConfig(); err != nil {
+		return err
+	}
+	if err := refuseReplicaOverPrimary(cfg, st); err != nil {
+		return err
+	}
+	if err := refuseIdentityOutsideFile(ns, cfg); err != nil {
+		return err
+	}
+	alreadyReplica = isConfiguredReplica(cfg)
 	if !alreadyReplica {
 		if !replaceStore {
 			if err := refuseStoreWithItems(ns); err != nil {
@@ -387,6 +399,17 @@ func enableTailscaleReplica(rt *tailscaleRuntime, replaceStore bool, progress io
 	return nil
 }
 
+func refuseReplicaOverPrimary(cfg omasealConfig, st featureOwnedState) error {
+	if (cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "primary") || len(st.Files) > 0 {
+		return errors.New("tailscale-sync primary is still configured; run `omaseal features disable tailscale-sync` before switching to replica")
+	}
+	return nil
+}
+
+func isConfiguredReplica(cfg omasealConfig) bool {
+	return cfg.Replica || (cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "replica")
+}
+
 func refuseIdentityOutsideFile(ns *nativeStore, cfg omasealConfig) error {
 	exists := func(name string) (bool, error) {
 		_, err := os.Lstat(filepath.Join(ns.dir, name))
@@ -408,7 +431,10 @@ func refuseIdentityOutsideFile(ns *nativeStore, cfg omasealConfig) error {
 	return fmt.Errorf("%s holds a store whose identity is not in %s (the keychain backend keeps it in the login Keychain); a replica needs %s, and making a new one would leave the store unreadable. Nothing was changed. Save what you need, move %s aside and run setup again", ns.dir, nativeIdentityFile, nativeIdentityFile, ns.dir)
 }
 
-func saveConfigUnderStoreLock(storeDir string, cfg omasealConfig) error {
+// withStoreLock runs fn holding store.lock, which every load-then-save of
+// config.json needs. It is not reentrant: fn must not write the store, and no
+// prompt, ssh or systemctl belongs inside it.
+func withStoreLock(storeDir string, fn func() error) error {
 	if err := os.MkdirAll(storeDir, 0o700); err != nil {
 		return err
 	}
@@ -421,7 +447,7 @@ func saveConfigUnderStoreLock(storeDir string, cfg omasealConfig) error {
 		return err
 	}
 	defer unlockFile(lock)
-	return saveConfig(cfg)
+	return fn()
 }
 
 // refuseStoreWithItems fails when store.json holds items, or cannot be read
@@ -659,51 +685,57 @@ func enableTailscalePrimary(rt *tailscaleRuntime, hosts []string, yes bool, prog
 		return errors.New(msg)
 	}
 	// addStoreRecipient rewrites config.json with the new committed recipient
-	// set. Reload so saving feature intent cannot revert that recipient state.
-	freshCfg, err := loadConfig()
-	if err != nil {
-		return err
-	}
-	if freshCfg.Replica {
-		return errors.New("primary cannot be enabled while replica mode is configured; disable the replica feature first")
-	}
-	cfg = freshCfg
-	if st.ReplicaBefore == nil {
-		prior := cfg.Replica
-		st.ReplicaBefore = &prior
-	}
-	snapshots := make([]managedFileSnapshot, 0, len(files))
-	for _, f := range files {
-		if err := validateManagedTarget(st, f.path, f.data, true); err != nil {
-			return err
-		}
-		snap, err := snapshotManagedFile(f.path)
+	// set. Reload so saving feature intent cannot revert that recipient state,
+	// and hold store.lock so nothing changes it before the save.
+	var previousHosts []string
+	if err := withStoreLock(paths.storeDir, func() error {
+		freshCfg, err := loadConfig()
 		if err != nil {
 			return err
 		}
-		snap.Installed = f.data
-		snapshots = append(snapshots, snap)
-	}
-	for i, f := range files {
-		if err := writeManagedFile(&st, f.path, f.data, f.mode, true); err != nil {
-			// Writes are atomic, so only the earlier files changed.
-			return errors.Join(err, restoreManagedFileSnapshots(snapshots[:i]))
+		if freshCfg.Replica {
+			return errors.New("primary cannot be enabled while replica mode is configured; disable the replica feature first")
 		}
-	}
-	if err := saveFeatureState("tailscale-sync", st); err != nil {
-		saveErr := fmt.Errorf("save feature state: %w", err)
-		if restoreErr := restoreManagedFileSnapshots(snapshots); restoreErr != nil {
-			return errors.Join(saveErr, fmt.Errorf("roll back managed files: %w", restoreErr))
+		cfg = freshCfg
+		if st.ReplicaBefore == nil {
+			prior := cfg.Replica
+			st.ReplicaBefore = &prior
 		}
-		return saveErr
-	}
-	var previousHosts []string
-	if cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "primary" {
-		previousHosts = cfg.TailscaleSync.Hosts
-	}
-	cfg.TailscaleSync = &tailscaleSyncConfig{Role: "primary", Hosts: append([]string{}, hosts...)}
-	if err := saveConfig(cfg); err != nil {
-		return fmt.Errorf("save config: %w", err)
+		snapshots := make([]managedFileSnapshot, 0, len(files))
+		for _, f := range files {
+			if err := validateManagedTarget(st, f.path, f.data, true); err != nil {
+				return err
+			}
+			snap, err := snapshotManagedFile(f.path)
+			if err != nil {
+				return err
+			}
+			snap.Installed = f.data
+			snapshots = append(snapshots, snap)
+		}
+		for i, f := range files {
+			if err := writeManagedFile(&st, f.path, f.data, f.mode, true); err != nil {
+				// Writes are atomic, so only the earlier files changed.
+				return errors.Join(err, restoreManagedFileSnapshots(snapshots[:i]))
+			}
+		}
+		if err := saveFeatureState("tailscale-sync", st); err != nil {
+			saveErr := fmt.Errorf("save feature state: %w", err)
+			if restoreErr := restoreManagedFileSnapshots(snapshots); restoreErr != nil {
+				return errors.Join(saveErr, fmt.Errorf("roll back managed files: %w", restoreErr))
+			}
+			return saveErr
+		}
+		if cfg.TailscaleSync != nil && cfg.TailscaleSync.Role == "primary" {
+			previousHosts = cfg.TailscaleSync.Hosts
+		}
+		cfg.TailscaleSync = &tailscaleSyncConfig{Role: "primary", Hosts: append([]string{}, hosts...)}
+		if err := saveConfig(cfg); err != nil {
+			return fmt.Errorf("save config: %w", err)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	for _, args := range [][]string{
 		{"--user", "daemon-reload"},
@@ -1386,7 +1418,6 @@ func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progre
 		}
 		fmt.Fprintln(progress, "  stopped omaseal-sync.service")
 	}
-	retained := append([]namedRecipient{}, cfg.Recipients...)
 	managedBefore := len(st.Files)
 	left, errs := removeManagedFiles(&st, ownedPaths(st))
 	for _, p := range left {
@@ -1395,16 +1426,26 @@ func disableTailscaleSyncWithRuntime(rt *tailscaleRuntime, args []string, progre
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
-	original := cfg
-	cfg.TailscaleSync = nil
-	if st.ReplicaBefore != nil {
-		cfg.Replica = *st.ReplicaBefore
-	}
-	if cfg.TailscaleSync != original.TailscaleSync || cfg.Replica != original.Replica {
-		// Waits for a push that is replacing the store on this machine.
-		if err := saveConfigUnderStoreLock(paths.storeDir, cfg); err != nil {
+	// Waits for a push that is replacing the store on this machine, and reads
+	// the config again so a change made since the start is kept.
+	var retained []namedRecipient
+	if err := withStoreLock(paths.storeDir, func() error {
+		if cfg, err = loadConfig(); err != nil {
 			return err
 		}
+		retained = append(retained, cfg.Recipients...)
+		changed := cfg.TailscaleSync != nil
+		cfg.TailscaleSync = nil
+		if st.ReplicaBefore != nil && cfg.Replica != *st.ReplicaBefore {
+			cfg.Replica = *st.ReplicaBefore
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		return saveConfig(cfg)
+	}); err != nil {
+		return err
 	}
 	if err := removeFeatureState("tailscale-sync"); err != nil {
 		return err
