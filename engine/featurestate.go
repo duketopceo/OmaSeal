@@ -443,15 +443,22 @@ type managedFileSnapshot struct {
 	// Installed is what the update writes. Rollback only replaces a file that
 	// still holds exactly these bytes.
 	Installed []byte
+	// Dir is where the file's directory resolved when the snapshot was taken.
+	// Rollback refuses once it resolves elsewhere, such as a redirected home.
+	Dir string
 }
 
 func snapshotManagedFile(path string) (managedFileSnapshot, error) {
 	if err := rejectManagedSymlink(path); err != nil {
 		return managedFileSnapshot{}, err
 	}
+	dir, err := resolveDir(filepath.Dir(path))
+	if err != nil {
+		return managedFileSnapshot{}, err
+	}
 	info, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return managedFileSnapshot{Path: path}, nil
+		return managedFileSnapshot{Path: path, Dir: dir}, nil
 	}
 	if err != nil {
 		return managedFileSnapshot{}, err
@@ -463,12 +470,21 @@ func snapshotManagedFile(path string) (managedFileSnapshot, error) {
 	if err != nil {
 		return managedFileSnapshot{}, err
 	}
-	return managedFileSnapshot{Path: path, Existed: true, Data: data, Mode: info.Mode().Perm()}, nil
+	return managedFileSnapshot{Path: path, Existed: true, Data: data, Mode: info.Mode().Perm(), Dir: dir}, nil
 }
 
 func restoreManagedFileSnapshot(snap managedFileSnapshot) error {
 	if err := rejectManagedSymlink(snap.Path); err != nil {
 		return err
+	}
+	if snap.Dir != "" {
+		dir, err := resolveDir(filepath.Dir(snap.Path))
+		if err != nil {
+			return err
+		}
+		if dir != snap.Dir {
+			return fmt.Errorf("its directory now resolves to %s instead of %s; left in place", dir, snap.Dir)
+		}
 	}
 	current, err := os.ReadFile(snap.Path)
 	if errors.Is(err, os.ErrNotExist) && !snap.Existed {
