@@ -33,6 +33,8 @@ RUNS=8 WARMUP=2 ./scripts/bench.sh   # Linux only
 
 The built CLI is `blood/cli` and is gitignored.
 
+`get` and `list` accept `--` to end the options, which is how to name a service that starts with `-`: `omaseal-blood get --version 2 -- --version acct`, `omaseal-blood list -- -svc`. Only the first `--` is the marker, so a service called `--` is `get -- -- acct` or `get omaseal://--/acct`. Other commands take their service and account as written.
+
 ## State and session
 
 Native store state lives under `$XDG_STATE_HOME/omaseal/native` (default `~/.local/state/omaseal/native`). `OMASEAL_PASSPHRASE` decrypts the identity in memory and does not create a session.

@@ -48,7 +48,7 @@ fn disable_core_dumps() needs { omaseal.cli.Limits } fails { omaseal.store.Error
 }
 
 fn usage() needs { std.sys.Stdio } fails { omaseal.store.Error } {
-    let text: str = "omaseal-blood 0.1.0 (pre-alpha, unaudited, not for production)\nusage:\n  omaseal-blood init\n  omaseal-blood set <service> <account>        secret on stdin\n  omaseal-blood set omaseal://<service>/<account>\n  omaseal-blood get <service> <account>\n  omaseal-blood get --version <N> <service> <account>\n  omaseal-blood getver <N> <service> <account>\n  omaseal-blood history <service> <account>\n  omaseal-blood del <service> <account>\n  omaseal-blood purge <service> <account>\n  omaseal-blood list [service] [--json]\n  omaseal-blood recipients local\n  omaseal-blood recipients list [--json]\n  omaseal-blood agent unlock [--passphrase-stdin]\n  omaseal-blood agent lock\n  omaseal-blood agent status [--json]\n  omaseal-blood version\n"
+    let text: str = "omaseal-blood 0.1.0 (pre-alpha, unaudited, not for production)\nusage:\n  omaseal-blood init\n  omaseal-blood set <service> <account>        secret on stdin\n  omaseal-blood set omaseal://<service>/<account>\n  omaseal-blood get <service> <account>\n  omaseal-blood get --version <N> <service> <account>\n  omaseal-blood getver <N> <service> <account>\n  omaseal-blood get [--version <N>] -- <service> <account>   service starting with -\n  omaseal-blood history <service> <account>\n  omaseal-blood del <service> <account>\n  omaseal-blood purge <service> <account>\n  omaseal-blood list [service] [--json]\n  omaseal-blood list [--json] -- <service>\n  omaseal-blood recipients local\n  omaseal-blood recipients list [--json]\n  omaseal-blood agent unlock [--passphrase-stdin]\n  omaseal-blood agent lock\n  omaseal-blood agent status [--json]\n  omaseal-blood version\n"
     out(text)?
 }
 
@@ -182,17 +182,23 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs,
         return 0u8
     }
     if cmd == "get" {
-        if rest.len() >= 1u64 && rest[0] == "--version" {
-            if rest.len() != 4u64 {
+        // "--" ends the options, so a service such as "--version" can be named.
+        let versioned: bool = rest.len() >= 1u64 && rest[0] == "--version"
+        let at: u64 = if versioned { 2u64 } else { 0u64 }
+        if rest.len() > at && rest[at] == "--" {
+            at += 1u64
+        }
+        if versioned {
+            if rest.len() != at + 2u64 {
                 fail err("want --version <N> <service> <account>")
             }
             let n: u64 = parse_version_num(rest[1])?
-            let (service, account) = parse_creds(tail(rest, 2u64))?
+            let (service, account) = parse_creds(tail(rest, at))?
             let value: str = omaseal.store.get_version(service, account, n)?
             out(value)?
             return 0u8
         }
-        let (service, account) = parse_creds(rest)?
+        let (service, account) = parse_creds(tail(rest, at))?
         let value: str = omaseal.store.get_secret(service, account)?
         out(value)?
         return 0u8
@@ -239,9 +245,14 @@ fn run_cli(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Stdio, std.sys.Fs,
     if cmd == "list" {
         let mjw: bool = false
         let positionals: Vec<str> = Vec.new()
+        let options_done: bool = false
         for i: u64 in 0u64..rest.len() {
             let a: str = rest[i]
-            if a == "--json" {
+            if options_done {
+                positionals.push(a.clone())
+            } else if a == "--" {
+                options_done = true
+            } else if a == "--json" {
                 mjw = true
             } else if a.starts_with("-") {
                 fail err("unknown list flag")
