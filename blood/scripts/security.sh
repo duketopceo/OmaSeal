@@ -65,8 +65,10 @@ returns() {
   run "$@" </dev/null
   if [ "$RC" -eq 0 ] && printf '%s' "$OUT" | grep -q -- "$want"; then pass; else fail "$name (rc=$RC: $(printf '%s' "$OUT" | head -c 200))"; fi
 }
-unlock() { printf '%s\n' "$PASS" | "$B" agent unlock --passphrase-stdin >/dev/null 2>&1; }
-go_unlock() { printf '%s\n' "$PASS" | "$G" agent unlock --passphrase-stdin >/dev/null 2>&1; }
+# A failed unlock is counted: many checks expect a refusal, which a missing
+# session would satisfy without proving anything.
+unlock() { printf '%s\n' "$PASS" | "$B" agent unlock --passphrase-stdin >/dev/null 2>&1 || { fail "unlock"; return 1; }; }
+go_unlock() { printf '%s\n' "$PASS" | "$G" agent unlock --passphrase-stdin >/dev/null 2>&1 || { fail "go unlock"; return 1; }; }
 mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 session_files() { find "$RUN" "$GORUN" -type f \( -name '*native-session*' -o -name 'session-start*' \) 2>/dev/null; }
 
@@ -75,7 +77,7 @@ echo "== creation and permissions =="
 (umask 000; OMASEAL_PASSPHRASE="$PASS" "$B" init >/dev/null) || fail "init"
 (umask 000; printf '%s' "$S1" | "$B" set svc a >/dev/null) || fail "set a"
 printf '%s' "$S2" | "$B" set svc b >/dev/null || fail "set b"
-(umask 000; unlock) || fail "unlock"
+(umask 000; unlock) || fail "unlock under a loose umask"
 for d in "$XDG_STATE_HOME/omaseal" "$N" "$RUN"; do check "dir 700: ${d#"$T"}" test "$(mode "$d")" = 700; done
 while IFS= read -r f; do
   check "file 600: ${f#"$T"}" test "$(mode "$f")" = 600
@@ -84,7 +86,7 @@ refused "init twice" already_initialized env "OMASEAL_PASSPHRASE=$PASS" "$B" ini
 
 echo "== lock, unlock, expiry =="
 returns "unlocked get (blood)" "$S1" "$B" get svc a
-go_unlock || fail "go unlock"
+go_unlock
 returns "unlocked get (go)" "$S1" "$G" get svc a
 "$B" agent lock >/dev/null || fail "lock"
 "$G" agent lock >/dev/null 2>&1 || fail "go lock"
@@ -187,7 +189,7 @@ for d in "${old_dirs[@]}"; do
   rm -rf "$d"
 done
 mkdir -p "$T/notmine"; : > "$T/notmine/session-start"; ln -s "$T/notmine" "$XDG_RUNTIME_DIR/omaseal-blood"
-"$B" agent lock >/dev/null
+"$B" agent lock >/dev/null || fail "lock beside a symlinked directory"
 check "lock does not delete through a symlink" test -e "$T/notmine/session-start"
 rm "$XDG_RUNTIME_DIR/omaseal-blood"
 
@@ -221,14 +223,15 @@ check "the decoy survives" test -e "/tmp/omaseal-blood-$ME/native-session.json"
 rm -rf "$PROBE" "/tmp/omaseal-blood-$ME"
 
 echo "== memory-backed storage and clock =="
-unlock; mkdir "$T/saved"; cp -p "$RUN/native-session.json" "$RUN/session-start" "$T/saved/"
+unlock; mkdir "$T/saved"
+cp -p "$RUN/native-session.json" "$RUN/session-start" "$T/saved/" || fail "save the session"
 "$B" agent lock >/dev/null
 DISK="$(mktemp -d "$ROOT/blood/.disk-check.XXXXXX")"
 run with_bind "$DISK" /dev/shm "$B" agent unlock --passphrase-stdin <<<"$PASS"
 check "no session is created on disk (rc=$RC)" bash -c '[ "$1" -eq 1 ] && grep -q runtime_dir_not_memory <<<"$2"' _ "$RC" "$OUT"
 check "no session file on disk" test ! -e "$DISK/omaseal-blood-$ME/native-session.json"
 mkdir -p -m 700 "$DISK/omaseal-blood-$ME"
-cp -p "$T/saved/native-session.json" "$T/saved/session-start" "$DISK/omaseal-blood-$ME/"
+cp -p "$T/saved/native-session.json" "$T/saved/session-start" "$DISK/omaseal-blood-$ME/" || fail "plant the session on disk"
 refused "a session found on disk is not used" passphrase_required with_bind "$DISK" /dev/shm "$B" get svc a
 rm -rf "$DISK" "$T/saved"
 
@@ -249,7 +252,7 @@ echo "== lock during an unlock =="
 unlocking=$!
 sleep 0.15
 "$B" agent lock >/dev/null || fail "lock during unlock"
-wait "$unlocking"
+wait "$unlocking" || fail "unlock during lock"
 refused "lock cancels an unlock already running" passphrase_required "$B" get svc a
 
 # /run/user/<uid> appearing while an unlock runs must not give lock a different
@@ -300,7 +303,7 @@ if ulimit -c unlimited 2>/dev/null; then
   unlocking=$!
   sleep 0.15
   limit="$(awk '/^Max core file size/ {print $5, $6}' "/proc/$unlocking/limits")"
-  wait "$unlocking"
+  wait "$unlocking" || fail "unlock during the core limit check"
   check "core dumps disabled while the key is in memory ($limit)" test "$limit" = "0 0"
   ulimit -S -c 0
   "$B" agent lock >/dev/null
@@ -414,6 +417,7 @@ echo '{"backend":"native"}' > "$CONFIG"
 echo "== recipients are read-only =="
 reset
 run "$B" age-keygen "$T/extra.key" "$T/extra.pub"
+check "a key for the recipient checks (rc=$RC)" test "$RC" -eq 0
 extra="$(cat "$T/extra.pub")"
 refused "recipients add is unsupported" 'not supported' "$B" recipients add "$extra" --name other
 check "recipients add writes nothing" test ! -e "$N/recipients.json"
@@ -477,6 +481,26 @@ returns "unlocking again replaces it" MARKONE-v2 "$B" get svc a
 in_b "$B" agent lock >/dev/null || fail "lock from the other store"
 check "lock clears the session whichever store is configured" test ! -e "$RUN/native-session.json"
 rm -rf "$SB" "$T/state-link" "$T/state-copy" "$T/identity.a" "$T/old-session"
+
+echo "== end of options =="
+reset
+for svc in --version --json -svc --; do
+  printf 'made-up-secret-MARKONE-%s' "$svc" | "$B" set "$svc" acct >/dev/null || fail "set service $svc"
+  returns "get -- $svc" "MARKONE-$svc" "$B" get -- "$svc" acct
+  returns "get --version 1 -- $svc" "MARKONE-$svc" "$B" get --version 1 -- "$svc" acct
+  returns "list -- $svc" "^${svc}[[:space:]]acct" "$B" list -- "$svc"
+  returns "list --json -- $svc" "\"service\":\"$svc\"" "$B" list --json -- "$svc"
+  returns "URI for $svc" "MARKONE-$svc" "$B" get "omaseal://$svc/acct"
+done
+returns "get -- URI" MARKONE--svc "$B" get -- omaseal://-svc/acct
+printf 'made-up-secret-MARKTWO-dash' | "$B" set svc -- >/dev/null || fail "set account --"
+returns "an account called -- needs no marker" MARKTWO-dash "$B" get svc --
+returns "nor with a version" MARKTWO-dash "$B" get --version 1 svc --
+returns "a bare -- lists everything" '^svc[[:space:]]' "$B" list --
+refused "a second -- is not a marker" 'want <service> <account>' "$B" get -- -- -svc acct
+refused "options are not read after --" 'want <service> <account>' "$B" get -- --version 1 svc a
+refused "list takes one service after --" 'at most one service' "$B" list -- svc --json
+refused "unknown list flag before --" 'unknown list flag' "$B" list -svc
 
 echo "== lock removal failure =="
 reset; chmod 500 "$RUN"
