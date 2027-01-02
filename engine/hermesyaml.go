@@ -693,7 +693,11 @@ func enableHermesYAML(data []byte, mappings []hermesEnvMapping) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	return []byte(ensureTrailingNewline(strings.Join(lines, "\n"))), nil
+	out := []byte(ensureTrailingNewline(strings.Join(lines, "\n")))
+	if err := checkYAMLEdit(data, out, dropHermesFeatureSettings); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // checkHermesYAMLShape refuses documents the line editor would corrupt by
@@ -1011,6 +1015,9 @@ func disableHermesYAML(data []byte) ([]byte, error) {
 	out := strings.Join(lines, "\n")
 	if out != "" {
 		out += "\n"
+	}
+	if err := checkYAMLEdit(data, []byte(out), dropHermesFeatureSettings); err != nil {
+		return nil, err
 	}
 	return []byte(out), nil
 }
